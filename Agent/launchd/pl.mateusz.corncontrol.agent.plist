@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>pl.mateusz.corncontrol.agent</string>
+	<key>BundleProgram</key>
+	<string>Contents/Library/LoginItems/CornControlAgent.app/Contents/MacOS/CornControlAgent</string>
+	<key>KeepAlive</key>
+	<true/>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>pl.mateusz.corncontrol</string>
+	</array>
+</dict>
+</plist>

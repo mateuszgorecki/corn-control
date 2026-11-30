@@ -1,0 +1,74 @@
+# Features
+
+What corn-control is meant to do. **MVP** marks what the first usable version needs; the rest comes later.
+
+## Blocks
+
+A block is a named set of rules with its own schedule, breaks and lock. Blocks are independent: an exception in one block never unblocks a site caught by another.
+
+### What a block can contain
+
+**Sites** (MVP)
+- Domain: `reddit.com` blocks the domain and all of its subdomains, any path.
+- Subdomain: `music.youtube.com` blocks only that subdomain and its subdomains.
+- Path: `youtube.com/shorts` blocks that path and everything below it (`/shorts/abc`, not `/shortsy`).
+- `*` matches any text: `*.xxx` blocks a whole top-level domain, `*unicorn*` any URL containing the word, `google.com/*q=*unicorn*` only such searches.
+- `*.*` blocks the whole web (allowlist mode: exceptions let sites through).
+- Matching ignores case, the scheme, `www.` and the port. Only `http(s)` pages are checked.
+
+**Exceptions** (MVP): the same syntax; they let through what the block would catch.
+
+**Apps** (MVP): an `.app` (matched by bundle ID, so moving or renaming doesn't help), a whole folder, or a single executable.
+
+Later: ready-made categories, import and export of rule lists, search keywords.
+
+### When a block is active
+
+- **Continuous** (MVP): on until switched off, if the lock allows it.
+- **Weekly schedule** (MVP): segments of the week, e.g. Mon–Fri 9:00–17:00. Segments in one block don't overlap. Each segment has its own break rule.
+- Later: timer (block for the next N minutes), autostart (at a time, at login or wake).
+
+### Breaks: controlled time off while a block is active
+
+- **None** (MVP).
+- **Allowance** (MVP): N minutes of use per segment, day or week. While some is left, the block counts time instead of blocking. Only the frontmost app or active tab counts, and only while you are active.
+- Later: pomodoro (alternating work and break), reward (earn a break by working), random-text break, delay break, a limited number of visits.
+
+### Locks: how hard it is to loosen a block
+
+Tightening a locked block (adding a site, extending a schedule, shortening an allowance) is always allowed. Loosening it (turning it off, removing a rule, adding an exception, deleting the block) needs an unlock.
+
+- **None** (MVP).
+- **Random text** (MVP): type out N random characters or words. Pasting is disabled; the text can be hidden, and the input can be cleared on a typo.
+- **Delay** (MVP): wait N minutes after asking to unlock.
+- **Lock window** (MVP): unlocking is impossible during given hours (or only possible during them).
+- Later: timer lock (no changes until a date), restart lock, password for a partner or parent.
+
+## Filters
+
+Always-on DNS blocklists, separate from blocks: adult content, ads and trackers, malware, plus the resolver settings (filtering upstream, SafeSearch, blocking DNS-over-HTTPS bypasses). Each filter has its own allowlist and its own lock. See [architecture.md](architecture.md#two-concepts-blocks-and-filters).
+
+## Browsers
+
+Works in **any browser without extensions**, including Firefox, Zen and browsers nobody has heard of yet (MVP). See [architecture.md](architecture.md#any-browser-support) for how browsers are found and how each one is enforced.
+
+## Whole-computer lock
+
+Later: lock the screen, log out or shut down for a set time or on a schedule, optionally with a list of allowed apps.
+
+## Anti-circumvention
+
+- Killing the user agent doesn't lift blocks (MVP: root daemon, DNS, process backstop).
+- Unknown or unreadable browsers are closed while a block needs URL paths (MVP).
+- Later: blocking system clock changes, Activity Monitor, Screen Time settings and the installer while a lock is active.
+
+## Statistics and notifications
+
+- Notifications (MVP): block start and end, a warning N minutes ahead, allowance used up.
+- Later: local statistics (time per site and app, blocks hit, time in breaks) with charts and JSON export.
+
+## Interfaces
+
+- Menu bar icon with the current state and allowance left (MVP).
+- A window with blocks and filters, a block editor and the unlock sheet (MVP); a visual week grid later.
+- `cornctl` CLI for scripts and testing.

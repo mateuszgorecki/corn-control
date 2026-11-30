@@ -1,0 +1,77 @@
+import Foundation
+
+/// Seconds of use already counted per allowance period.
+public typealias UsageLedger = [AllowancePeriod: TimeInterval]
+
+/// One block in force right now.
+public struct ActiveBlock: Hashable, Sendable {
+    public enum State: Hashable, Sendable {
+        /// Rules block.
+        case blocking
+        /// Allowance left: rules count time instead of blocking.
+        case metering(period: AllowancePeriod, remaining: TimeInterval)
+    }
+
+    public var block: Block
+    public var state: State
+
+    public var isBlocking: Bool { state == .blocking }
+}
+
+/// What the agent and daemon enforce at one moment.
+public struct EffectivePolicy: Sendable {
+    public var at: Date
+    public var active: [ActiveBlock]
+
+    public init(configuration: Configuration, at date: Date, usage: UsageLedger = [:], clock: WeekClock = WeekClock()) {
+        at = date
+        active = configuration.blocks.compactMap { block in
+            guard block.activation(at: date, clock: clock) != nil else { return nil }
+            if let (period, minutes) = block.allowancePeriod(at: date, clock: clock) {
+                let remaining = TimeInterval(minutes * 60) - (usage[period] ?? 0)
+                if remaining > 0 { return ActiveBlock(block: block, state: .metering(period: period, remaining: remaining)) }
+            }
+            return ActiveBlock(block: block, state: .blocking)
+        }
+    }
+
+    /// Active blocks whose rules catch the URL (blocking or metering).
+    public func blocks(catching url: String) -> [ActiveBlock] {
+        guard let u = NormalizedURL(url) else { return [] }
+        return active.filter { !$0.block.web.isEmpty && $0.block.catches(u) }
+    }
+
+    public func isBlocked(url: String) -> Bool {
+        blocks(catching: url).contains { $0.isBlocking }
+    }
+
+    public func blocks(catching app: AppIdentity) -> [ActiveBlock] {
+        active.filter { $0.block.apps.contains { $0.matches(app) } }
+    }
+
+    public func isBlocked(app: AppIdentity) -> Bool {
+        blocks(catching: app).contains { $0.isBlocking }
+    }
+
+    /// Whether any blocking rule needs to see paths or exceptions, so browsers the agent can't read must be closed.
+    public var needsURLVisibility: Bool {
+        active.contains { a in
+            a.isBlocking && (a.block.web.contains { !$0.domainOnly } || !a.block.exceptions.isEmpty)
+        }
+    }
+
+    /// Domains that can safely be blocked in DNS: domain-only rules of blocking blocks
+    /// with no exception inside that domain (DNS can't see paths).
+    public var dnsDomains: Set<String> {
+        var out = Set<String>()
+        for a in active where a.isBlocking {
+            let exceptionHosts = a.block.exceptions.compactMap { NormalizedURL("https://" + $0.pattern.replacingOccurrences(of: "*", with: "x"))?.host }
+            for rule in a.block.web {
+                guard let d = rule.domain else { continue }
+                if exceptionHosts.contains(where: { $0 == d || $0.hasSuffix("." + d) }) { continue }
+                out.insert(d)
+            }
+        }
+        return out
+    }
+}

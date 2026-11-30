@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blocked</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f6f5f2; --fg: #1d1d1b; --muted: #6b6a66; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #1b1b1a; --fg: #ecebe7; --muted: #9a9993; } }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg);
+         font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; }
+  main { max-width: 34rem; padding: 2rem 1rem; text-align: center; }
+  h1 { font-size: 1.6rem; margin: 0 0 .5rem; }
+  p { color: var(--muted); margin: .25rem 0; word-break: break-all; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Blocked by <span id="block">corn-control</span></h1>
+  <p id="url"></p>
+</main>
+<script>
+  const q = new URLSearchParams(location.search);
+  if (q.get("block")) document.getElementById("block").textContent = q.get("block");
+  if (q.get("url")) document.getElementById("url").textContent = q.get("url");
+</script>
+</body>
+</html>

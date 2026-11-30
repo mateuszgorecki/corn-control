@@ -1,0 +1,225 @@
+import Foundation
+
+/// Runtime lock state of one block, stored apart from its configuration.
+public struct LockState: Codable, Hashable, Sendable {
+    public var unlockRequestedAt: Date?
+    /// The text the user has to type for a random-text lock.
+    public var challenge: String?
+    /// The block can be loosened until this moment.
+    public var unlockedUntil: Date?
+
+    public init(unlockRequestedAt: Date? = nil, challenge: String? = nil, unlockedUntil: Date? = nil) {
+        self.unlockRequestedAt = unlockRequestedAt
+        self.challenge = challenge
+        self.unlockedUntil = unlockedUntil
+    }
+}
+
+/// What the user has to do after asking to unlock.
+public enum UnlockChallenge: Hashable, Sendable {
+    case none
+    case typeText(String, hidden: Bool, clearOnError: Bool)
+    case wait(until: Date)
+}
+
+public enum UnlockError: Error, Hashable, Sendable {
+    /// The lock window forbids unlocking now.
+    case lockWindow
+    /// `submit` without a pending random-text challenge.
+    case noChallenge
+    case wrongText
+}
+
+public enum ChangeDecision: Hashable, Sendable {
+    case allowed
+    /// The change loosens a locked block.
+    case needsUnlock
+}
+
+/// Lock state machine. Pure: time and randomness are passed in.
+public struct LockEngine: Sendable {
+    public var clock: WeekClock
+    /// How long a block stays loosenable after a successful unlock.
+    public var unlockedDuration: TimeInterval
+
+    public init(clock: WeekClock = WeekClock(), unlockedDuration: TimeInterval = 15 * 60) {
+        self.clock = clock
+        self.unlockedDuration = unlockedDuration
+    }
+
+    /// Whether loosening changes need an unlock right now.
+    public func isLocked(_ block: Block, state: LockState, at now: Date) -> Bool {
+        if block.lock == .none && block.lockWindow == nil { return false }
+        if let until = state.unlockedUntil, now < until { return false }
+        if block.lock == .none, let w = block.lockWindow { return !windowAllowsUnlock(w, at: now) }
+        return true
+    }
+
+    public func windowAllowsUnlock(_ w: LockWindow, at now: Date) -> Bool {
+        let m = clock.minuteOfWeek(now)
+        let day = m / minutesPerDay, minute = m % minutesPerDay
+        let inside = w.days.contains(day) && (w.startMinute <= w.endMinute
+            ? (minute >= w.startMinute && minute < w.endMinute)
+            : (minute >= w.startMinute || minute < w.endMinute))
+        switch w.kind {
+        case .lockedDuring: return !inside
+        case .unlockableOnlyDuring: return inside
+        }
+    }
+
+    /// Starts an unlock. For a delay lock, calling it again keeps the original request time.
+    public func requestUnlock<R: RandomNumberGenerator>(
+        _ block: Block, state: inout LockState, at now: Date, rng: inout R
+    ) throws(UnlockError) -> UnlockChallenge {
+        if let w = block.lockWindow, !windowAllowsUnlock(w, at: now) { throw .lockWindow }
+        switch block.lock {
+        case .none:
+            state.unlockedUntil = now.addingTimeInterval(unlockedDuration)
+            return .none
+        case let .delay(minutes):
+            let requested = state.unlockRequestedAt ?? now
+            state.unlockRequestedAt = requested
+            return .wait(until: requested.addingTimeInterval(TimeInterval(minutes * 60)))
+        case let .randomText(length, kind, hidden, clearOnError):
+            let text = RandomText.make(length: length, kind: kind, rng: &rng)
+            state.challenge = text
+            state.unlockRequestedAt = now
+            return .typeText(text, hidden: hidden, clearOnError: clearOnError)
+        }
+    }
+
+    public func requestUnlock(_ block: Block, state: inout LockState, at now: Date) throws(UnlockError) -> UnlockChallenge {
+        var rng = SystemRandomNumberGenerator()
+        return try requestUnlock(block, state: &state, at: now, rng: &rng)
+    }
+
+    /// Checks typed text against the pending random-text challenge.
+    public func submit(_ text: String, for block: Block, state: inout LockState, at now: Date) throws(UnlockError) {
+        guard let challenge = state.challenge else { throw .noChallenge }
+        if let w = block.lockWindow, !windowAllowsUnlock(w, at: now) { throw .lockWindow }
+        guard text == challenge else { throw .wrongText }
+        state.challenge = nil
+        state.unlockRequestedAt = nil
+        state.unlockedUntil = now.addingTimeInterval(unlockedDuration)
+    }
+
+    /// Advances time-based locks. Call periodically; returns true when the block just became unlocked.
+    @discardableResult
+    public func tick(_ block: Block, state: inout LockState, at now: Date) -> Bool {
+        if let until = state.unlockedUntil, now >= until { state.unlockedUntil = nil }
+        guard case let .delay(minutes) = block.lock, let requested = state.unlockRequestedAt else { return false }
+        guard now >= requested.addingTimeInterval(TimeInterval(minutes * 60)) else { return false }
+        if let w = block.lockWindow, !windowAllowsUnlock(w, at: now) { return false }
+        state.unlockRequestedAt = nil
+        state.unlockedUntil = now.addingTimeInterval(unlockedDuration)
+        return true
+    }
+
+    /// Ends an unlock early or cancels a pending request.
+    public func relock(_ state: inout LockState) {
+        state = LockState()
+    }
+
+    /// Tightening is always allowed; loosening a locked block needs an unlock.
+    public func authorize(from old: Block, to new: Block, state: LockState, at now: Date) -> ChangeDecision {
+        if !isLocked(old, state: state, at: now) { return .allowed }
+        return ChangeClassifier.isTightening(from: old, to: new) ? .allowed : .needsUnlock
+    }
+
+    /// Deleting a block is loosening.
+    public func authorizeDeletion(of block: Block, state: LockState, at now: Date) -> ChangeDecision {
+        isLocked(block, state: state, at: now) ? .needsUnlock : .allowed
+    }
+}
+
+/// Decides whether an edit makes a block at least as strict as before.
+public enum ChangeClassifier {
+    public static func isTightening(from old: Block, to new: Block) -> Bool {
+        if old.enabled && !new.enabled { return false }
+        if !Set(new.web).isSuperset(of: old.web) { return false }
+        if !Set(new.exceptions).isSubset(of: old.exceptions) { return false }
+        if !Set(new.apps).isSuperset(of: old.apps) { return false }
+        if !lockAtLeastAsStrong(new.lock, old.lock) { return false }
+        // Adding a "locked during" window is stricter; any other window change is not.
+        if new.lockWindow != old.lockWindow && !(old.lockWindow == nil && new.lockWindow?.kind == .lockedDuring) {
+            return false
+        }
+        if !old.enabled { return true }  // a disabled block blocked nothing, any schedule is stricter
+        return scheduleAtLeastAsStrict(old: old, new: new)
+    }
+
+    static func lockAtLeastAsStrong(_ new: Lock, _ old: Lock) -> Bool {
+        switch (old, new) {
+        case (.none, _): return true
+        case let (.delay(a), .delay(b)): return b >= a
+        case let (.randomText(l1, k1, h1, c1), .randomText(l2, k2, h2, c2)):
+            let kindOK = k1 == k2 || k2 == .words
+            return kindOK && l2 >= l1 && (h2 || !h1) && (c2 || !c1)
+        default: return false
+        }
+    }
+
+    /// Every minute the old block covered is still covered, with an allowance no more generous.
+    static func scheduleAtLeastAsStrict(old: Block, new: Block) -> Bool {
+        let oldRules = minuteRules(old), newRules = minuteRules(new)
+        for m in 0..<minutesPerWeek {
+            guard let o = oldRules[m] else { continue }
+            guard let n = newRules[m] else { return false }
+            if !breakAtLeastAsStrict(n, o) { return false }
+        }
+        return true
+    }
+
+    static func breakAtLeastAsStrict(_ new: Break, _ old: Break) -> Bool {
+        switch (old, new) {
+        case (_, .none): return true
+        case (.none, .allowance): return false
+        case let (.allowance(a, r1), .allowance(b, r2)): return b <= a && (r1 == r2 || resetRank(r2) > resetRank(r1))
+        }
+    }
+
+    /// A longer reset period with the same minutes is stricter.
+    static func resetRank(_ r: AllowanceReset) -> Int {
+        switch r { case .segment: 0; case .day: 1; case .week: 2 }
+    }
+
+    static func minuteRules(_ b: Block) -> [Break?] {
+        if b.mode == .continuous { return Array(repeating: b.continuousBreak, count: minutesPerWeek) }
+        var map = [Break?](repeating: nil, count: minutesPerWeek)
+        for s in b.segments {
+            var m = s.start
+            for _ in 0..<s.duration { map[m] = s.breakRule; m = (m + 1) % minutesPerWeek }
+        }
+        return map
+    }
+}
+
+/// Random text for unlock challenges.
+public enum RandomText {
+    static let characters = Array("abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+    static let words = """
+        able acid aged also area army away baby back ball band bank base bath bear beat been beer bell belt best bill bird \
+        blow blue boat body bomb bond bone book boom born boss both bowl bulk burn bush busy call calm came camp card care \
+        cart case cash cast cell chat chip city club coal coat code cold come cook cool cope copy core cost crew crop dark \
+        data date dawn days dead deal dean dear debt deep deny desk dial diet disc disk does done door dose down draw drew \
+        drop drug dual duke dust duty each earn ease east easy edge else even ever exit face fact fail fair fall farm fast \
+        fate fear feed feel feet fell felt file fill film find fine fire firm fish five flat flow food foot ford form fort \
+        four free from fuel full fund gain game gate gave gear gene gift girl give glad goal goes gold golf gone good gray \
+        grew grey grow gulf hair half hall hand hang hard harm hate have head hear heat held hell help here hero high hill \
+        hire hold hole holy home hope host hour huge hung hunt hurt idea inch into iron item jack jane jean john join jump \
+        jury just keen keep kent kept kick kind king knee knew know lack lady laid lake land lane last late lead left less \
+        life lift like line link list live load loan lock logo long look lord lose loss lost love luck made mail main make \
+        male many mark mass matt meal mean meat meet menu mere mike mile milk mill mind mine miss mode mood moon more most \
+        move much must name navy near neck need news next nice nick nine none nose note okay once only onto open oral over
+        """.split(whereSeparator: \.isWhitespace).map(String.init)
+
+    public static func make<R: RandomNumberGenerator>(length: Int, kind: TextKind, rng: inout R) -> String {
+        let n = max(1, length)
+        switch kind {
+        case .characters:
+            return String((0..<n).map { _ in characters.randomElement(using: &rng)! })
+        case .words:
+            return (0..<n).map { _ in words.randomElement(using: &rng)! }.joined(separator: " ")
+        }
+    }
+}

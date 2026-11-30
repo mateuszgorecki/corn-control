@@ -1,0 +1,247 @@
+# corn-control for macOS: architecture
+
+As of 2026-11-30. Feature spec: [features.md](features.md).
+
+## Goal
+
+A native Swift macOS app for blocking distractions:
+- custom blocks (sites, URL paths, exceptions, apps);
+- weekly schedules, breaks and allowances;
+- locks (random text, delay, time window);
+- works in **any browser** without installing extensions, including Firefox, Zen and browsers nobody has heard of yet;
+- DNS filters (adult content, ads, malware…) as a separate, always-on layer.
+
+The principle of the original script stays: a block should stop an impulse, not an administrator. Root can do anything, but turning things off must be slow and deliberate.
+
+---
+
+## Two concepts: Blocks and Filters
+
+| | **Blocks** | **Filters** |
+|---|---|---|
+| What | Your own rules: sites, paths, apps | Subscribed DNS blocklists: adult, ads, malware, trackers… |
+| When | Continuous, scheduled, with breaks and allowances | Always on |
+| Granularity | Full URLs, paths, wildcards, exceptions, apps | Domains only |
+| Enforced by | Agent (browser adapters, app blocking) + daemon (DNS for whole domains, process kill) | Daemon only: dnscrypt-proxy + pf |
+| Lock | Per block (random text, delay, window) | Per filter, same lock types |
+
+Why separate: a blocklist with 300k domains has nothing to schedule, no paths and no allowance, and it must work in every app, not only browsers. It belongs to the resolver, next to the upstream choice (CleanBrowsing, SafeSearch, DoH bypass blocking). Putting it in the block list would make the block editor slow and make "turn off the ad filter" look like "turn off porn blocking".
+
+A **Filter** is:
+- one or more list sources (URL + format: hosts, domains, AdGuard), refreshed by the daemon;
+- your own allowlist and extra domains;
+- a lock;
+- an on/off switch, gated by the lock.
+
+Built-in presets: Adult (HaGeZi NSFW + StevenBlack porn, the current lists), Ads & trackers (HaGeZi Pro), Malware (HaGeZi TIF), plus the resolver settings (CleanBrowsing family upstream, SafeSearch, DoH/DoT bypass blocking) as a "Protection" filter that stays locked. Blocks can still push whole domains to DNS while active (stage 5); that is a separate dynamic list in the same resolver.
+
+---
+
+## Any-browser support
+
+### Finding browsers
+
+There is no hard-coded list. A **browser** is an app that:
+1. is registered in LaunchServices to open `https`, `http` **and** `public.html` (`NSWorkspace.urlsForApplications(toOpen:)` for each). This drops apps that only grab links (ChatGPT, Downie, cmux);
+2. is not on a small built-in list of known non-browsers (terminals such as iTerm, which also claim HTML), and not marked "not a browser" by the user.
+
+A running process is also treated as a browser if its bundle embeds a browser engine (Chromium framework, Gecko `XUL`), even when it is not registered as a handler (portable or test builds).
+
+Checked on the dev Mac:
+
+| App | Engine | Tab URL via AppleScript |
+|---|---|---|
+| Safari | WebKit | `URL of current tab` |
+| Chrome, Brave, Helium, yab, Chrome for Testing | Chromium | `URL of active tab` |
+| Arc, Dia | Chromium | `URL of active tab` |
+| Firefox, Zen | Gecko | none |
+| Ladybird | LibWeb | none (no scripting dictionary) |
+
+### Enforcement tiers
+
+For each running browser the agent picks the best tier available:
+
+1. **Apple Events.** Capability is detected at runtime from the app's scripting dictionary (`OSAScriptingDefinition`): a `tab` class with a `URL` property, reached through `active tab` or `current tab`. Read the URL about once a second; on a match, set it to the block page with a return address. Works for every Chromium and WebKit browser that keeps the standard dictionary, including new ones.
+2. **Accessibility.** For Firefox, Zen, Ladybird and any browser without AppleScript: read the URL from the focused window's `AXWebArea` (`AXURL`) or the address bar text field. On a match, put the block page URL in the address bar (focus it, set `AXValue`, confirm), or close the tab with `⌘W`. Needs the Accessibility permission once for the agent.
+3. **DNS.** Pure-domain rules of active blocks also go to the resolver, so a browser the agent can't read still can't reach `reddit.com`. Paths and exceptions can't be expressed in DNS.
+4. **Close.** A browser with no working tier 1 or 2 (permission denied, unknown UI) is closed while any block with path rules or exceptions is active.
+
+Without the Automation permission for a browser, tier 1 falls back to tier 2; without Accessibility, to tier 4.
+
+---
+
+## Components
+
+```mermaid
+flowchart LR
+  subgraph user["User session"]
+    APP["CornControl.app<br/>SwiftUI: window + menu bar"]
+    AGENT["corn-control-agent<br/>LaunchAgent, KeepAlive"]
+    CLI["cornctl<br/>CLI"]
+  end
+  subgraph root["root"]
+    D["corn-controld<br/>LaunchDaemon"]
+    DB[("/Library/Application Support/corn-control<br/>config + state + stats")]
+    DNS["dnscrypt-proxy + pf<br/>(Filters)"]
+  end
+  B["Browsers<br/>any"]
+  APPS["Other apps"]
+
+  APP -- XPC --> D
+  CLI -- XPC --> D
+  AGENT -- XPC: policy, usage reports --> D
+  D --> DB
+  D -- blocklists + block domains --> DNS
+  AGENT -- Apple Events / Accessibility --> B
+  AGENT -- NSWorkspace: terminate --> APPS
+  D -- libproc + SIGKILL, backstop --> APPS
+```
+
+### 1. `corn-controld`: root daemon, the single source of truth
+- LaunchDaemon registered with `SMAppService.daemon`. Binary and plist live inside the app bundle; approved once in System Settings → Login Items.
+- Keeps config and state in `/Library/Application Support/corn-control/` (root-owned).
+- **Schedule engine**: every minute, on wake and on clock changes, works out which blocks are active and builds the **effective policy**: active web rules with exceptions, apps, allowance state.
+- **Lock logic**: every config change goes through the daemon. Tightening changes (adding a site, extending a schedule) are always allowed. Loosening changes (turning off, removing an entry, shortening) need an unlock. The UI can't bypass this because it can't write the files.
+- **Allowance ledger**: takes usage reports from the agent and handles resets (segment, day, week).
+- **Backstop app blocking**: every few seconds lists processes (`proc_listallpids` + `proc_pidpath`) and kills those matching active rules, even if the agent is dead.
+- **Filters**: manages dnscrypt-proxy, pf and the blocklists (moved over from `corn-control-macos.sh`).
+- **XPC** (Mach service): only accepts clients signed with our Team ID (`NSXPCConnection.setCodeSigningRequirement`).
+
+### 2. `corn-control-agent`: user-session agent
+- A helper `.app` inside the bundle, registered with `SMAppService.agent`, `KeepAlive`. It needs its own bundle because macOS ties the Automation and Accessibility permissions to a bundle ID.
+- **Browser adapters**: the tiers above. Only talks to browsers that are already running, because an Apple Event would otherwise launch the app. Uses `NSAppleScript` compiled once (or raw `NSAppleEventDescriptor`), not `osascript`. Every ~10 s it also reads all tabs to catch background video.
+- **Apps**: listens to `NSWorkspace.didLaunchApplicationNotification` and `didActivateApplicationNotification`; `terminate`, then `forceTerminate` after 2 s; shows a notification.
+- **Allowance metering**: counts the frontmost app and the active tab of the frontmost browser, only while the user is active (`CGEventSource.secondsSinceLastEventType` < 180 s). Reports to the daemon every 5–10 s.
+- **Notifications**: block start and end, warning N minutes ahead, allowance used up.
+- **Block page**: a local HTML file in the bundle (`blocked.html?url=…&block=…`). If a browser refuses a `file://` URL set from a script, the agent serves it over HTTP on `127.0.0.1`.
+
+### 3. `CornControl.app`: UI (SwiftUI, default controls for now)
+- **Menu bar**: active blocks, allowance left, open window.
+- **Window**: Blocks and Filters lists with switches. Block details: Sites (with exceptions, multi-line paste), Apps (`NSOpenPanel`, stores bundle ID and path), Schedule (list of segments; a visual week grid later), Lock.
+- **Unlock**: a sheet with random text (paste disabled, optionally hidden, cleared on error) or a delay countdown.
+
+### 4. `cornctl`: CLI
+`status`, `list`, `start <block>`, `stop <block>`, `policy`. For scripts and for testing without the UI.
+
+### 5. `CornCore`: shared library (Swift package)
+Pure logic, no system access, fully covered by `swift test`:
+- `Model`: blocks, segments, breaks, locks, filters.
+- `Matching`: URL and app matching.
+- `Scheduling`: which blocks are active, allowance period boundaries.
+- `Locks`: lock state machine with an injected clock.
+- `Policy`: building the effective policy.
+
+---
+
+## Data model
+
+```swift
+struct Block: Codable, Identifiable {
+    var id: UUID
+    var name: String
+    var enabled: Bool
+    var mode: Mode                 // .continuous | .scheduled
+    var web: [WebRule]
+    var exceptions: [WebRule]
+    var apps: [AppRule]
+    var segments: [Segment]        // for .scheduled
+    var continuousBreak: Break     // for .continuous
+    var lock: Lock
+    var lockWindow: LockWindow?    // e.g. Mon–Sun 9:00–17:00: no unlocking inside
+}
+
+struct Segment: Codable {          // minutes of the week, 0 = Mon 00:00, [0, 10080)
+    var start: Int, end: Int
+    var breakRule: Break
+}
+
+enum Break: Codable {
+    case none
+    case allowance(minutes: Int, reset: AllowanceReset)   // .segment | .day | .week
+    // later: .pomodoro, .reward, .sessions, .delay, .randomText
+}
+
+enum Lock: Codable {
+    case none
+    case randomText(length: Int, kind: TextKind, hidden: Bool, clearOnError: Bool)
+    case delay(minutes: Int)
+    // later: .timer(until:), .restart, .password, .schedule
+}
+
+enum AppRule: Codable {
+    case bundle(id: String, path: String)
+    case folder(path: String)
+    case binary(path: String)
+}
+```
+
+Runtime state is kept apart from config: `activeSince`, `unlockRequestedAt`, `pendingChallenge` (hash of the text), `allowanceUsed[periodKey]`.
+
+## Web rule semantics
+
+- `reddit.com`: the domain and all subdomains, any path.
+- `music.youtube.com`: only that subdomain and its subdomains.
+- `youtube.com/shorts`: domain + path prefix on a segment boundary (`/shorts`, `/shorts/abc`, not `/shortsy`).
+- `*`: any string anywhere (`*.xxx`, `google.com/*q=*unicorn*`); `*.*` matches everything.
+- Case-insensitive, scheme ignored, `www.` ignored, percent-decoded.
+- Non-`http(s)` URLs are ignored: browser internal pages, our block page, `file://`.
+- **Blocks are independent**: a URL is blocked if **any** active block matches it and **that block's own** exceptions don't let it through.
+- **Allowance**: while a block has allowance left, its rules count time instead of blocking. Once it is used up, they block until the reset.
+- Only pure domains (no path, no exception inside that domain) go to DNS.
+
+## Security and circumvention
+
+| Circumvention | Response |
+|---|---|
+| Killing the agent | `KeepAlive` restarts it. The daemon kills apps on its own and DNS blocks whole domains. |
+| Killing or disabling the daemon | Needs sudo. Files with `chflags uchg` + the 30-min unlock cooldown, as today. |
+| Revoking Automation | The browser falls back to Accessibility, then to being closed. |
+| Another browser | Detected by LaunchServices and engine fingerprint, not by name. |
+| Private window | Chromium's AppleScript sees incognito windows; Accessibility sees all windows. |
+| Changing the system clock | Stage 7: block the Date & Time pane. The daemon also compares wall clock with monotonic time and treats jumps as tampering. |
+| Editing config | Only root can write, and every change goes through the lock logic. |
+
+## Signing and distribution
+
+- Developer ID + notarization, hardened runtime, **no sandbox**: Apple Events to arbitrary browsers, Accessibility and `libproc` don't fit the sandbox, and the App Store is not a target.
+- `com.apple.security.automation.apple-events` + `NSAppleEventsUsageDescription` in the agent.
+- No Network Extension in the MVP; it stays a possible successor to dnscrypt-proxy (stage 7).
+- Minimum macOS 14.
+- Bundle ID prefix `pl.mateusz.corncontrol` (`.agent`, `.daemon`), set in one place in `project.yml` so forks can change it.
+
+## Repository layout
+
+```
+corn-control/
+  project.yml                  # XcodeGen: the Xcode project is generated from YAML
+  CornCore/                    # Swift package + tests (also builds cornctl)
+  App/                         # CornControl.app (SwiftUI)
+  Agent/                       # corn-control-agent.app
+  Daemon/                      # corn-controld + launchd plist
+  Resources/blocked.html
+  corn-control-macos.sh        # current script, until the daemon takes over
+  docs/
+```
+
+The Linux script lives on the `linux` branch.
+
+## Stages
+
+| # | Stage | Checkable result |
+|---|---|---|
+| 0 | Skeleton: XcodeGen, `CornCore` with model, matching, scheduling, locks + tests; `cornctl` | `swift test` passes; `cornctl policy` answers whether a URL is blocked at a given time |
+| 1 | Daemon: store, XPC, schedule engine, locks; dev mode without root | `cornctl status` shows which blocks are active now |
+| 2 | Agent: Apple Events adapters, block page, app and unknown-browser closing | `youtube.com/shorts` and an app blocked on schedule |
+| 3 | Agent: Accessibility adapter | Same in Firefox, Zen and Ladybird |
+| 4 | UI: block list and editor, segments, locks, unlock, menu bar | everything set up without the CLI |
+| 5 | Allowances and notifications | 10 min/day and 30 min/segment allowances work |
+| 6 | Filters: DNS and pf moved into the daemon, blocklist subscriptions, block domains in DNS, `chflags` and cooldown | killing the agent doesn't unblock domains; ad filter can be switched on |
+| 7 | Daily use: a parallel week on the dev Mac; hardening (clock, Activity Monitor, Screen Time) | the app is the only blocker in use |
+| 8 | Later: week grid, pomodoro, timer, Frozen Turkey, statistics, maybe Network Extension | – |
+
+## Decisions
+
+1. Firefox and Zen are in daily use, so the Accessibility adapter is part of the MVP (stage 3), not "later".
+2. Tightening a locked block is always allowed.
+3. DNS blocklists are **Filters**, separate from Blocks (see above).
+4. The repo is in English.

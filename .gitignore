@@ -1,3 +1,13 @@
 .DS_Store
 *.swp
 *~
+
+# Swift / Xcode
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/
+xcuserdata/
+
+# Private notes (personal config, not for the public repo)
+notes/
