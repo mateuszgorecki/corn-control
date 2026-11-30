@@ -6,19 +6,22 @@ import UserNotifications
 /// and browsers the agent can't read.
 @MainActor
 final class Agent {
-    /// One running browser.
+    /// One running browser process.
     private struct Browser {
-        var bundleID: String
-        var access: TabAccess?
-        var tier1: Tier1State
+        var name: String
+        /// `nil` when its dictionary has no tab URL.
+        var session: BrowserSession?
+        var tier1: Tier1Tracker
         var scanning = false
         var lastFullScan: Date = .distantPast
+        /// Index into `pages` of the first block page this browser accepted.
+        var firstPage = 0
     }
 
     private let feed: PolicyFeed
-    private let page: BlockPage
+    /// Block pages in order of preference: the bundled file, then the `127.0.0.1` copy.
+    private let pages: [BlockPage]
     private let finder = BrowserFinder()
-    private let scanner = TabScanner()
     private let terminator: Terminator
     private let ownBundleID = Bundle.main.bundleIdentifier
     private var browsers: [pid_t: Browser] = [:]
@@ -28,9 +31,9 @@ final class Agent {
     /// Front tab about once a second, every tab every `fullScanInterval` seconds.
     private let fullScanInterval: TimeInterval = 10
 
-    init(feed: PolicyFeed, page: BlockPage) {
+    init(feed: PolicyFeed, pages: [BlockPage]) {
         self.feed = feed
-        self.page = page
+        self.pages = pages
         terminator = Terminator(control: WorkspaceProcesses()) { delay, work in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { work() } }
         }
@@ -54,7 +57,7 @@ final class Agent {
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
-        AgentLog.say("agent started, block page \(page.base.absoluteString)")
+        AgentLog.say("agent started, block pages \(pages.map(\.base.absoluteString).joined(separator: ", "))")
     }
 
     private func tick() {
@@ -78,11 +81,11 @@ final class Agent {
             let verdict = finder.verdict(for: url, bundleID: app.bundleIdentifier)
             if verdict.isBrowser {
                 if browsers[pid] == nil {
-                    let state: Tier1State = verdict.access == nil || app.bundleIdentifier == nil
-                        ? .unavailable("no tab URL in its scripting dictionary") : .pending
-                    browsers[pid] = Browser(bundleID: app.bundleIdentifier ?? url.path, access: verdict.access, tier1: state)
+                    let session = verdict.tabs.map { BrowserSession(pid: pid, dictionary: $0) }
+                    let tracker = Tier1Tracker(state: session == nil ? .unavailable("no tab URL in its scripting dictionary") : .pending)
+                    browsers[pid] = Browser(name: "\(app.bundleIdentifier ?? url.path) (pid \(pid))", session: session, tier1: tracker)
                 }
-                tier1 = browsers[pid]?.tier1
+                tier1 = browsers[pid]?.tier1.state
             }
             processes.append(RunningProcess(pid: pid, name: app.localizedName ?? url.lastPathComponent, identity: identity, browser: tier1))
         }
@@ -101,13 +104,14 @@ final class Agent {
     private func scanTabs(_ policy: EffectivePolicy) {
         guard policy.hasBlockingWebRules else { return }
         let now = Date()
+        // Each browser has its own queue: a stalled one only holds up its own next scan.
         for (pid, b) in browsers where !b.scanning {
-            guard let access = b.access else { continue }
-            if case .unavailable = b.tier1 { continue }
+            guard let session = b.session else { continue }
+            if case .unavailable = b.tier1.state { continue }
             let all = now.timeIntervalSince(b.lastFullScan) >= fullScanInterval
             browsers[pid]?.scanning = true
             if all { browsers[pid]?.lastFullScan = now }
-            scanner.scan(bundleID: b.bundleID, access: access, allTabs: all, policy: policy, page: page) { [weak self] result in
+            session.scan(allTabs: all, firstContact: b.tier1.firstContact, policy: policy, pages: pages, firstPage: b.firstPage) { [weak self] result in
                 self?.finished(pid: pid, result)
             }
         }
@@ -116,16 +120,17 @@ final class Agent {
     private func finished(pid: pid_t, _ result: ScanResult) {
         guard var b = browsers[pid] else { return }
         b.scanning = false
-        let before = b.tier1
-        switch result.status {
-        case .answered: b.tier1 = .working
-        case let .unavailable(why): b.tier1 = .unavailable(why)
-        case let .noAnswer(why): if before != .pending { AgentLog.say("\(b.bundleID) didn't answer: \(why)") }
+        let before = b.tier1.state
+        if let outcome = result.outcome { b.tier1.record(outcome) }
+        if let page = result.acceptedPage, page != b.firstPage {
+            AgentLog.say("\(b.name) refused \(pages[b.firstPage].base.scheme ?? "") block page, using \(pages[page].base.absoluteString)")
+            b.firstPage = page
         }
-        if b.tier1 != before { AgentLog.say("\(b.bundleID) tier 1: \(b.tier1)") }
+        if result.outcome == .timedOut { AgentLog.say("\(b.name) didn't answer: \(result.detail ?? "")") }
+        if b.tier1.state != before { AgentLog.say("\(b.name) tier 1: \(b.tier1.state)" + (result.detail.map { " — \($0)" } ?? "")) }
         browsers[pid] = b
-        for (from, to) in result.redirected { AgentLog.say("redirected \(b.bundleID): \(from) -> \(to)") }
-        if case .unavailable = b.tier1 { enforceProcesses() }
+        for (from, to) in result.redirected { AgentLog.say("redirected \(b.name): \(from) -> \(to)") }
+        if case .unavailable = b.tier1.state { enforceProcesses() }
     }
 
     // MARK: Notifications

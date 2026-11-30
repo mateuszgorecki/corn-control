@@ -9,7 +9,7 @@ final class BrowserFinder {
     struct Verdict {
         var isBrowser: Bool
         /// `nil` when the scripting dictionary exposes no tab URL.
-        var access: TabAccess?
+        var tabs: TabDictionary?
     }
 
     private var handlers: (https: Set<String>, http: Set<String>, html: Set<String>) = ([], [], [])
@@ -25,11 +25,11 @@ final class BrowserFinder {
                                    opensHTTPS: handlers.https.contains(path), opensHTTP: handlers.http.contains(path),
                                    opensHTML: handlers.html.contains(path), contents: Self.contents(of: url))
         let isBrowser = BrowserClassifier.isBrowser(facts)
-        let v = Verdict(isBrowser: isBrowser, access: isBrowser ? Self.tabAccess(of: url) : nil)
+        let v = Verdict(isBrowser: isBrowser, tabs: isBrowser ? Self.tabDictionary(of: url) : nil)
         verdicts[path] = v
         if isBrowser {
             let engine = BrowserClassifier.engine(contents: facts.contents).map { ", engine \($0.rawValue)" } ?? ""
-            AgentLog.say("browser: \(bundleID ?? path)\(engine), tier 1: \(v.access?.rawValue ?? "none")")
+            AgentLog.say("browser: \(bundleID ?? path)\(engine), tier 1: \(v.tabs?.access.rawValue ?? "none")")
         }
         return v
     }
@@ -67,13 +67,13 @@ final class BrowserFinder {
     }
 
     /// Tier-1 capability from the dictionary named by `OSAScriptingDefinition` in the app's Info.plist.
-    static func tabAccess(of app: URL) -> TabAccess? {
+    static func tabDictionary(of app: URL) -> TabDictionary? {
         guard let bundle = Bundle(url: app),
               let name = bundle.object(forInfoDictionaryKey: "OSAScriptingDefinition") as? String,
               let sdef = bundle.url(forResource: (name as NSString).deletingPathExtension,
                                     withExtension: (name as NSString).pathExtension.isEmpty ? "sdef" : (name as NSString).pathExtension),
               let data = try? Data(contentsOf: sdef)
         else { return nil }
-        return ScriptingDictionary.tabAccess(sdef: data)
+        return ScriptingDictionary.tabDictionary(sdef: data)
     }
 }

@@ -47,16 +47,25 @@ ctl import --from "$root/Agent/Tests/blocks.json"
 open -n "$agent" --args --dev "$store"
 for _ in $(seq 50); do grep -q "policy source updated" "$store/agent.log" 2>/dev/null && break; sleep 0.2; done
 
+# The 127.0.0.1 fallback page serves blocked.html and nothing else.
+local_page="$(grep -o 'http://127\.0\.0\.1:[0-9]*/blocked\.html' "$store/agent.log" | head -1)"
+[[ -n "$local_page" ]] || fail "no 127.0.0.1 block page"
+curl -fsS "$local_page?url=x&block=y" | grep -q "<title>Blocked</title>" || fail "$local_page did not serve the block page"
+[[ "$(curl -s -o /dev/null -w '%{http_code}' "${local_page%/blocked.html}/etc/passwd")" == 404 ]] || fail "the block page server answered another path"
+
 # 1. Tier 1 in Safari.
+redirected='redirected com\.apple\.Safari \(pid [0-9]+\): https://www\.youtube\.com/shorts/'
+start=$(date +%s)
 open -a Safari "https://www.youtube.com/shorts/aqz-KE-bpKQ"
-for _ in $(seq 40); do grep -q "redirected com.apple.Safari: https://www.youtube.com/shorts/" "$store/agent.log" && break; sleep 0.25; done
-grep -q "redirected com.apple.Safari: https://www.youtube.com/shorts/" "$store/agent.log" || fail "shorts tab was not redirected"
+for _ in $(seq 40); do grep -qE "$redirected" "$store/agent.log" && break; sleep 0.25; done
+grep -qE "$redirected" "$store/agent.log" || fail "shorts tab was not redirected"
+echo "shorts redirected within $(($(date +%s) - start)) s of opening (whole seconds)"
 grep "redirected com.apple.Safari" "$store/agent.log"
 sleep 2
 shoot "$out/safari-shorts-blocked.png"
 open -a Safari "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
 sleep 4
-if grep -q "redirected com.apple.Safari: https://www.youtube.com/watch" "$store/agent.log"; then fail "watch tab was redirected"; fi
+if grep -qE 'redirected com\.apple\.Safari \(pid [0-9]+\): https://www\.youtube\.com/watch' "$store/agent.log"; then fail "watch tab was redirected"; fi
 alive Safari || fail "Safari was closed"
 shoot "$out/safari-watch-stays.png"
 

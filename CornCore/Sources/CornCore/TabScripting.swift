@@ -8,39 +8,73 @@ public enum TabAccess: String, Hashable, Sendable {
     case currentTab = "current tab"
 }
 
+/// The Apple Event codes tier 1 needs, read from a browser's scripting definition. With them the agent
+/// builds object specifiers itself and sends events to one process, never through AppleScript terminology.
+public struct TabDictionary: Hashable, Sendable {
+    public var access: TabAccess
+    /// Class code of `window` (`cwin` unless the dictionary redefines it).
+    public var windowClass: String
+    /// Class code of `tab`, e.g. `bTab`.
+    public var tabClass: String
+    /// Code of the window's `active tab` / `current tab` property.
+    public var visibleTab: String
+    /// Code of the tab's `URL` property, e.g. `pURL` or `URL `.
+    public var url: String
+
+    public init(access: TabAccess, windowClass: String = "cwin", tabClass: String, visibleTab: String, url: String) {
+        self.access = access
+        self.windowClass = windowClass
+        self.tabClass = tabClass
+        self.visibleTab = visibleTab
+        self.url = url
+    }
+}
+
 /// Tier-1 capability detection from an app's scripting definition (`.sdef`).
 public enum ScriptingDictionary {
     /// `nil` unless the dictionary has a `tab` class with a `URL` property and a window property
-    /// `active tab` or `current tab`.
-    public static func tabAccess(sdef: Data) -> TabAccess? {
+    /// `active tab` or `current tab`, all with four-character codes.
+    public static func tabDictionary(sdef: Data) -> TabDictionary? {
         let reader = SdefReader()
         let parser = XMLParser(data: sdef)
         parser.shouldResolveExternalEntities = false
         parser.delegate = reader
         guard parser.parse() else { return nil }
-        guard reader.properties["tab", default: []].contains("url") else { return nil }
-        let window = reader.properties["window", default: []]
-        if window.contains(TabAccess.activeTab.rawValue) { return .activeTab }
-        if window.contains(TabAccess.currentTab.rawValue) { return .currentTab }
+        guard let url = reader.properties["tab"]?["url"], let tabClass = reader.classCodes["tab"] else { return nil }
+        let window = reader.properties["window", default: [:]]
+        let windowClass = reader.classCodes["window"] ?? "cwin"
+        for access in [TabAccess.activeTab, .currentTab] {
+            if let code = window[access.rawValue] {
+                return TabDictionary(access: access, windowClass: windowClass, tabClass: tabClass, visibleTab: code, url: url)
+            }
+        }
         return nil
     }
+
+    /// The tab access style alone.
+    public static func tabAccess(sdef: Data) -> TabAccess? { tabDictionary(sdef: sdef)?.access }
 }
 
-/// Collects property names per class (lowercased), merging `class-extension` elements into the class they extend.
+/// Collects property codes per class (names lowercased), merging `class-extension` elements into the
+/// class they extend. Codes that are not exactly four bytes are ignored.
 private final class SdefReader: NSObject, XMLParserDelegate {
-    var properties: [String: Set<String>] = [:]
+    var properties: [String: [String: String]] = [:]
+    var classCodes: [String: String] = [:]
     private var classStack: [String?] = []
 
     func parser(_ parser: XMLParser, didStartElement element: String, namespaceURI: String?, qualifiedName: String?,
                 attributes: [String: String] = [:]) {
         switch element {
         case "class":
-            classStack.append(attributes["name"]?.lowercased())
+            let name = attributes["name"]?.lowercased()
+            if let name, let code = attributes["code"], code.utf8.count == 4 { classCodes[name] = code }
+            classStack.append(name)
         case "class-extension":
             classStack.append(attributes["extends"]?.lowercased())
         case "property":
-            if let cls = classStack.last ?? nil, let name = attributes["name"]?.lowercased() {
-                properties[cls, default: []].insert(name)
+            if let cls = classStack.last ?? nil, let name = attributes["name"]?.lowercased(),
+               let code = attributes["code"], code.utf8.count == 4 {
+                properties[cls, default: [:]][name] = code
             }
         default:
             break
@@ -49,57 +83,5 @@ private final class SdefReader: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didEndElement element: String, namespaceURI: String?, qualifiedName: String?) {
         if element == "class" || element == "class-extension", !classStack.isEmpty { classStack.removeLast() }
-    }
-}
-
-/// AppleScript source for one tier-1 browser. Compiled once by the agent; its handlers are called with
-/// parameters, so no URL is ever pasted into source.
-public enum TabScript {
-    /// Handler names (lowercase, as AppleScript stores them).
-    public static let frontURL = "fronturl"
-    public static let allURLs = "allurls"
-    public static let replaceFront = "replacefront"
-    public static let replaceTab = "replacetab"
-
-    /// `fronturl()` → URL of the front window's visible tab or "";
-    /// `allurls()` → a list per window of tab URLs;
-    /// `replacefront(old, new)` and `replacetab(w, t, old, new)` set a tab's URL only if it still is `old`,
-    /// and return whether they did.
-    public static func source(bundleID: String, access: TabAccess) -> String {
-        let id = bundleID.replacingOccurrences(of: "\\", with: "").replacingOccurrences(of: "\"", with: "")
-        let tab = access.rawValue
-        return """
-        on \(frontURL)()
-            tell application id "\(id)"
-                if (count of windows) is 0 then return ""
-                set u to URL of \(tab) of window 1
-                if u is missing value then return ""
-                return u
-            end tell
-        end \(frontURL)
-
-        on \(allURLs)()
-            tell application id "\(id)"
-                return URL of every tab of every window
-            end tell
-        end \(allURLs)
-
-        on \(replaceFront)(oldURL, newURL)
-            tell application id "\(id)"
-                if (count of windows) is 0 then return false
-                if URL of \(tab) of window 1 is not oldURL then return false
-                set URL of \(tab) of window 1 to newURL
-                return true
-            end tell
-        end \(replaceFront)
-
-        on \(replaceTab)(w, t, oldURL, newURL)
-            tell application id "\(id)"
-                if URL of tab t of window w is not oldURL then return false
-                set URL of tab t of window w to newURL
-                return true
-            end tell
-        end \(replaceTab)
-        """
     }
 }

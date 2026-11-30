@@ -3,132 +3,194 @@ import CornCore
 
 /// What one scan of a browser's tabs found and did.
 struct ScanResult: Sendable {
-    enum Status: Sendable {
-        /// The browser answered (even "no window").
-        case answered
-        /// The browser didn't answer: not running, busy or the Automation prompt is still open.
-        case noAnswer(String)
-        /// Tier 1 can't work: the script doesn't compile or Automation was denied.
-        case unavailable(String)
-    }
-
-    var status: Status
-    /// `(original, block page)` for every tab that was sent to the block page.
+    /// `nil` when the scan didn't reach the browser in a way that says anything (it quit meanwhile).
+    var outcome: Tier1Tracker.Outcome?
+    var detail: String?
+    /// `(original, block page)` for every tab that left a blocked URL.
     var redirected: [(String, String)] = []
+    /// The first block page this browser accepted, so later redirects start there.
+    var acceptedPage: Int?
 }
 
-/// Runs the compiled tier-1 scripts. Every script is compiled once per browser and only touched on
-/// one serial queue, so the main thread never waits for an Apple Event.
-final class TabScanner: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "pl.mateusz.corncontrol.agent.scripts")
-    /// Compiled scripts per bundle ID; touched on `queue` only.
-    private var scripts: [String: NSAppleScript] = [:]
+/// Tier 1 for one running browser process. Apple Events go to its PID (never to a bundle ID, so a second
+/// instance is a separate target and nothing gets launched), each with a bounded wait, on a queue of its
+/// own so a stalled browser never delays another one.
+final class BrowserSession: @unchecked Sendable {
+    let pid: pid_t
+    let dictionary: TabDictionary
+    private let queue: DispatchQueue
 
-    /// Reads the front tab (or all tabs) of `bundleID`, sends tabs that `policy` blocks to the block page
+    /// Wait for one event; the first contact may sit on the Automation prompt.
+    static let eventTimeout: TimeInterval = 2
+    static let firstContactTimeout: TimeInterval = 60
+
+    init(pid: pid_t, dictionary: TabDictionary) {
+        self.pid = pid
+        self.dictionary = dictionary
+        queue = DispatchQueue(label: "pl.mateusz.corncontrol.agent.browser.\(pid)")
+    }
+
+    /// Reads the front tab (or all tabs), sends blocked ones to the first block page that takes,
     /// and calls `done` on the main actor.
-    func scan(bundleID: String, access: TabAccess, allTabs: Bool, policy: EffectivePolicy, page: BlockPage,
+    func scan(allTabs: Bool, firstContact: Bool, policy: EffectivePolicy, pages: [BlockPage], firstPage: Int,
               done: @escaping @MainActor @Sendable (ScanResult) -> Void) {
         queue.async { [self] in
-            let result = scanNow(bundleID: bundleID, access: access, allTabs: allTabs, policy: policy, page: page)
+            let events = Events(pid: pid, codes: dictionary, timeout: firstContact ? Self.firstContactTimeout : Self.eventTimeout)
+            let redirector = Redirector(pages: pages, policy: policy, settle: { usleep(300_000) })
+            let result = Self.scanNow(events, allTabs: allTabs, redirector: redirector, firstPage: firstPage)
             DispatchQueue.main.async { MainActor.assumeIsolated { done(result) } }
         }
     }
 
-    private func scanNow(bundleID: String, access: TabAccess, allTabs: Bool, policy: EffectivePolicy, page: BlockPage) -> ScanResult {
-        let script: NSAppleScript
-        switch compiled(bundleID: bundleID, access: access) {
-        case let .success(s): script = s
-        case let .failure(e): return ScanResult(status: .unavailable("script doesn't compile: \(e)"))
-        }
-        var result = ScanResult(status: .answered)
-        if allTabs {
-            let urls: NSAppleEventDescriptor
-            switch call(script, TabScript.allURLs, []) {
-            case let .success(d): urls = d
-            case let .failure(e): return ScanResult(status: e.status)
-            }
-            for w in stride(from: 1, through: urls.numberOfItems, by: 1) {
-                guard let tabs = urls.atIndex(w) else { continue }
-                for t in stride(from: 1, through: tabs.numberOfItems, by: 1) {
-                    guard let url = tabs.atIndex(t)?.stringValue, let target = policy.redirect(url, to: page) else { continue }
-                    let args = [NSAppleEventDescriptor(int32: Int32(w)), NSAppleEventDescriptor(int32: Int32(t)),
-                                NSAppleEventDescriptor(string: url), NSAppleEventDescriptor(string: target)]
-                    if case .success(let d) = call(script, TabScript.replaceTab, args), d.booleanValue {
-                        result.redirected.append((url, target))
+    private static func scanNow(_ events: Events, allTabs: Bool, redirector: Redirector, firstPage: Int) -> ScanResult {
+        var result = ScanResult(outcome: .answered)
+        do {
+            var tabs: [EventTab] = []
+            if allTabs {
+                for (w, urls) in try events.allURLs().enumerated() {
+                    for (t, url) in urls.enumerated() where url.map({ redirector.block(for: $0) != nil }) ?? false {
+                        tabs.append(EventTab(events: events, specifier: events.tab(t + 1, ofWindow: w + 1)))
                     }
                 }
+            } else {
+                let front = EventTab(events: events, specifier: events.visibleTab())
+                if let url = try front.url(), redirector.block(for: url) != nil { tabs.append(front) }
             }
-        } else {
-            let url: String
-            switch call(script, TabScript.frontURL, []) {
-            case let .success(d): url = d.stringValue ?? ""
-            case let .failure(e): return ScanResult(status: e.status)
+            var first = firstPage
+            for tab in tabs {
+                guard let original = try tab.url(), let block = redirector.block(for: original) else { continue }
+                switch try redirector.redirect(tab, original: original, block: block, first: first) {
+                case let .redirected(target, page):
+                    result.redirected.append((original, target))
+                    result.acceptedPage = page
+                    first = page
+                case .moved:
+                    continue
+                case .refused:
+                    return ScanResult(outcome: .refused, detail: "kept \(original)")
+                }
             }
-            if let target = policy.redirect(url, to: page),
-               case .success(let d) = call(script, TabScript.replaceFront, [NSAppleEventDescriptor(string: url), NSAppleEventDescriptor(string: target)]),
-               d.booleanValue {
-                result.redirected.append((url, target))
+        } catch let error as EventError {
+            switch error.number {
+            case EventError.notPermitted: return ScanResult(outcome: .denied, detail: error.description)
+            case EventError.timedOut: return ScanResult(outcome: .timedOut, detail: error.description)
+            case EventError.noSuchProcess: return ScanResult(outcome: nil, detail: error.description)
+            // Anything else (no window, a tab closed meanwhile) means the browser answered.
+            default: result.detail = error.description
             }
+        } catch {
+            result.detail = "\(error)"
         }
         return result
     }
+}
 
-    private func compiled(bundleID: String, access: TabAccess) -> Result<NSAppleScript, ScriptError> {
-        if let s = scripts[bundleID] { return .success(s) }
-        guard let script = NSAppleScript(source: TabScript.source(bundleID: bundleID, access: access)) else {
-            return .failure(ScriptError(number: 0, message: "NSAppleScript refused the source"))
+/// A tab reached through an object specifier.
+struct EventTab: TabHandle {
+    let events: Events
+    let specifier: NSAppleEventDescriptor
+
+    func url() throws -> String? { try events.get(events.property(events.codes.url, of: specifier)).stringValue }
+    func setURL(_ url: String) throws { try events.set(events.property(events.codes.url, of: specifier), to: url) }
+}
+
+/// Builds and sends `core` events to one process with the codes from its scripting dictionary.
+struct Events {
+    let pid: pid_t
+    let codes: TabDictionary
+    let timeout: TimeInterval
+
+    /// `<visible tab> of window 1`
+    func visibleTab() -> NSAppleEventDescriptor { property(codes.visibleTab, of: window(.index(1))) }
+
+    /// `tab t of window w`
+    func tab(_ t: Int, ofWindow w: Int) -> NSAppleEventDescriptor { element(codes.tabClass, .index(t), of: window(.index(w))) }
+
+    /// `URL of every tab of every window`, one list per window.
+    func allURLs() throws -> [[String?]] {
+        let every = property(codes.url, of: element(codes.tabClass, .all, of: window(.all)))
+        let reply = try get(every)
+        return (0 ..< reply.numberOfItems).map { w in
+            guard let tabs = reply.atIndex(w + 1) else { return [] }
+            return (0 ..< tabs.numberOfItems).map { tabs.atIndex($0 + 1)?.stringValue }
         }
-        var info: NSDictionary?
-        guard script.compileAndReturnError(&info) else { return .failure(ScriptError(info)) }
-        scripts[bundleID] = script
-        return .success(script)
     }
 
-    /// Calls a handler of `script` with positional parameters.
-    private func call(_ script: NSAppleScript, _ handler: String, _ args: [NSAppleEventDescriptor]) -> Result<NSAppleEventDescriptor, ScriptError> {
-        let params = NSAppleEventDescriptor.list()
-        for (i, a) in args.enumerated() { params.insert(a, at: i + 1) }
-        let event = NSAppleEventDescriptor(eventClass: fourCC("ascr"), eventID: fourCC("psbr"),
-                                           targetDescriptor: .currentProcess(), returnID: AEReturnID(kAutoGenerateReturnID),
-                                           transactionID: AETransactionID(kAnyTransactionID))
-        event.setParam(NSAppleEventDescriptor(string: handler), forKeyword: fourCC("snam"))
-        event.setParam(params, forKeyword: fourCC("----"))
-        var info: NSDictionary?
-        let reply = script.executeAppleEvent(event, error: &info)
-        if let info { return .failure(ScriptError(info)) }
-        return .success(reply)
+    func get(_ specifier: NSAppleEventDescriptor) throws -> NSAppleEventDescriptor {
+        let event = make("core", "getd")
+        event.setParam(specifier, forKeyword: code("----"))
+        return try send(event)
+    }
+
+    func set(_ specifier: NSAppleEventDescriptor, to value: String) throws {
+        let event = make("core", "setd")
+        event.setParam(specifier, forKeyword: code("----"))
+        event.setParam(NSAppleEventDescriptor(string: value), forKeyword: code("data"))
+        _ = try send(event)
+    }
+
+    enum Index { case index(Int), all }
+
+    private func window(_ i: Index) -> NSAppleEventDescriptor { element(codes.windowClass, i, of: .null()) }
+
+    func property(_ p: String, of container: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        specifier(want: "prop", form: "prop", selector: NSAppleEventDescriptor(typeCode: code(p)), from: container)
+    }
+
+    private func element(_ cls: String, _ i: Index, of container: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        let selector: NSAppleEventDescriptor
+        switch i {
+        case let .index(n): selector = NSAppleEventDescriptor(int32: Int32(n))
+        case .all:
+            var all = code("all ")
+            selector = NSAppleEventDescriptor(descriptorType: code("abso"), bytes: &all, length: 4)!
+        }
+        return specifier(want: cls, form: "indx", selector: selector, from: container)
+    }
+
+    private func specifier(want: String, form: String, selector: NSAppleEventDescriptor, from: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        let record = NSAppleEventDescriptor.record()
+        record.setDescriptor(NSAppleEventDescriptor(typeCode: code(want)), forKeyword: code("want"))
+        record.setDescriptor(NSAppleEventDescriptor(enumCode: code(form)), forKeyword: code("form"))
+        record.setDescriptor(selector, forKeyword: code("seld"))
+        record.setDescriptor(from, forKeyword: code("from"))
+        return record.coerce(toDescriptorType: code("obj ")) ?? record
+    }
+
+    private func make(_ suite: String, _ id: String) -> NSAppleEventDescriptor {
+        NSAppleEventDescriptor(eventClass: code(suite), eventID: code(id),
+                               targetDescriptor: NSAppleEventDescriptor(processIdentifier: pid),
+                               returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+    }
+
+    private func send(_ event: NSAppleEventDescriptor) throws -> NSAppleEventDescriptor {
+        let reply: NSAppleEventDescriptor
+        do {
+            reply = try event.sendEvent(options: [.waitForReply, .canInteract], timeout: timeout)
+        } catch {
+            throw EventError(number: (error as NSError).code, message: error.localizedDescription)
+        }
+        if let n = reply.paramDescriptor(forKeyword: code("errn"))?.int32Value, n != 0 {
+            throw EventError(number: Int(n), message: reply.paramDescriptor(forKeyword: code("errs"))?.stringValue ?? "error \(n)")
+        }
+        return reply.paramDescriptor(forKeyword: code("----")) ?? .null()
     }
 }
 
-struct ScriptError: Error, CustomStringConvertible {
+struct EventError: Error, CustomStringConvertible {
     var number: Int
     var message: String
-
-    init(number: Int, message: String) {
-        self.number = number
-        self.message = message
-    }
-
-    init(_ info: NSDictionary?) {
-        number = (info?[NSAppleScript.errorNumber] as? Int) ?? 0
-        message = (info?[NSAppleScript.errorMessage] as? String) ?? "unknown error"
-    }
 
     var description: String { "\(message) (\(number))" }
 
     /// errAEEventNotPermitted: the user denied Automation for this browser.
     static let notPermitted = -1743
-    /// The target didn't answer in time, quit, or the connection broke.
-    static let noAnswerCodes: Set<Int> = [-1712, -600, -609, -903]
-
-    var status: ScanResult.Status {
-        if number == Self.notPermitted { return .unavailable("Automation denied") }
-        if Self.noAnswerCodes.contains(number) { return .noAnswer(description) }
-        // Any other error (no window, odd tab) means the browser did answer.
-        return .answered
-    }
+    /// errAETimeout
+    static let timedOut = -1712
+    /// procNotFound: the process quit.
+    static let noSuchProcess = -600
 }
 
-func fourCC(_ s: String) -> UInt32 {
+func code(_ s: String) -> UInt32 {
     s.utf8.reduce(0) { $0 << 8 | UInt32($1) }
 }

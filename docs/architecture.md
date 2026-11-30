@@ -61,7 +61,7 @@ Checked on the dev Mac:
 
 For each running browser the agent picks the best tier available:
 
-1. **Apple Events.** Capability is detected at runtime from the app's scripting dictionary (the `.sdef` named by `OSAScriptingDefinition` in its `Info.plist`): a `tab` class with a `URL` property, reached through the window's `active tab` or `current tab`. Read the URL about once a second; on a match, set it to the block page with a return address. Works for every Chromium and WebKit browser that keeps the standard dictionary, including new ones.
+1. **Apple Events.** Capability is detected at runtime from the app's scripting dictionary (the `.sdef` named by `OSAScriptingDefinition` in its `Info.plist`): a `tab` class with a `URL` property, reached through the window's `active tab` or `current tab`; the agent takes the four-character codes of these from the dictionary. Read the URL about once a second; on a match, set it to the block page with a return address. Works for every Chromium and WebKit browser that keeps the standard dictionary, including new ones.
 2. **Accessibility.** For Firefox, Zen, Ladybird and any browser without AppleScript: read the URL from the focused window's `AXWebArea` (`AXURL`) or the address bar text field. On a match, put the block page URL in the address bar (focus it, set `AXValue`, confirm), or close the tab with `⌘W`. Needs the Accessibility permission once for the agent.
 3. **DNS.** Pure-domain rules of active blocks also go to the resolver, so a browser the agent can't read still can't reach `reddit.com`. Paths and exceptions can't be expressed in DNS.
 4. **Close.** A browser with no working tier 1 or 2 (permission denied, unknown UI) is closed while any block with path rules or exceptions is active.
@@ -109,12 +109,12 @@ flowchart LR
 
 ### 2. `corn-control-agent`: user-session agent
 - A helper `.app` inside the bundle, registered with `SMAppService.agent`, `KeepAlive`. It needs its own bundle because macOS ties the Automation and Accessibility permissions to a bundle ID.
-- **Browser adapters**: the tiers above. Only talks to browsers that are already running, because an Apple Event would otherwise launch the app. Uses `NSAppleScript` compiled once (or raw `NSAppleEventDescriptor`), not `osascript`. Every ~10 s it also reads all tabs to catch background video.
+- **Browser adapters**: the tiers above. Only talks to browsers that are already running, because an Apple Event would otherwise launch the app. Sends raw `NSAppleEventDescriptor` events (`get`/`set` on object specifiers built from the dictionary's codes) to the browser's PID, so every instance is a separate target and nothing is ever launched; no `NSAppleScript`, no `osascript`. Each browser process has its own queue and every event waits at most 2 s (60 s for the first one, which may sit on the Automation prompt); two timeouts in a row count as no tier 1. Every ~10 s it also reads all tabs to catch background video.
 - **Policy**: asks the daemon for a snapshot every 2 s and computes the effective policy from it every second, so schedule changes apply even between answers; the last snapshot is kept while the daemon is unreachable.
 - **Apps**: listens to `NSWorkspace.didLaunchApplicationNotification` and `didActivateApplicationNotification`, and checks running apps every second, so an app also closes when its block starts; `terminate`, then `forceTerminate` after 2 s; shows a notification.
 - **Allowance metering**: counts the frontmost app and the active tab of the frontmost browser, only while the user is active (`CGEventSource.secondsSinceLastEventType` < 180 s). Reports to the daemon every 5–10 s.
 - **Notifications**: block start and end, warning N minutes ahead, allowance used up.
-- **Block page**: a local HTML file in the bundle (`blocked.html?url=…&block=…`). If a browser refuses a `file://` URL set from a script, the agent serves it over HTTP on `127.0.0.1`.
+- **Block page**: a local HTML file in the bundle (`blocked.html?url=…&block=…`). If a browser refuses a `file://` URL set from a script (the tab still shows the blocked URL after the set), the agent uses the copy it serves over HTTP on `127.0.0.1` for that browser from then on; if that is refused too, the browser has no working tier 1 and is closed.
 
 ### 3. `CornControl.app`: UI (SwiftUI, default controls for now)
 - **Menu bar**: active blocks, allowance left, open window.

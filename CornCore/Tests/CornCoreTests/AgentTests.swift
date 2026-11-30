@@ -85,7 +85,8 @@ import Testing
           </class>
         </suite>
         """)
-        #expect(ScriptingDictionary.tabAccess(sdef: data) == .currentTab)
+        #expect(ScriptingDictionary.tabDictionary(sdef: data)
+            == TabDictionary(access: .currentTab, windowClass: "cwin", tabClass: "bTab", visibleTab: "cTab", url: "pURL"))
     }
 
     @Test func chromiumStyleActiveTab() {
@@ -102,7 +103,9 @@ import Testing
           </class>
         </suite>
         """)
-        #expect(ScriptingDictionary.tabAccess(sdef: data) == .activeTab)
+        // Trailing spaces are part of four-character codes.
+        #expect(ScriptingDictionary.tabDictionary(sdef: data)
+            == TabDictionary(access: .activeTab, windowClass: "cwin", tabClass: "CrTb", visibleTab: "acTa", url: "URL "))
     }
 
     @Test func noTabURLMeansNoTier1() {
@@ -128,13 +131,14 @@ import Testing
         """)
         #expect(ScriptingDictionary.tabAccess(sdef: unreachable) == nil)
         #expect(ScriptingDictionary.tabAccess(sdef: Data("not xml".utf8)) == nil)
-    }
-
-    @Test func scriptNeverEmbedsAQuoteFromTheBundleID() {
-        let src = TabScript.source(bundleID: "com.example\" to quit", access: .activeTab)
-        #expect(src.contains("tell application id \"com.example to quit\""))
-        #expect(src.contains("URL of active tab of window 1"))
-        #expect(TabScript.source(bundleID: "com.example", access: .currentTab).contains("URL of current tab of window 1"))
+        // Without codes the agent can't build events.
+        let noCodes = sdef("""
+        <suite name="Example" code="exmp">
+          <class name="window" code="cwin"><property name="current tab" type="tab"/></class>
+          <class name="tab" code="bTab"><property name="URL" code="pURL" type="text"/></class>
+        </suite>
+        """)
+        #expect(ScriptingDictionary.tabAccess(sdef: noCodes) == nil)
     }
 }
 
@@ -149,31 +153,90 @@ import Testing
         EffectivePolicy(configuration: Configuration(blocks: [shorts, social, metered, tools]), at: .now)
     }
 
-    @Test func redirectCarriesReturnAddressAndBlockName() throws {
+    let served = BlockPage(base: URL(string: "http://127.0.0.1:52123/blocked.html")!)
+
+    func redirector(_ policy: EffectivePolicy) -> Redirector {
+        Redirector(pages: [page, served], policy: policy, settle: {})
+    }
+
+    @Test func blockPageCarriesReturnAddressAndBlockName() throws {
         let original = "https://www.video.example/shorts/abc?x=1&y=2#t"
-        let target = try #require(policy.redirect(original, to: page))
+        #expect(redirector(policy).block(for: original)?.name == "Shorts")
+        let target = page.url(for: original, block: "Shorts")
         #expect(target.hasPrefix(page.base.absoluteString + "?url="))
         let items = try #require(URLComponents(string: target)?.queryItems)
         #expect(items.first { $0.name == "url" }?.value == original)
         #expect(items.first { $0.name == "block" }?.value == "Shorts")
-        #expect(policy.redirect("https://www.video.example/watch?v=abc", to: page) == nil)
+        #expect(redirector(policy).block(for: "https://www.video.example/watch?v=abc") == nil)
     }
 
-    @Test func redirectRespectsExceptionsAndAllowance() throws {
-        #expect(policy.redirect("https://social.example/feed", to: page) != nil)
-        #expect(policy.redirect("https://social.example/messages/1", to: page) == nil)
+    @Test func redirectRespectsExceptionsAndAllowance() {
+        let r = redirector(policy)
+        #expect(r.block(for: "https://social.example/feed")?.name == "Social & co")
+        #expect(r.block(for: "https://social.example/messages/1") == nil)
         // Allowance left: metering, not blocking.
-        #expect(policy.redirect("https://news.example/", to: page) == nil)
-        #expect(policy.redirect("about:blank", to: page) == nil)
+        #expect(r.block(for: "https://news.example/") == nil)
+        #expect(r.block(for: "about:blank") == nil)
     }
 
-    @Test func blockPageIsNeverRedirected() {
-        let served = BlockPage(base: URL(string: "http://127.0.0.1:52123/blocked.html")!)
-        let everything = EffectivePolicy(configuration: Configuration(blocks: [Block(name: "All", web: ["*"])]), at: .now)
-        let target = served.url(for: "https://a.example/", block: "All")
-        #expect(served.contains(target))
-        #expect(everything.redirect(target, to: served) == nil)
-        #expect(everything.redirect("http://127.0.0.1:52123/other", to: served) != nil)
+    @Test func blockPagesAreNeverRedirected() {
+        let everything = redirector(EffectivePolicy(configuration: Configuration(blocks: [Block(name: "All", web: ["*"])]), at: .now))
+        #expect(everything.block(for: served.url(for: "https://a.example/", block: "All")) == nil)
+        #expect(everything.block(for: page.url(for: "https://a.example/", block: "All")) == nil)
+        #expect(everything.block(for: "http://127.0.0.1:52123/other") != nil)
+    }
+
+    /// The fallback chain: the file page, then the localhost page, then refusal (which closes the browser).
+    @Test func refusedFilePageFallsBackToLocalhost() throws {
+        let r = redirector(policy)
+        let shortsURL = "https://video.example/shorts/1"
+        let block = try #require(r.block(for: shortsURL))
+
+        let accepting = FakeTab(url: shortsURL, accepts: { _ in true })
+        #expect(try r.redirect(accepting, original: shortsURL, block: block) == .redirected(to: page.url(for: shortsURL, block: "Shorts"), page: 0))
+
+        let noFiles = FakeTab(url: shortsURL, accepts: { !$0.hasPrefix("file:") })
+        #expect(try r.redirect(noFiles, original: shortsURL, block: block) == .redirected(to: served.url(for: shortsURL, block: "Shorts"), page: 1))
+        #expect(noFiles.sets.count == 2)
+
+        // A browser that refused the file page before starts at localhost.
+        let again = FakeTab(url: shortsURL, accepts: { !$0.hasPrefix("file:") })
+        #expect(try r.redirect(again, original: shortsURL, block: block, first: 1) == .redirected(to: served.url(for: shortsURL, block: "Shorts"), page: 1))
+        #expect(again.sets.count == 1)
+
+        let stubborn = FakeTab(url: shortsURL, accepts: { _ in false })
+        #expect(try r.redirect(stubborn, original: shortsURL, block: block) == .refused)
+        #expect(stubborn.sets.count == 2)
+
+        let moved = FakeTab(url: "https://video.example/watch", accepts: { _ in true })
+        #expect(try r.redirect(moved, original: shortsURL, block: block) == .moved)
+        #expect(moved.sets.isEmpty)
+    }
+
+    @Test func refusalAndTimeoutsMakeTier1Unavailable() {
+        var t = Tier1Tracker()
+        #expect(t.firstContact)
+        t.record(.timedOut)
+        #expect(t.state == .pending && !t.firstContact)
+        t.record(.answered)
+        #expect(t.state == .working && t.timeouts == 0)
+        t.record(.timedOut)
+        #expect(t.state == .working)
+        t.record(.timedOut)
+        #expect(t.state == .unavailable("no answer to 2 Apple Events in a row"))
+        t.record(.answered)  // unavailable is final for this process
+        #expect(t.state != .working)
+
+        var refusing = Tier1Tracker(state: .working)
+        refusing.record(.refused)
+        #expect(refusing.state == .unavailable("the browser refused every block page"))
+        var denied = Tier1Tracker()
+        denied.record(.denied)
+        #expect(denied.state == .unavailable("Automation denied"))
+
+        // The planner then closes it while a path rule is active.
+        let p = RunningProcess(pid: 3, name: "R", identity: AppIdentity(bundleID: "com.example.r", path: "/A/R.app"), browser: refusing.state)
+        #expect(ClosePlanner.orders(for: [p], policy: policy).map(\.pid) == [3])
     }
 
     @Test func appMatchingByBundleIDAndPath() {
@@ -203,6 +266,25 @@ import Testing
         let selfBlock = EffectivePolicy(configuration: Configuration(blocks: [Block(name: "S", apps: [.bundle(id: "com.example.agent", path: "")])]), at: .now)
         let me = RunningProcess(pid: 9, name: "Agent", identity: AppIdentity(bundleID: "com.example.agent", path: "/A/Agent.app"))
         #expect(ClosePlanner.orders(for: [me], policy: selfBlock, ownBundleID: "com.example.agent").isEmpty)
+    }
+}
+
+/// A tab that keeps its URL unless `accepts` says the browser loads the new one.
+final class FakeTab: TabHandle {
+    var current: String?
+    var sets: [String] = []
+    let accepts: (String) -> Bool
+
+    init(url: String?, accepts: @escaping (String) -> Bool) {
+        current = url
+        self.accepts = accepts
+    }
+
+    func url() throws -> String? { current }
+
+    func setURL(_ url: String) throws {
+        sets.append(url)
+        if accepts(url) { current = url }
     }
 }
 
