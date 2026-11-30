@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # Live check of the dev agent against a dev daemon in a GUI session, with Safari:
-#   1. a youtube.com/shorts tab is sent to the block page within 2 s, a /watch tab stays;
+#   1. tier 1 (Apple Events): a youtube.com/shorts tab is sent to the block page within 2 s, a /watch tab stays;
 #   2. Calculator (in the "Calculator" block) is closed within 3 s of launch, and launches normally
-#      once the block is disabled.
-# Needs the Automation grant "CornControlAgent -> Safari"; without it the agent closes Safari (tier 4)
-# and step 1 fails. Leaves a screenshot in OUT (default: a temp dir, printed at the end).
+#      once the block is disabled;
+#   3. tier 2 (Accessibility): the agent restarted with the test switch `--tier2 com.apple.Safari`
+#      sends a Short to the block page within 2 s through the address bar, and a /watch tab stays.
+# Needs the grants "CornControlAgent -> Safari" (Automation) and Accessibility for CornControlAgent;
+# without them the agent closes Safari (tier 4) and steps 1 or 3 fail. Steps 1 and 3 need a real Short
+# (YouTube sends other IDs from /shorts/ to /watch at once; set SHORT_ID to another one if this one is
+# gone) and YouTube's consent page already answered in Safari.
+# Leaves screenshots in OUT (default: a temp dir, printed at the end).
 #
 #   Agent/Tests/dev-live.sh [OUT]
 #
@@ -18,6 +23,7 @@ cornctl="$root/CornCore/.build/debug/cornctl"
 work="$(mktemp -d -t corn-control-live)"
 out="${1:-$work}"
 store="$work/store"
+short="${SHORT_ID:-t3jNQlXaEz8}"
 pid=""
 
 cleanup() {
@@ -31,6 +37,7 @@ trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; echo "--- agent log" >&2; cat "$store/agent.log" >&2 || true; exit 1; }
 ctl() { "$cornctl" --dev "$store" "$@"; }
 alive() { pgrep -x "$1" >/dev/null; }
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
 # Captures Safari's front window only, so dialogs of other apps don't cover the page.
 shoot() {
   local id
@@ -46,8 +53,11 @@ for _ in $(seq 50); do ctl status >/dev/null 2>&1 && break; sleep 0.2; done
 ctl import --from "$root/Agent/Tests/blocks.json"
 
 # `open` makes the agent its own responsible process, so Automation is asked for its bundle.
-open -n "$agent" --args --dev "$store"
-for _ in $(seq 50); do grep -q "policy source updated" "$store/agent.log" 2>/dev/null && break; sleep 0.2; done
+start_agent() {
+  open -n "$agent" --args --dev "$store" "$@"
+  for _ in $(seq 50); do grep -q "policy source updated" "$store/agent.log" 2>/dev/null && break; sleep 0.2; done
+}
+start_agent
 
 # The 127.0.0.1 fallback page serves blocked.html and nothing else.
 local_page="$(grep -o 'http://127\.0\.0\.1:[0-9]*/blocked\.html' "$store/agent.log" | head -1)"
@@ -56,18 +66,20 @@ curl -fsS "$local_page?url=x&block=y" | grep -q "<title>Blocked</title>" || fail
 [[ "$(curl -s -o /dev/null -w '%{http_code}' "${local_page%/blocked.html}/etc/passwd")" == 404 ]] || fail "the block page server answered another path"
 
 # 1. Tier 1 in Safari.
-redirected='redirected com\.apple\.Safari \(pid [0-9]+\): https://www\.youtube\.com/shorts/'
-start=$(date +%s)
-open -a Safari "https://www.youtube.com/shorts/aqz-KE-bpKQ"
-for _ in $(seq 40); do grep -qE "$redirected" "$store/agent.log" && break; sleep 0.25; done
+redirected='redirected com\.apple\.Safari \(pid [0-9]+\) via tier 1: https://www\.youtube\.com/shorts/'
+start=$(now_ms)
+open -a Safari "https://www.youtube.com/shorts/$short"
+for _ in $(seq 100); do grep -qE "$redirected" "$store/agent.log" && break; sleep 0.1; done
 grep -qE "$redirected" "$store/agent.log" || fail "shorts tab was not redirected"
-echo "shorts redirected within $(($(date +%s) - start)) s of opening (whole seconds)"
+took=$(($(now_ms) - start))
+echo "tier 1: shorts redirected ${took} ms after opening"
+((took <= 2000)) || fail "tier 1 took ${took} ms (more than 2 s)"
 grep "redirected com.apple.Safari" "$store/agent.log"
 sleep 2
 shoot "$out/safari-shorts-blocked.png"
 open -a Safari "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
 sleep 4
-if grep -qE 'redirected com\.apple\.Safari \(pid [0-9]+\): https://www\.youtube\.com/watch' "$store/agent.log"; then fail "watch tab was redirected"; fi
+if grep -qE 'redirected com\.apple\.Safari \(pid [0-9]+\) via tier 1: https://www\.youtube\.com/watch' "$store/agent.log"; then fail "watch tab was redirected"; fi
 alive Safari || fail "Safari was closed"
 shoot "$out/safari-watch-stays.png"
 
@@ -88,5 +100,31 @@ open -a Calculator
 sleep 5
 alive Calculator || fail "Calculator was closed after its block ended"
 
-echo "screenshots: $out/safari-shorts-blocked.png $out/safari-watch-stays.png"
+# 3. Tier 2 in Safari, forced by the test switch.
+pkill -f "$agent/Contents/MacOS/CornControlAgent" 2>/dev/null || true
+for _ in $(seq 25); do pgrep -f "$agent/Contents/MacOS/CornControlAgent" >/dev/null || break; sleep 0.2; done
+: >"$store/agent.log"
+start_agent --tier2 com.apple.Safari
+open -a Safari  # make Safari's window the focused one before the poll starts
+for _ in $(seq 20); do grep -q "com.apple.Safari (pid [0-9]*) uses tier 2" "$store/agent.log" && break; sleep 0.25; done
+grep -q "Accessibility allowed" "$store/agent.log" || fail "Accessibility is not allowed for $agent"
+grep -q "com.apple.Safari (pid [0-9]*) uses tier 2" "$store/agent.log" || fail "Safari is not on tier 2"
+redirected2="redirected com\.apple\.Safari \(pid [0-9]+\) via tier 2: https://www\.youtube\.com/shorts/$short"
+start=$(now_ms)
+open -a Safari "https://www.youtube.com/shorts/$short"
+for _ in $(seq 100); do grep -qE "$redirected2" "$store/agent.log" && break; sleep 0.1; done
+grep -qE "$redirected2" "$store/agent.log" || fail "shorts tab was not redirected through tier 2 (consent page not answered, or $short is no Short?)"
+took=$(($(now_ms) - start))
+echo "tier 2: shorts redirected ${took} ms after opening"
+((took <= 2000)) || fail "tier 2 took ${took} ms (more than 2 s)"
+grep -E "via tier 2" "$store/agent.log"
+sleep 2
+shoot "$out/safari-tier2-shorts-blocked.png"
+open -a Safari "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+sleep 4
+if grep -qE 'via tier 2: https://www\.youtube\.com/watch' "$store/agent.log"; then fail "watch tab was redirected or closed by tier 2"; fi
+alive Safari || fail "Safari was closed on tier 2"
+shoot "$out/safari-tier2-watch-stays.png"
+
+echo "screenshots: $out/safari-shorts-blocked.png $out/safari-watch-stays.png $out/safari-tier2-shorts-blocked.png $out/safari-tier2-watch-stays.png"
 echo "dev-live: ok"

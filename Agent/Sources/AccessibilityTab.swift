@@ -115,7 +115,10 @@ final class AXTab: ClosableTab {
         guard let window = try AX.element(app, kAXFocusedWindowAttribute, top: true) else { return .none }
         let found = try AXWindowSearch(window: window)
         if let u = found.webAreaURL { lastSeen = u; return .url(u) }
-        guard let bar = found.addressBar else { return found.hasWebArea ? .none : .unknown }
+        guard let bar = found.addressBar else {
+            if found.hasWebArea { return .none }
+            return try otherWindowIsKnown(than: window) ? .none : .unknown
+        }
         if try AX.bool(bar, kAXFocusedAttribute) == true {
             // The user is typing, or the agent's own write didn't take yet.
             return lastSeen.map { .url($0) } ?? .none
@@ -123,6 +126,17 @@ final class AXTab: ClosableTab {
         guard let text = try AX.string(bar, kAXValueAttribute), let u = AddressBar.url(from: text) else { return .none }
         lastSeen = u
         return .url(u)
+    }
+
+    /// Whether another window of the process has a web area or an address bar, so the focused one is a
+    /// settings or downloads window, not a browser UI tier 2 doesn't know.
+    private func otherWindowIsKnown(than focused: AXUIElement) throws -> Bool {
+        let windows = (try AX.value(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+        for w in windows where !CFEqual(w, focused) {
+            let found = try AXWindowSearch(window: w)
+            if found.hasWebArea || found.addressBar != nil { return true }
+        }
+        return false
     }
 
     /// Focuses the address bar, types `url` and confirms it (the `AXConfirm` action, then Return).
