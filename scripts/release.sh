@@ -59,8 +59,16 @@ restore_search_list() {
       || echo "release: could not restore the keychain search list" >&2
   fi
 }
-# The upload zip holds the app before stapling: it never stays in OUT, also after a failure.
-trap 'rm -f "$upload_zip"; restore_search_list' EXIT
+# On exit, also after a failure: the search list is restored first, then the upload zip (the app before
+# stapling) is removed from OUT. A failed removal is reported and never stops the restore.
+on_exit() {
+  restore_search_list
+  if [[ -e "$upload_zip" ]] && ! rm -f "$upload_zip"; then
+    echo "release: could not remove the upload zip $upload_zip" >&2
+  fi
+  return 0
+}
+trap on_exit EXIT
 # One keychain path in a form that compares: `~` expanded, symlinks resolved (unchanged if it doesn't exist).
 canonical_keychain() {
   local path="$1"

@@ -79,6 +79,14 @@ case "\$1 \$2" in
   "stapler staple") [[ -z "\${STUB_FAIL_STAPLE:-}" ]] || exit 65; : >"\$3/Contents/CodeResources" ;;
 esac
 STUB
+# rm: the real one, except that STUB_FAIL_CLEANUP makes removing an existing upload zip fail.
+cat >"$stub/rm" <<'STUB'
+#!/usr/bin/env bash
+if [[ -n "${STUB_FAIL_CLEANUP:-}" && "${*: -1}" == *"/CornControl-upload.zip" && -e "${*: -1}" ]]; then
+  echo "rm: ${*: -1}: Operation not permitted" >&2; exit 1
+fi
+exec /bin/rm "$@"
+STUB
 chmod +x "$stub"/*
 
 # run NAME [VAR=value...]: runs release.sh with the stubs, output in $work/NAME.out. The search list starts
@@ -178,6 +186,13 @@ run plain SIGN_IDENTITY="$appledev"
 [[ $status == 0 ]] || { fail "plain: exit $status"; cat "$work/plain.out" >&2; }
 [[ "$(zips plain)" == "CornControl-unnotarized.zip " ]] || fail "plain: release folder zips are \"$(zips plain)\", want only CornControl-unnotarized.zip"
 grep -q "unnotarized zip in $work/out-plain/CornControl-unnotarized.zip" "$work/plain.out" || fail "plain: doesn't say the zip is unnotarized"
+
+# 8. Removing the upload zip fails: the run fails, but the keychain search list is still restored (run checks
+#    that) and the failed cleanup is reported.
+run cleanup SIGN_IDENTITY="$devid" SIGN_KEYCHAIN="$keychain" NOTARY_KEY=/dev/null NOTARY_KEY_ID=K NOTARY_ISSUER=I STUB_FAIL_CLEANUP=1
+[[ $status != 0 ]] || fail "cleanup: a failed cleanup must fail the script"
+grep -q "could not remove the upload zip" "$work/cleanup.out" || fail "cleanup: the failed cleanup isn't reported"
+[[ -f "$work/setter.log" && "$(wc -l <"$work/setter.log")" -eq 2 ]] || fail "cleanup: search list not set and restored"
 
 (( fails == 0 )) || { echo "release-test: $fails failure(s)" >&2; exit 1; }
 echo "release-test: ok"
