@@ -68,6 +68,31 @@ public struct DaemonController: Sendable {
         return handle(request, at: now, rng: &rng)
     }
 
+    /// Applies one request and hands a changed state to `persist`. If `persist` throws, the state is
+    /// rolled back, so memory keeps matching what was last saved. `changed` tells whether it was saved.
+    public mutating func handle<R: RandomNumberGenerator>(
+        _ request: DaemonRequest, at now: Date, rng: inout R, persist: (DaemonState) throws -> Void
+    ) -> (reply: DaemonReply, changed: Bool) {
+        let before = state
+        let reply = handle(request, at: now, rng: &rng)
+        guard state != before else { return (reply, false) }
+        do {
+            try persist(state)
+        } catch {
+            state = before
+            return (.failed("the daemon could not save the change: \(error)"), false)
+        }
+        return (reply, true)
+    }
+
+    /// The state as clients may see it: pending random-text challenges are left out, so a hidden
+    /// challenge can't be read back.
+    public var redactedState: DaemonState {
+        var s = state
+        for id in s.locks.keys { s.locks[id]?.challenge = nil }
+        return s
+    }
+
     /// Applies one request. Locks are advanced to `now` first, so an elapsed delay counts at once.
     public mutating func handle<R: RandomNumberGenerator>(_ request: DaemonRequest, at now: Date, rng: inout R) -> DaemonReply {
         tick(at: now)
@@ -75,7 +100,7 @@ public struct DaemonController: Sendable {
         case .status:
             return .status(status(at: now))
         case .snapshot:
-            return .snapshot(state)
+            return .snapshot(redactedState)
         case let .addSite(ref, rule):
             let rule = rule.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rule.isEmpty else { return .failed("empty rule") }
@@ -141,7 +166,9 @@ public struct DaemonController: Sendable {
         if new == old { return .done(message) }
         switch engine.authorize(from: old, to: new, state: state.lockState(old.id), at: now) {
         case .allowed:
-            state.configuration.blocks[i] = new
+            var configuration = state.configuration
+            configuration.blocks[i] = new
+            if let problem = install(configuration) { return .failed(problem) }
             return .done(message)
         case .needsUnlock:
             return .refused("\(old.name) is locked and this change loosens it; run `cornctl unlock \(old.name)` first")
@@ -188,8 +215,7 @@ public struct DaemonController: Sendable {
 
     /// Replaces the configuration if no locked block gets looser or disappears.
     mutating func importConfiguration(_ new: Configuration, at now: Date) -> DaemonReply {
-        let ids = new.blocks.map(\.id)
-        guard Set(ids).count == ids.count else { return .failed("the imported configuration repeats a block ID") }
+        if let problem = new.problems.first { return .failed("the imported configuration is invalid: \(problem)") }
         var blocked: [String] = []
         for old in state.configuration.blocks {
             let lock = state.lockState(old.id)
@@ -201,10 +227,28 @@ public struct DaemonController: Sendable {
         guard blocked.isEmpty else {
             return .refused("the import loosens locked blocks: \(blocked.joined(separator: ", ")); unlock them first")
         }
-        state.configuration = new
-        let kept = Set(ids)
-        state.locks = state.locks.filter { kept.contains($0.key) }
+        if let problem = install(new) { return .failed(problem) }
         return .done("imported \(new.blocks.count) block\(new.blocks.count == 1 ? "" : "s")")
+    }
+
+    /// Makes an authorized configuration current. Refuses an invalid one (returns why); drops lock state
+    /// of removed blocks, and drops a pending unlock (challenge or delay request) of every block whose
+    /// lock changed, so it has to be requested again under the new lock.
+    mutating func install(_ new: Configuration) -> String? {
+        if let problem = new.problems.first { return problem }
+        let oldLocks = Dictionary(state.configuration.blocks.map { ($0.id, $0.lock) }, uniquingKeysWith: { a, _ in a })
+        var locks: [UUID: LockState] = [:]
+        for b in new.blocks {
+            guard var s = state.locks[b.id] else { continue }
+            if oldLocks[b.id] != b.lock {
+                s.challenge = nil
+                s.unlockRequestedAt = nil
+            }
+            if s != LockState() { locks[b.id] = s }
+        }
+        state.configuration = new
+        state.locks = locks
+        return nil
     }
 
     static func time(_ date: Date?) -> String {

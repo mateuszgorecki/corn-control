@@ -29,8 +29,8 @@ start() {
 # Seed the ledger: 3 minutes of the Video block's daily allowance already used today.
 mkdir -p "$store"
 midnight="$(date -j -f '%Y-%m-%d %H:%M:%S' "$(date +%Y-%m-%d) 00:00:00" +%s)"
-cat >"$store/usage.json" <<EOF
-[{"block": "0E6C1D8A-0000-4000-8000-000000000002", "reset": "day", "start": $midnight, "seconds": 180}]
+cat >"$store/state.json" <<EOF
+{"usage": [{"block": "0E6C1D8A-0000-4000-8000-000000000002", "reset": "day", "start": $midnight, "seconds": 180}]}
 EOF
 
 start

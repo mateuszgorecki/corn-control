@@ -54,7 +54,8 @@ public struct DaemonClient: Sendable {
         defer { connection.invalidate() }
 
         let box = ReplyBox()
-        let proxy = connection.synchronousRemoteObjectProxyWithErrorHandler { error in
+        // Asynchronous proxy: `handle` returns at once and the timed wait below bounds the whole request.
+        let proxy = connection.remoteObjectProxyWithErrorHandler { error in
             box.set(.failure(DaemonClientError(description: "can't reach corn-controld (\(endpoint.serviceName)): \(error.localizedDescription)")))
         }
         guard let daemon = proxy as? CornDaemonXPC else {

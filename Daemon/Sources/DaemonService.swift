@@ -33,7 +33,7 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     init(store: Store, clients: ClientCheck) throws {
         self.store = store
         self.clients = clients
-        controller = DaemonController(state: try store.load())
+        controller = DaemonController(state: try store.load(), engine: LockEngine(clock: .system()))
     }
 
     // MARK: XPC
@@ -66,19 +66,27 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
 
     /// Runs one request; a change that can't be saved is rolled back.
     private func apply(_ request: DaemonRequest) -> DaemonReply {
-        let before = controller
-        let answer = controller.handle(request, at: Date())
-        guard controller.state != before.state else { return answer }
-        do {
-            try store.save(controller.state)
-        } catch {
-            controller = before
-            log.error("save failed: \(String(describing: error), privacy: .public)")
-            return .failed("the daemon could not save the change: \(error)")
+        refreshClock()
+        var rng = SystemRandomNumberGenerator()
+        let (answer, changed) = controller.handle(request, at: Date(), rng: &rng) { state in
+            do { try store.save(state) } catch {
+                log.error("save failed: \(String(describing: error), privacy: .public)")
+                throw error
+            }
         }
+        guard changed else { return answer }
         if case .done = answer { say("change: \(request.summary)") }
         report()
         return answer
+    }
+
+    /// Picks up the current system time zone (cheap; also covers a missed change notification).
+    private func refreshClock() {
+        let clock = WeekClock.system()
+        if clock.calendar.timeZone != controller.engine.clock.calendar.timeZone {
+            say("time zone is now \(clock.calendar.timeZone.identifier)")
+        }
+        controller.engine.clock = clock
     }
 
     // MARK: Schedule
@@ -86,6 +94,7 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     /// Advances locks and recomputes which blocks are active. Call on `queue`.
     func tick(reason: String) {
         dispatchPrecondition(condition: .onQueue(queue))
+        refreshClock()
         if controller.tick(at: Date()) {
             say("lock state advanced (\(reason))")
             do { try store.save(controller.state) } catch {

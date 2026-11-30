@@ -188,7 +188,8 @@ public enum ChangeClassifier {
         var map = [Break?](repeating: nil, count: minutesPerWeek)
         for s in b.segments {
             var m = s.start
-            for _ in 0..<s.duration { map[m] = s.breakRule; m = (m + 1) % minutesPerWeek }
+            // The first segment covering a minute wins, as in `Block.activation`.
+            for _ in 0..<s.duration { if map[m] == nil { map[m] = s.breakRule }; m = (m + 1) % minutesPerWeek }
         }
         return map
     }
