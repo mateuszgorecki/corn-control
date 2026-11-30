@@ -211,7 +211,10 @@ Runtime state is kept apart from config: `activeSince`, `unlockRequestedAt`, `pe
 - `com.apple.security.automation.apple-events` + `NSAppleEventsUsageDescription` in the agent.
 - No Network Extension in the MVP; it stays a possible successor to dnscrypt-proxy (stage 7).
 - Minimum macOS 14.
-- Bundle ID prefix `pl.mateusz.corncontrol` (`.agent`, `.daemon`), set in one place in `project.yml` so forks can change it.
+- Bundle ID prefix `pl.mateusz.corncontrol` (`.agent`, `.daemon`), set in one place in `project.yml` so forks can change it. `DEVELOPMENT_TEAM` lives there too.
+- **Installation.** The app registers `corn-controld` with `SMAppService.daemon` and the agent with `SMAppService.agent` on launch, from the plists it carries in `Contents/Library/LaunchDaemons` and `LaunchAgents`. macOS then lists both in System Settings → Login Items and they wait for the user's approval (`requiresApproval`); the window shows each service's state, words for a failed registration and a button that opens that pane, and re-reads the state whenever the app becomes active. Dev mode (`--dev DIR`) registers nothing. There is no unregister in the app: removing the daemon would bypass the locks, so uninstalling will go through the lock logic (stage 7). Debug builds take `--unregister-services` for `App/Tests/services-live.sh`, which registers both services from a temporary copy of a signed app, reports their states and unregisters them again.
+- **Who may talk to the daemon.** The production daemon reads the Team ID from its own signature and accepts only XPC clients that satisfy `anchor apple generic and certificate leaf[subject.OU] = "<team>"` (`ClientCheck` in `CornCore`). Unsigned, ad-hoc or otherwise team-less daemons refuse every client; dev mode accepts any local client. So the app, the agent and `cornctl` must all be signed by the daemon's team. `cornctl` isn't in the app bundle yet; until it is, it reaches the production daemon only when signed by the same team.
+- **Release.** `scripts/release.sh` archives the Release build signed with `Developer ID Application`, hardened runtime and a secure timestamp on every binary, exports it, then runs `codesign --verify --deep --strict`, checks that app, agent and daemon have the hardened runtime, a timestamp and one Team ID, and runs `spctl --assess` (rejected until notarized). With `NOTARY_KEY`, `NOTARY_KEY_ID` and `NOTARY_ISSUER` (an App Store Connect API key) it submits to the notary service, waits, staples and assesses again; without them it stops after the signed build. `SIGN_KEYCHAIN` picks a non-default keychain; `SIGN_IDENTITY=-` (ad-hoc) or an Apple Development identity gives a local check build that can't be notarized.
 
 ## Repository layout
 
@@ -223,6 +226,7 @@ corn-control/
   UITests/                     # XCUITest of the app + ui-test.sh
   Agent/                       # corn-control-agent.app
   Daemon/                      # corn-controld + launchd plist
+  scripts/release.sh           # signed, notarized release build
   Resources/blocked.html
   corn-control-macos.sh        # current script, until the daemon takes over
   docs/

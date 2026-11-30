@@ -31,7 +31,9 @@ targets:
     type: application
     platform: macOS
     sources:
-      - App
+      - path: App
+        excludes:
+          - "Tests/**"
       - path: Daemon/launchd/pl.mateusz.corncontrol.daemon.plist
         buildPhase:
           copyFiles:
