@@ -14,9 +14,4 @@ enum CodeSigning {
         else { return nil }
         return dict[kSecCodeInfoTeamIdentifier as String] as? String
     }
-
-    /// Clients must be signed by Apple-issued certificates of our team.
-    static func clientRequirement(team: String) -> String {
-        "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\""
-    }
 }

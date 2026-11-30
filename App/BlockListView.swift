@@ -4,6 +4,7 @@ import SwiftUI
 /// The blocks with on/off switches, what is active now and how each one is locked.
 struct BlockListView: View {
     let model: DaemonModel
+    let services: ServicesModel
     @State private var editing: EditorRequest?
     @State private var unlocking: UnlockRequest?
 
@@ -19,6 +20,10 @@ struct BlockListView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if services.managed {
+                ServicesView(model: services)
+                Divider()
+            }
             if let why = model.unreachable {
                 Label("corn-controld isn't running or can't be reached: \(why)", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.red)

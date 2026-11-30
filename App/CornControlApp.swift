@@ -6,14 +6,16 @@ import SwiftUI
 @main
 struct CornControlApp: App {
     @State private var model = DaemonModel()
+    /// Registers the daemon and the agent with `SMAppService`, except in dev mode.
+    @State private var services = ServicesModel(managed: DaemonModel.endpoint() == .production)
 
     var body: some Scene {
         Window("corn-control", id: "main") {
-            BlockListView(model: model)
+            BlockListView(model: model, services: services)
                 .frame(minWidth: 560, minHeight: 380)
         }
         MenuBarExtra("corn-control", systemImage: "leaf") {
-            MenuBarContent(model: model)
+            MenuBarContent(model: model, services: services)
         }
     }
 }
@@ -21,9 +23,15 @@ struct CornControlApp: App {
 /// The menu bar item: blocks active now, the daemon's reachability and a way to the window.
 struct MenuBarContent: View {
     let model: DaemonModel
+    let services: ServicesModel
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
+        if services.needsApproval {
+            Text("Waiting for approval in Login Items")
+            Button("Open Login Items…") { services.openLoginItems() }
+            Divider()
+        }
         if model.unreachable != nil {
             Text("corn-controld isn't running")
         } else if model.activeBlocks.isEmpty {
