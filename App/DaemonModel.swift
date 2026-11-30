@@ -20,6 +20,8 @@ final class DaemonModel {
     struct Message: Equatable {
         var text: String
         var isError: Bool
+        /// The block a lock refused a change to; the list offers to unlock it.
+        var refusedBlock: UUID? = nil
     }
 
     /// `--dev DIR` in the launch arguments reaches a dev daemon, as in `cornctl`.
@@ -73,11 +75,11 @@ final class DaemonModel {
         return reply
     }
 
-    /// Sends a change from the list and keeps the daemon's answer for display.
-    func change(_ request: DaemonRequest) async {
+    /// Sends a change to one block from the list and keeps the daemon's answer for display.
+    func change(_ request: DaemonRequest, block: UUID) async {
         switch await send(request) {
         case let .done(text): message = Message(text: text, isError: false)
-        case let .refused(text): message = Message(text: "Refused: \(text)", isError: true)
+        case let .refused(text): message = Message(text: "Refused: \(text)", isError: true, refusedBlock: block)
         case let .failed(text): message = Message(text: text, isError: true)
         default: break
         }

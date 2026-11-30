@@ -36,11 +36,17 @@ struct BlockListView: View {
                 }
             }
             if let message = model.message {
-                Text(message.text)
-                    .foregroundStyle(message.isError ? .red : .secondary)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityIdentifier("list.message")
+                HStack {
+                    Text(message.text)
+                        .foregroundStyle(message.isError ? .red : .secondary)
+                        .accessibilityIdentifier("list.message")
+                    Spacer()
+                    if let id = message.refusedBlock, model.block(id) != nil {
+                        Button("Unlock…") { unlocking = UnlockRequest(id: id) }
+                            .accessibilityIdentifier("list.unlock")
+                    }
+                }
+                .padding(8)
             }
         }
         .toolbar {
@@ -70,7 +76,7 @@ struct BlockRow: View {
         HStack(alignment: .firstTextBaseline) {
             Toggle("", isOn: Binding(
                 get: { block.enabled },
-                set: { on in Task { await model.change(.setEnabled(block: block.id.uuidString, enabled: on)) } }
+                set: { on in Task { await model.change(.setEnabled(block: block.id.uuidString, enabled: on), block: block.id) } }
             ))
             .toggleStyle(.switch)
             .labelsHidden()

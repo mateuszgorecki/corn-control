@@ -74,24 +74,17 @@ struct UnlockSheet: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
             .accessibilityIdentifier("unlock.challenge")
-        Group {
-            if hidden {
-                SecureField("Text", text: $input)
-            } else {
-                TextField("Text", text: $input)
-            }
+        UnpasteableTextField(
+            text: $input, hidden: hidden, identifier: "unlock.input",
+            onRefused: { answer = DaemonModel.Message(text: "Pasting is disabled; type the text.", isError: true) },
+            onSubmit: { Task { await submit() } }
+        )
+        .frame(height: 24)
+        if hidden {
+            Text("Hidden while you type: \(input.count) of \(text.count) characters")
+                .font(.caption).foregroundStyle(.secondary)
+                .accessibilityIdentifier("unlock.typedCount")
         }
-        .font(.body.monospaced())
-        .autocorrectionDisabled()
-        .onSubmit { Task { await submit() } }
-        .onChange(of: input) { old, new in
-            // A paste or drop inserts many characters at once; typing adds one at a time.
-            if new.count > old.count + 1 {
-                input = old
-                answer = DaemonModel.Message(text: "Pasting is disabled; type the text.", isError: true)
-            }
-        }
-        .accessibilityIdentifier("unlock.input")
         Button("Unlock") { Task { await submit() } }
             .keyboardShortcut(.defaultAction)
             .disabled(input.isEmpty)

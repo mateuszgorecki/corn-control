@@ -10,6 +10,9 @@ struct BlockEditor: View {
     @State var draft: BlockDraft
     let isNew: Bool
     @State private var daemonError: String?
+    /// Set when the daemon refused the save because of the lock: the editor offers to unlock.
+    @State private var refused = false
+    @State private var unlocking = false
     @State private var busy = false
     @Environment(\.dismiss) private var dismiss
 
@@ -41,6 +44,9 @@ struct BlockEditor: View {
             footer.padding(12)
         }
         .frame(minWidth: 620, idealWidth: 660, minHeight: 460, idealHeight: 560)
+        .sheet(isPresented: $unlocking) {
+            UnlockSheet(model: model, blockID: draft.id)
+        }
     }
 
     private var footer: some View {
@@ -49,7 +55,13 @@ struct BlockEditor: View {
                 Text(p).foregroundStyle(.orange).accessibilityIdentifier("editor.problem")
             }
             if let daemonError {
-                Text(daemonError).foregroundStyle(.red).accessibilityIdentifier("editor.error")
+                HStack {
+                    Text(daemonError).foregroundStyle(.red).accessibilityIdentifier("editor.error")
+                    Spacer()
+                    if refused {
+                        Button("Unlock…") { unlocking = true }.accessibilityIdentifier("editor.unlock")
+                    }
+                }
             }
             HStack {
                 if !isNew {
@@ -75,6 +87,7 @@ struct BlockEditor: View {
         let reply = await model.send(.saveBlock(block))
         if let problem = reply.problem {
             daemonError = problem
+            if case .refused = reply { refused = true } else { refused = false }
         } else {
             dismiss()
         }
@@ -86,6 +99,7 @@ struct BlockEditor: View {
         let reply = await model.send(.deleteBlock(draft.id.uuidString))
         if let problem = reply.problem {
             daemonError = problem
+            if case .refused = reply { refused = true } else { refused = false }
         } else {
             dismiss()
         }

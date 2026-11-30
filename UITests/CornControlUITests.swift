@@ -48,7 +48,16 @@ final class CornControlUITests: XCTestCase {
             XCTAssertTrue(wait { self.cornctl().contains(part) }, "\(part) missing in:\n\(cornctl())")
         }
 
-        // Removing a site from the locked block is refused with the daemon's words; adding one works.
+        // Switching the locked block off is refused in the list, which offers to unlock it.
+        press(app.checkBoxes["block.toggle.Focus"])
+        let listMessage = app.staticTexts["list.message"]
+        XCTAssertTrue(listMessage.waitForExistence(timeout: 5))
+        XCTAssertEqual(listMessage.value as? String, "Refused: Focus is locked and this change loosens it; unlock it first")
+        XCTAssertTrue(app.buttons["list.unlock"].exists)
+        XCTAssertTrue(cornctl().contains("Focus: blocking"))
+
+        // Removing a site from the locked block is refused with the daemon's words; the editor offers to
+        // unlock (which starts the delay); adding a site works.
         press(app.buttons["block.edit.Focus"])
         press(app.buttons["sites.remove.video.example"])
         press(app.buttons["editor.save"])
@@ -56,6 +65,12 @@ final class CornControlUITests: XCTestCase {
         XCTAssertTrue(error.waitForExistence(timeout: 5))
         XCTAssertEqual(error.value as? String, "Refused: Focus is locked and this change loosens it; unlock it first")
         shot("editor-refused", of: app.sheets.firstMatch)
+        press(app.buttons["editor.unlock"])
+        let countdown = app.staticTexts["unlock.countdown"]
+        XCTAssertTrue(countdown.waitForExistence(timeout: 5))
+        assertCountdown(countdown)
+        app.buttons["unlock.close"].click()
+        XCTAssertTrue(wait { !countdown.exists })
         press(app.buttons["editor.cancel"])
         press(app.buttons["block.edit.Focus"])
         type("news.example", into: app.textViews["sites.input"])
@@ -66,9 +81,8 @@ final class CornControlUITests: XCTestCase {
 
         // Delay unlock: the countdown shows, and once it ends the site can be removed.
         press(app.buttons["block.unlock.Focus"])
-        let countdown = app.staticTexts["unlock.countdown"]
         XCTAssertTrue(countdown.waitForExistence(timeout: 5))
-        XCTAssertTrue((countdown.value as? String ?? "").hasPrefix("You can loosen Focus in 0:"), "\(countdown.value ?? "")")
+        assertCountdown(countdown)
         shot("unlock-delay", of: app.sheets.firstMatch)
         XCTAssertTrue(app.staticTexts["unlock.unlocked"].waitForExistence(timeout: 90))
         press(app.buttons["unlock.close"])
@@ -97,12 +111,27 @@ final class CornControlUITests: XCTestCase {
         XCTAssertEqual(text.count, 8)
         let input = app.textFields["unlock.input"]
         let answer = app.staticTexts["unlock.answer"]
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        // Paste into the empty field, over a select-all of typed text, and of a single character.
+        clipboard(text)
         input.click()
         input.typeKey("v", modifierFlags: .command)
         XCTAssertTrue(answer.waitForExistence(timeout: 5))
         XCTAssertEqual(answer.value as? String, "Pasting is disabled; type the text.")
+        XCTAssertEqual(input.value as? String ?? "", "")
+        input.typeText("zzzzzzzz")
+        input.typeKey("a", modifierFlags: .command)
+        input.typeKey("v", modifierFlags: .command)
+        XCTAssertEqual(input.value as? String, "zzzzzzzz")
+        input.typeKey("a", modifierFlags: .command)
+        input.typeKey(.delete, modifierFlags: [])
+        XCTAssertEqual(input.value as? String ?? "", "")
+        clipboard(String(text.prefix(1)))
+        input.typeKey("v", modifierFlags: .command)
+        XCTAssertEqual(input.value as? String ?? "", "")
+        clipboard(text)
+        // Edit > Paste from the menu bar is refused too.
+        app.menuBars.menuBarItems["Edit"].click()
+        app.menuBars.menuItems["Paste"].click()
         XCTAssertEqual(input.value as? String ?? "", "")
         input.typeText("wrong")
         XCTAssertEqual(input.value as? String, "wrong")
@@ -130,6 +159,17 @@ final class CornControlUITests: XCTestCase {
     }
 
     // MARK: Helpers
+
+    /// A delay of 1 minute shows `1:00` in its first second, then `0:59` down to `0:00`.
+    func assertCountdown(_ countdown: XCUIElement) {
+        let value = countdown.value as? String ?? ""
+        XCTAssertNotNil(value.range(of: #"^You can loosen Focus in (1:00|0:[0-5][0-9])$"#, options: .regularExpression), value)
+    }
+
+    func clipboard(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
 
     /// Scrolls the open sheet's form until `element` is inside it, then clicks it.
     func press(_ element: XCUIElement) {
