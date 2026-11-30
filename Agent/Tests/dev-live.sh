@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Live check of the dev agent against a dev daemon in a GUI session, with Safari:
-#   1. tier 1 (Apple Events): a youtube.com/shorts tab is sent to the block page within 2 s, a /watch tab stays;
+#   1. tier 1 (Apple Events): Safari shows the block page within 2 s of opening a youtube.com/shorts
+#      tab, and a /watch tab stays on /watch;
 #   2. Calculator (in the "Calculator" block) is closed within 3 s of launch, and launches normally
 #      once the block is disabled;
 #   3. tier 2 (Accessibility): the agent restarted with the test switch `--tier2 com.apple.Safari`
-#      sends a Short to the block page within 2 s through the address bar, and a /watch tab stays.
+#      does the same through the address bar.
+# What Safari shows is read through Accessibility by Agent/Tests/safari-front.swift, so the process
+# running this check needs the Accessibility permission too. Every tab the check opens is closed again.
 # Needs the grants "CornControlAgent -> Safari" (Automation) and Accessibility for CornControlAgent;
 # without them the agent closes Safari (tier 4) and steps 1 or 3 fail. Steps 1 and 3 need a real Short
 # (YouTube sends other IDs from /shorts/ to /watch at once; set SHORT_ID to another one if this one is
@@ -38,6 +41,45 @@ fail() { echo "FAIL: $*" >&2; echo "--- agent log" >&2; cat "$store/agent.log" >
 ctl() { "$cornctl" --dev "$store" "$@"; }
 alive() { pgrep -x "$1" >/dev/null; }
 now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
+front() { "$work/safari-front" "$@"; }
+watch_url="https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+blocked_short="blocked.html?url=https%3A%2F%2Fwww.youtube.com%2Fshorts%2F$short"
+
+# Opens the Short; Safari must show the block page for it within 2 s, logged by the agent via TIER.
+check_short() {
+  local tier="$1" shot="$2" u="" took start pattern
+  start=$(now_ms)
+  open -a Safari "https://www.youtube.com/shorts/$short"
+  while (($(now_ms) - start < 5000)); do
+    u="$(front url)"
+    [[ "$u" == *"$blocked_short"* ]] && break
+    sleep 0.05
+  done
+  took=$(($(now_ms) - start))
+  [[ "$u" == *"$blocked_short"* ]] || fail "$tier: Safari shows '$u', not the block page, 5 s after opening the Short (consent page not answered, or $short is no Short?)"
+  [[ "$u" =~ ^(file://.*/CornControlAgent\.app/Contents/Resources/blocked\.html|http://127\.0\.0\.1:[0-9]+/blocked\.html)\?url= ]] || fail "$tier: unexpected page $u"
+  echo "$tier: Safari showed the block page ${took} ms after the Short was opened"
+  ((took <= 2000)) || fail "$tier took ${took} ms (more than 2 s)"
+  pattern="redirected com\.apple\.Safari \(pid [0-9]+\) via $tier: https://www\.youtube\.com/shorts/$short"
+  for _ in $(seq 30); do grep -qE "$pattern" "$store/agent.log" && break; sleep 0.1; done
+  grep -E "$pattern" "$store/agent.log" || fail "the block page was not reached via $tier"
+  sleep 1
+  shoot "$out/$shot"
+  front close-if "$blocked_short" >/dev/null || fail "could not close the block page tab"
+}
+
+# Opens the watch page; after 4 s Safari must still show it.
+check_watch() {
+  local tier="$1" shot="$2" u
+  open -a Safari "$watch_url"
+  sleep 4
+  u="$(front url)"
+  [[ "$u" == "$watch_url"* ]] || fail "$tier: Safari shows '$u' instead of the watch page"
+  if grep -qE "via $tier: https://www\.youtube\.com/watch" "$store/agent.log"; then fail "$tier redirected or closed the watch tab"; fi
+  alive Safari || fail "Safari was closed on $tier"
+  shoot "$out/$shot"
+  front close-if "$watch_url" >/dev/null || fail "could not close the watch tab"
+}
 # Captures Safari's front window only, so dialogs of other apps don't cover the page.
 shoot() {
   local id
@@ -46,6 +88,10 @@ let l = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [
 if let w = l.first(where: { ($0["kCGWindowOwnerName"] as? String) == "Safari" && ($0["kCGWindowLayer"] as? Int) == 0 }) { print(w["kCGWindowNumber"]!) }' 2>/dev/null || true)"
   if [[ -n "$id" ]]; then screencapture -x -o -l"$id" "$1"; else screencapture -x "$1"; fi
 }
+
+swiftc -O -o "$work/safari-front" "$root/Agent/Tests/safari-front.swift"
+open -a Safari
+front url >/dev/null || fail "can't read Safari through Accessibility from this process"
 
 "$daemon" --dev "$store" >"$work/daemon.out" 2>&1 &
 pid=$!
@@ -66,22 +112,8 @@ curl -fsS "$local_page?url=x&block=y" | grep -q "<title>Blocked</title>" || fail
 [[ "$(curl -s -o /dev/null -w '%{http_code}' "${local_page%/blocked.html}/etc/passwd")" == 404 ]] || fail "the block page server answered another path"
 
 # 1. Tier 1 in Safari.
-redirected='redirected com\.apple\.Safari \(pid [0-9]+\) via tier 1: https://www\.youtube\.com/shorts/'
-start=$(now_ms)
-open -a Safari "https://www.youtube.com/shorts/$short"
-for _ in $(seq 100); do grep -qE "$redirected" "$store/agent.log" && break; sleep 0.1; done
-grep -qE "$redirected" "$store/agent.log" || fail "shorts tab was not redirected"
-took=$(($(now_ms) - start))
-echo "tier 1: shorts redirected ${took} ms after opening"
-((took <= 2000)) || fail "tier 1 took ${took} ms (more than 2 s)"
-grep "redirected com.apple.Safari" "$store/agent.log"
-sleep 2
-shoot "$out/safari-shorts-blocked.png"
-open -a Safari "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
-sleep 4
-if grep -qE 'redirected com\.apple\.Safari \(pid [0-9]+\) via tier 1: https://www\.youtube\.com/watch' "$store/agent.log"; then fail "watch tab was redirected"; fi
-alive Safari || fail "Safari was closed"
-shoot "$out/safari-watch-stays.png"
+check_short "tier 1" safari-shorts-blocked.png
+check_watch "tier 1" safari-watch-stays.png
 
 # 2. App blocking.
 start=$(date +%s)
@@ -109,22 +141,8 @@ open -a Safari  # make Safari's window the focused one before the poll starts
 for _ in $(seq 20); do grep -q "com.apple.Safari (pid [0-9]*) uses tier 2" "$store/agent.log" && break; sleep 0.25; done
 grep -q "Accessibility allowed" "$store/agent.log" || fail "Accessibility is not allowed for $agent"
 grep -q "com.apple.Safari (pid [0-9]*) uses tier 2" "$store/agent.log" || fail "Safari is not on tier 2"
-redirected2="redirected com\.apple\.Safari \(pid [0-9]+\) via tier 2: https://www\.youtube\.com/shorts/$short"
-start=$(now_ms)
-open -a Safari "https://www.youtube.com/shorts/$short"
-for _ in $(seq 100); do grep -qE "$redirected2" "$store/agent.log" && break; sleep 0.1; done
-grep -qE "$redirected2" "$store/agent.log" || fail "shorts tab was not redirected through tier 2 (consent page not answered, or $short is no Short?)"
-took=$(($(now_ms) - start))
-echo "tier 2: shorts redirected ${took} ms after opening"
-((took <= 2000)) || fail "tier 2 took ${took} ms (more than 2 s)"
-grep -E "via tier 2" "$store/agent.log"
-sleep 2
-shoot "$out/safari-tier2-shorts-blocked.png"
-open -a Safari "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
-sleep 4
-if grep -qE 'via tier 2: https://www\.youtube\.com/watch' "$store/agent.log"; then fail "watch tab was redirected or closed by tier 2"; fi
-alive Safari || fail "Safari was closed on tier 2"
-shoot "$out/safari-tier2-watch-stays.png"
+check_short "tier 2" safari-tier2-shorts-blocked.png
+check_watch "tier 2" safari-tier2-watch-stays.png
 
 echo "screenshots: $out/safari-shorts-blocked.png $out/safari-watch-stays.png $out/safari-tier2-shorts-blocked.png $out/safari-tier2-watch-stays.png"
 echo "dev-live: ok"

@@ -31,14 +31,17 @@ final class Agent {
     private let ownBundleID = Bundle.main.bundleIdentifier
     private var browsers: [pid_t: Browser] = [:]
     private var timer: Timer?
+    private var tier2Timer: Timer?
     private var observers: [NSObjectProtocol] = []
     /// The Accessibility permission as last checked (a live input to tier choice).
     private var trusted = AXIsProcessTrusted()
     private var askedForAccessibility = false
 
     /// Tier 1: front tab about once a second, every tab every `fullScanInterval` seconds.
-    /// Tier 2: the focused window about once a second (no background tabs).
+    /// Tier 2: the focused window every `tier2Interval` seconds (no background tabs), so a blocked page
+    /// lands on the block page within 2 s of loading.
     private let fullScanInterval: TimeInterval = 10
+    private let tier2Interval: TimeInterval = 0.5
 
     init(feed: PolicyFeed, pages: [BlockPage], forceTier2: Set<String> = []) {
         self.feed = feed
@@ -67,6 +70,12 @@ final class Agent {
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
+        tier2Timer = Timer.scheduledTimer(withTimeInterval: tier2Interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let policy = self.feed.policy(at: Date()) else { return }
+                self.scanTabs(policy, tier: .accessibility)
+            }
+        }
         if !forceTier2.isEmpty { AgentLog.say("test switch: tier 1 ignored for \(forceTier2.sorted().joined(separator: ", "))") }
         AgentLog.say("agent started, Accessibility \(trusted ? "allowed" : "not allowed"), block pages \(pages.map(\.base.absoluteString).joined(separator: ", "))")
     }
@@ -74,7 +83,7 @@ final class Agent {
     private func tick() {
         guard let policy = feed.policy(at: Date()) else { return }
         enforceProcesses(policy)
-        scanTabs(policy)
+        scanTabs(policy, tier: .appleEvents)
     }
 
     // MARK: Apps and unreadable browsers
@@ -139,12 +148,14 @@ final class Agent {
 
     // MARK: Tiers 1 and 2
 
-    private func scanTabs(_ policy: EffectivePolicy) {
+    /// Starts a scan of every idle browser whose active tier is `tier`.
+    private func scanTabs(_ policy: EffectivePolicy, tier only: Tier) {
         guard policy.hasBlockingWebRules else { return }
         let now = Date()
         // Each browser has its own queues: a stalled one only holds up its own next scan.
         for (pid, b) in browsers where !b.scanning {
             let tier = b.tiers.active(accessibilityTrusted: trusted)
+            guard tier == only else { continue }
             let done: @MainActor @Sendable (ScanResult) -> Void = { [weak self] result in self?.finished(pid: pid, tier: tier, result) }
             switch tier {
             case .appleEvents:

@@ -139,9 +139,9 @@ final class AXTab: ClosableTab {
         else { throw Rejected(description: "no address bar") }
         try AX.check(AXUIElementSetAttributeValue(bar, kAXFocusedAttribute as CFString, kCFBooleanTrue), "focus the address bar")
         try AX.check(AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, url as CFString), "set the address bar")
-        if AXUIElementPerformAction(bar, kAXConfirmAction as CFString) == .success, try waitForChange(from: before) { return }
+        if AXUIElementPerformAction(bar, kAXConfirmAction as CFString) == .success, try waitForChange(from: before, newURL: true) { return }
         Keys.post(Keys.returnKey, to: pid)
-        _ = try waitForChange(from: before)
+        _ = try waitForChange(from: before, newURL: true)
     }
 
     /// `⌘W` to this process only. What the reader saw stays: only a different URL, window or page
@@ -149,15 +149,19 @@ final class AXTab: ClosableTab {
     func close() throws {
         let before = try read()
         Keys.post(Keys.wKey, flags: .maskCommand, to: pid)
-        _ = try waitForChange(from: before)
+        _ = try waitForChange(from: before, newURL: false)
     }
 
-    private func waitForChange(from before: TabReading) throws -> Bool {
+    /// Waits until the window reads differently from `before`: a different URL after a write (a page
+    /// in the middle of loading reads as nothing), anything readable after ⌘W (the window may be gone).
+    private func waitForChange(from before: TabReading, newURL: Bool) throws -> Bool {
         let end = Date().addingTimeInterval(Self.changeWait)
         while Date() < end {
-            usleep(100_000)
+            usleep(50_000)
             let now = try read()
-            if now != before, now != .unknown { return true }
+            guard now != before, now != .unknown else { continue }
+            if !newURL { return true }
+            if case .url = now { return true }
         }
         return false
     }
