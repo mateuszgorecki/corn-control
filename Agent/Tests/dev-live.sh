@@ -29,6 +29,14 @@ trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; echo "--- agent log" >&2; cat "$store/agent.log" >&2 || true; exit 1; }
 ctl() { "$cornctl" --dev "$store" "$@"; }
 alive() { pgrep -x "$1" >/dev/null; }
+# Captures Safari's front window only, so dialogs of other apps don't cover the page.
+shoot() {
+  local id
+  id="$(swift -e 'import CoreGraphics
+let l = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+if let w = l.first(where: { ($0["kCGWindowOwnerName"] as? String) == "Safari" && ($0["kCGWindowLayer"] as? Int) == 0 }) { print(w["kCGWindowNumber"]!) }' 2>/dev/null || true)"
+  if [[ -n "$id" ]]; then screencapture -x -o -l"$id" "$1"; else screencapture -x "$1"; fi
+}
 
 "$daemon" --dev "$store" >"$work/daemon.out" 2>&1 &
 pid=$!
@@ -44,12 +52,13 @@ open -a Safari "https://www.youtube.com/shorts/aqz-KE-bpKQ"
 for _ in $(seq 40); do grep -q "redirected com.apple.Safari: https://www.youtube.com/shorts/" "$store/agent.log" && break; sleep 0.25; done
 grep -q "redirected com.apple.Safari: https://www.youtube.com/shorts/" "$store/agent.log" || fail "shorts tab was not redirected"
 grep "redirected com.apple.Safari" "$store/agent.log"
-sleep 1
-screencapture -x "$out/safari-shorts-blocked.png"
+sleep 2
+shoot "$out/safari-shorts-blocked.png"
 open -a Safari "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
 sleep 4
 if grep -q "redirected com.apple.Safari: https://www.youtube.com/watch" "$store/agent.log"; then fail "watch tab was redirected"; fi
 alive Safari || fail "Safari was closed"
+shoot "$out/safari-watch-stays.png"
 
 # 2. App blocking.
 start=$(date +%s)
@@ -68,5 +77,5 @@ open -a Calculator
 sleep 5
 alive Calculator || fail "Calculator was closed after its block ended"
 
-echo "screenshot: $out/safari-shorts-blocked.png"
+echo "screenshots: $out/safari-shorts-blocked.png $out/safari-watch-stays.png"
 echo "dev-live: ok"
