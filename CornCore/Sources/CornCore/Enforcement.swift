@@ -44,8 +44,8 @@ extension EffectivePolicy {
 /// One browser tab the agent can read and point elsewhere: Apple Events or Accessibility in the agent,
 /// a double in tests. Both calls throw `TabFailure` when the browser can't be reached at all.
 public protocol TabHandle {
-    /// The tab's URL; `nil` when it has none.
-    func url() throws -> String?
+    /// What the tab shows now; see `TabReading` for what counts as `absent`.
+    func read() throws -> TabReading
     func setURL(_ url: String) throws
 }
 
@@ -55,6 +55,8 @@ public enum RedirectResult: Hashable, Sendable {
     case redirected(to: String, page: Int)
     /// The tab no longer showed the blocked URL before anything was set.
     case moved
+    /// The tab couldn't be read before anything was set; counts as an unreadable scan.
+    case unreadable
     /// No block page took, so the tab was closed (tier 2).
     case closed
     /// No block page took: the browser kept the blocked URL for every one of them (and its tab).
@@ -74,14 +76,10 @@ public struct Redirector {
     public var policy: EffectivePolicy
     /// Waits for the browser to start loading before the URL is read back.
     public var settle: () -> Void
-    /// Whether a tab that shows no URL after a write counts as having left the blocked one. Tier 1
-    /// reads the tab itself, so yes; tier 2 reads the window, where nothing can also mean "can't tell".
-    public var emptyReadbackClears: Bool
 
-    public init(pages: [BlockPage], policy: EffectivePolicy, emptyReadbackClears: Bool = true, settle: @escaping () -> Void) {
+    public init(pages: [BlockPage], policy: EffectivePolicy, settle: @escaping () -> Void) {
         self.pages = pages
         self.policy = policy
-        self.emptyReadbackClears = emptyReadbackClears
         self.settle = settle
     }
 
@@ -91,17 +89,25 @@ public struct Redirector {
         return policy.blockingBlock(for: url)
     }
 
-    /// Whether a tab showing `url` (or nothing, see `emptyReadbackClears`) is no longer blocked.
-    func cleared(_ url: String?) -> Bool {
-        guard let url else { return emptyReadbackClears }
-        return block(for: url) == nil
+    /// Whether a tab read back after a write or a close demonstrably left the blocked URL: another
+    /// URL that may stay, or no page at all. An unreadable tab has not left it.
+    func cleared(_ reading: TabReading) -> Bool {
+        switch reading {
+        case let .present(url): block(for: url) == nil
+        case .absent: true
+        case .unreadable: false
+        }
     }
 
     /// Redirects a tab that showed `original`, starting at page `first` (a page this browser refused
     /// before is skipped next time). A setter that throws counts as a refusal of that page; only a
     /// `TabFailure` ends the attempt.
     public func redirect(_ tab: TabHandle, original: String, block: Block, first: Int = 0) throws -> RedirectResult {
-        guard try tab.url() == original else { return .moved }
+        switch try tab.read() {
+        case .present(original): break
+        case .unreadable: return .unreadable
+        case .present, .absent: return .moved
+        }
         for i in pages.indices where i >= first {
             let target = pages[i].url(for: original, block: block.name)
             do {
@@ -112,13 +118,14 @@ public struct Redirector {
                 continue
             }
             settle()
-            if cleared(try tab.url()) { return .redirected(to: target, page: i) }
+            if cleared(try tab.read()) { return .redirected(to: target, page: i) }
         }
         return .refused
     }
 
-    /// Tier 2: `redirect`, and when no block page takes, closes the tab and checks that the window
-    /// no longer shows `original`. `.refused` means the browser needs tier 4.
+    /// Tier 2: `redirect`, and when no block page takes, closes the tab. Only a window that then
+    /// demonstrably shows another URL or no page counts as `.closed`; still `original` or unreadable is
+    /// `.refused`, which means the browser needs tier 4.
     public func redirectOrClose(_ tab: ClosableTab, original: String, block: Block, first: Int = 0) throws -> RedirectResult {
         let result = try redirect(tab, original: original, block: block, first: first)
         guard result == .refused else { return result }
@@ -130,7 +137,10 @@ public struct Redirector {
             return .refused
         }
         settle()
-        return try tab.url() == original ? .refused : .closed
+        switch try tab.read() {
+        case .present(original), .unreadable: return .refused
+        case .present, .absent: return .closed
+        }
     }
 }
 

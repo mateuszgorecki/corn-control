@@ -4,9 +4,12 @@ import Foundation
 public struct WindowSnapshot: Hashable, Sendable {
     /// The page content of the window.
     public enum WebArea: Hashable, Sendable {
+        /// The whole window was searched and has no web area.
         case absent
         /// A web area that doesn't expose `AXURL`.
         case withoutURL
+        /// The search stopped before it covered the window, so a web area may be there.
+        case unsearched
         case url(String)
     }
 
@@ -14,6 +17,7 @@ public struct WindowSnapshot: Hashable, Sendable {
     public struct Bar: Hashable, Sendable {
         /// It has keyboard focus: the user (or the agent) is typing in it.
         public var focused: Bool
+        /// Its `AXValue`; `nil` when the value is missing or not a string, which is not an empty bar.
         public var text: String?
 
         public init(focused: Bool, text: String?) {
@@ -22,8 +26,11 @@ public struct WindowSnapshot: Hashable, Sendable {
         }
     }
 
-    /// Identity of the focused window; `nil` when the browser has no window.
+    /// Identity of the focused window; `nil` when none could be read.
     public var window: Int?
+    /// How many windows the process lists; `nil` when the list can't be read. Only `0` proves that a
+    /// missing focused window means "no page".
+    public var windowCount: Int?
     /// The window title, which follows the front tab's page title.
     public var title: String?
     public var webArea: WebArea
@@ -31,9 +38,10 @@ public struct WindowSnapshot: Hashable, Sendable {
     /// Another window of the process has a web area or an address bar.
     public var otherWindowReadable: Bool
 
-    public init(window: Int?, title: String? = nil, webArea: WebArea = .absent, addressBar: Bar? = nil,
-                otherWindowReadable: Bool = false) {
+    public init(window: Int?, windowCount: Int? = nil, title: String? = nil, webArea: WebArea = .absent,
+                addressBar: Bar? = nil, otherWindowReadable: Bool = false) {
         self.window = window
+        self.windowCount = windowCount
         self.title = title
         self.webArea = webArea
         self.addressBar = addressBar
@@ -41,15 +49,23 @@ public struct WindowSnapshot: Hashable, Sendable {
     }
 }
 
-/// What tier 2 reads from the focused window.
+/// What reading a tab gives. Only positive evidence makes a tab `absent`; anything that can't be read
+/// is `unreadable`, never "fine".
 public enum TabReading: Hashable, Sendable {
-    case url(String)
-    /// A known absence of a page address: no window, an empty bar, search text, someone typing in the
-    /// bar of a page not seen before, or a settings window next to readable browser windows.
-    case none
-    /// A UI tier 2 can't read: a web area without `AXURL` and no address bar, or no window of the
-    /// browser with either. Counts as a tier failure.
-    case unknown
+    /// The tab shows this URL.
+    case present(String)
+    /// The tab demonstrably shows no page address: the browser has no window, the address bar holds
+    /// no URL (empty or search text), or a settings window is in front of readable browser windows.
+    case absent
+    /// Nothing tier 2 can trust: a missing or non-string value, a web area without `AXURL` and no
+    /// usable address bar, a bar being typed in on a page not seen before. Counts as a tier failure.
+    case unreadable
+
+    /// The URL, if the tab shows one.
+    public var url: String? {
+        if case let .present(u) = self { return u }
+        return nil
+    }
 }
 
 /// Turns window snapshots into the front tab's URL for one browser process. Keeps the last URL it
@@ -66,23 +82,25 @@ public struct FocusedTabReader: Hashable, Sendable {
 
     public init() {}
 
+    /// The reading rule of tier 2, in order: the web area's `AXURL`, then the address bar; a missing
+    /// window, bar or value is `unreadable` unless something proves there is no page.
     public mutating func read(_ s: WindowSnapshot) -> TabReading {
-        guard let window = s.window else { return .none }
+        guard let window = s.window else { return s.windowCount == 0 ? .absent : .unreadable }
         if case let .url(u) = s.webArea { return remember(u, in: s, window) }
         guard let bar = s.addressBar else {
-            if s.webArea == .withoutURL { return .unknown }
-            return s.otherWindowReadable ? .none : .unknown
+            return s.webArea == .absent && s.otherWindowReadable ? .absent : .unreadable
         }
         if bar.focused {
-            if let seen, seen.window == window, seen.title == s.title { return .url(seen.url) }
-            return .none
+            if let seen, seen.window == window, seen.title == s.title { return .present(seen.url) }
+            return s.webArea == .absent ? .absent : .unreadable
         }
-        guard let u = bar.text.flatMap(AddressBar.url(from:)) else { return .none }
+        guard let text = bar.text else { return .unreadable }
+        guard let u = AddressBar.url(from: text) else { return .absent }
         return remember(u, in: s, window)
     }
 
     private mutating func remember(_ url: String, in s: WindowSnapshot, _ window: Int) -> TabReading {
         seen = Seen(window: window, title: s.title, url: url)
-        return .url(url)
+        return .present(url)
     }
 }

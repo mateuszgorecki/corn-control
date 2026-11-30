@@ -66,7 +66,7 @@ final class BrowserSession: @unchecked Sendable {
                     result.redirected.append((original, target))
                     result.acceptedPage = page
                     first = page
-                case .moved, .closed:  // tier 1 never closes tabs
+                case .moved, .closed, .unreadable:  // tier 1 never closes tabs; its reads are never unreadable
                     continue
                 case .refused:
                     return ScanResult(outcome: .refused, detail: "kept \(original)")
@@ -92,6 +92,8 @@ struct EventTab: TabHandle {
     let specifier: NSAppleEventDescriptor
 
     func url() throws -> String? { try events.get(events.property(events.codes.url, of: specifier)).stringValue }
+    /// Tier 1 reads the tab itself, so a tab without a URL (a new empty tab) shows no page.
+    func read() throws -> TabReading { try url().map(TabReading.present) ?? .absent }
     func setURL(_ url: String) throws { try events.set(events.property(events.codes.url, of: specifier), to: url) }
 }
 

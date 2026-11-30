@@ -31,9 +31,8 @@ final class AXSession: @unchecked Sendable {
               done: @escaping @MainActor @Sendable (ScanResult) -> Void) {
         queue.async { [self] in
             prepareOnce()
-            // The tab waits for the browser itself after each write, so no extra settle time. An empty
-            // readback means "can't tell" here, not "left the blocked URL".
-            let redirector = Redirector(pages: pages, policy: policy, emptyReadbackClears: false, settle: {})
+            // The tab waits for the browser itself after each write, so no extra settle time.
+            let redirector = Redirector(pages: pages, policy: policy, settle: {})
             let result = scanNow(redirector: redirector, firstPage: firstPage)
             DispatchQueue.main.async { MainActor.assumeIsolated { done(result) } }
         }
@@ -47,13 +46,15 @@ final class AXSession: @unchecked Sendable {
         AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     }
 
+    static let unreadable = "no readable page URL and no proof of an empty window in the focused window"
+
     private func scanNow(redirector: Redirector, firstPage: Int) -> ScanResult {
         do {
             let original: String
             switch try tab.read() {
-            case let .url(u): original = u
-            case .none: return ScanResult(outcome: .answered)
-            case .unknown: return ScanResult(outcome: .unreadable, detail: "no readable web area URL or address bar in the focused window")
+            case let .present(u): original = u
+            case .absent: return ScanResult(outcome: .answered)
+            case .unreadable: return ScanResult(outcome: .unreadable, detail: Self.unreadable)
             }
             guard let block = redirector.block(for: original) else { return ScanResult(outcome: .answered) }
             var result = ScanResult(outcome: .answered)
@@ -65,8 +66,10 @@ final class AXSession: @unchecked Sendable {
                 result.closed.append(original)
             case .moved:
                 break
+            case .unreadable:
+                return ScanResult(outcome: .unreadable, detail: Self.unreadable)
             case .refused:
-                return ScanResult(outcome: .refused, detail: "kept \(original) and its tab")
+                return ScanResult(outcome: .refused, detail: "kept \(original) and its tab, or its close could not be confirmed")
             }
             return result
         } catch let failure as TabFailure {
@@ -101,18 +104,21 @@ final class AXTab: ClosableTab {
         self.app = app
     }
 
-    func url() throws -> String? {
-        if case let .url(u) = try read() { return u }
-        return nil
-    }
-
     func read() throws -> TabReading { reader.read(try snapshot()) }
 
     func snapshot() throws -> WindowSnapshot {
-        guard let window = try AX.element(app, kAXFocusedWindowAttribute, top: true) else { return WindowSnapshot(window: nil) }
+        guard let window = try AX.element(app, kAXFocusedWindowAttribute, top: true) else {
+            return WindowSnapshot(window: nil, windowCount: (try AX.value(app, kAXWindowsAttribute) as? [AXUIElement])?.count)
+        }
         let found = try AXWindowSearch(window: window)
         var s = WindowSnapshot(window: Int(bitPattern: CFHash(window)), title: try AX.string(window, kAXTitleAttribute))
-        if let u = found.webAreaURL { s.webArea = .url(u) } else if found.hasWebArea { s.webArea = .withoutURL }
+        if let u = found.webAreaURL {
+            s.webArea = .url(u)
+        } else if found.hasWebArea {
+            s.webArea = .withoutURL
+        } else if !found.complete {
+            s.webArea = .unsearched
+        }
         if let bar = found.addressBar {
             s.addressBar = .init(focused: try AX.bool(bar, kAXFocusedAttribute) == true, text: try AX.string(bar, kAXValueAttribute))
         }
@@ -159,9 +165,9 @@ final class AXTab: ClosableTab {
         while Date() < end {
             usleep(50_000)
             let now = try read()
-            guard now != before, now != .unknown else { continue }
+            guard now != before, now != .unreadable else { continue }
             if !newURL { return true }
-            if case .url = now { return true }
+            if case .present = now { return true }
         }
         return false
     }
@@ -175,6 +181,8 @@ struct AXWindowSearch {
     var hasWebArea = false
     /// The first text field or combo box inside a toolbar, else the first one anywhere outside web areas.
     var addressBar: AXUIElement?
+    /// The walk covered the whole window (it didn't stop at `budget`).
+    var complete = true
 
     /// Nodes visited at most, so a huge or cyclic tree can't stall the scan.
     static let budget = 3000
@@ -202,6 +210,7 @@ struct AXWindowSearch {
             if webAreaURL != nil, addressBar != nil { break }
             for child in try AX.children(node) { queue.append((child, inToolbar || role == kAXToolbarRole)) }
         }
+        if !queue.isEmpty, webAreaURL == nil || addressBar == nil { complete = false }
         if addressBar == nil { addressBar = looseField }
     }
 }
