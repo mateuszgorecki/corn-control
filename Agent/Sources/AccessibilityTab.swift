@@ -56,8 +56,8 @@ final class AXSession: @unchecked Sendable {
             case .absent: return ScanResult(outcome: .answered)
             case .unreadable: return ScanResult(outcome: .unreadable, detail: Self.unreadable)
             }
-            guard let block = redirector.block(for: original) else { return ScanResult(outcome: .answered) }
-            var result = ScanResult(outcome: .answered)
+            guard let block = redirector.block(for: original) else { return ScanResult(outcome: .answered, frontURL: original) }
+            var result = ScanResult(outcome: .answered, frontURL: original)
             switch try redirector.redirectOrClose(tab, original: original, block: block, first: firstPage) {
             case let .redirected(target, page):
                 result.redirected.append((original, target))

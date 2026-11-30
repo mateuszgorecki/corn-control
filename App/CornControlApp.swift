@@ -52,6 +52,9 @@ struct MenuBarContent: View {
             ForEach(model.activeBlocks, id: \.id) { b in
                 Text("\(b.name): \(BlockRow.activityText(b.activity))")
             }
+            if model.status?.usageReportsMissing == true && model.activeBlocks.contains(where: { $0.activity == .allowanceUsedUp }) {
+                Text("The agent isn't reporting use: allowances count as used up")
+            }
         }
         Divider()
         Button("Open corn-control") {

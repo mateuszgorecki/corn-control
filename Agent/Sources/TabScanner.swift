@@ -12,6 +12,8 @@ struct ScanResult: Sendable {
     var closed: [String] = []
     /// The first block page this browser accepted, so later redirects start there.
     var acceptedPage: Int?
+    /// The URL the front tab of the front window showed when it was read (for metering).
+    var frontURL: String?
 }
 
 /// Tier 1 for one running browser process. Apple Events go to its PID (never to a bundle ID, so a second
@@ -54,9 +56,12 @@ final class BrowserSession: @unchecked Sendable {
                         tabs.append(EventTab(events: events, specifier: events.tab(t + 1, ofWindow: w + 1)))
                     }
                 }
+                result.frontURL = try? EventTab(events: events, specifier: events.visibleTab()).url()
             } else {
                 let front = EventTab(events: events, specifier: events.visibleTab())
-                if let url = try front.url(), redirector.block(for: url) != nil { tabs.append(front) }
+                let url = try front.url()
+                result.frontURL = url
+                if let url, redirector.block(for: url) != nil { tabs.append(front) }
             }
             var first = firstPage
             for tab in tabs {

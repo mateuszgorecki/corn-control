@@ -8,7 +8,8 @@ import Testing
     func controller(_ blocks: [Block]) -> DaemonController {
         DaemonController(
             state: DaemonState(configuration: Configuration(blocks: blocks)),
-            engine: LockEngine(clock: warsaw, unlockedDuration: 15 * 60)
+            engine: LockEngine(clock: warsaw, unlockedDuration: 15 * 60),
+            lastUsageReport: t0
         )
     }
 

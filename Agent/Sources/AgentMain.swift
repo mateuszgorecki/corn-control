@@ -7,6 +7,7 @@ import CornXPC
 ///     CornControlAgent              production: the root daemon's Mach service
 ///     CornControlAgent --dev DIR    dev: the daemon started with `corn-controld --dev DIR`; log in DIR/agent.log
 ///         [--tier2 ID[,ID…]]        dev test switch: ignore tier 1 for these bundle IDs, so tier 2 runs
+///         [--assume-active]         dev test switch (Debug builds only): the user counts as active for metering
 ///
 /// In dev, start it with `open -n CornControlAgent.app --args --dev DIR` so macOS asks for Automation
 /// on behalf of the agent's own bundle, not the terminal.
@@ -19,6 +20,7 @@ final class AgentDelegate: NSObject, NSApplicationDelegate {
             let args = CommandLine.arguments
             var endpoint = DaemonEndpoint.production
             var forceTier2: Set<String> = []
+            var assumeActive = false
             if let i = args.firstIndex(of: "--dev"), i + 1 < args.count {
                 let dir = URL(fileURLWithPath: args[i + 1], isDirectory: true)
                 endpoint = .dev(directory: dir)
@@ -26,6 +28,9 @@ final class AgentDelegate: NSObject, NSApplicationDelegate {
                 if let j = args.firstIndex(of: "--tier2"), j + 1 < args.count {
                     forceTier2 = Set(args[j + 1].split(separator: ",").map(String.init))
                 }
+                #if DEBUG
+                assumeActive = args.contains("--assume-active")
+                #endif
             }
             guard let pageURL = Bundle.main.url(forResource: "blocked", withExtension: "html"),
                   let html = try? Data(contentsOf: pageURL)
@@ -41,7 +46,7 @@ final class AgentDelegate: NSObject, NSApplicationDelegate {
                 AgentLog.say("can't serve the block page on 127.0.0.1; browsers that refuse file:// will be closed")
             }
             self.server = server
-            let agent = Agent(feed: PolicyFeed(endpoint: endpoint), pages: pages, forceTier2: forceTier2)
+            let agent = Agent(feed: PolicyFeed(endpoint: endpoint), pages: pages, forceTier2: forceTier2, assumeActive: assumeActive)
             agent.start()
             self.agent = agent
         }

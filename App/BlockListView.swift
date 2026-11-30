@@ -121,6 +121,7 @@ struct BlockRow: View {
         case .inactive: "not active now"
         case .blocking: "active now: blocking"
         case let .metering(remaining): "active now: \(Int((remaining / 60).rounded(.up))) min left"
+        case .allowanceUsedUp: "active now: allowance used up"
         }
     }
 

@@ -159,41 +159,58 @@ public enum ChangeClassifier {
         }
     }
 
-    /// Every minute the old block covered is still covered, with an allowance no more generous.
+    /// Every minute the old block covered is still covered, with an allowance no more generous: no more
+    /// minutes, and a period that started no later (a later start, from a split segment or a shorter reset,
+    /// would forget use the old period still counts).
     static func scheduleAtLeastAsStrict(old: Block, new: Block) -> Bool {
         // A schedule outside the week can't be compared: never call it stricter.
         guard let oldRules = minuteRules(old), let newRules = minuteRules(new) else { return false }
         for m in 0..<minutesPerWeek {
             guard let o = oldRules[m] else { continue }
             guard let n = newRules[m] else { return false }
-            if !breakAtLeastAsStrict(n, o) { return false }
+            if !ruleAtLeastAsStrict(n, o) { return false }
         }
         return true
     }
 
-    static func breakAtLeastAsStrict(_ new: Break, _ old: Break) -> Bool {
-        switch (old, new) {
+    static func ruleAtLeastAsStrict(_ new: MinuteRule, _ old: MinuteRule) -> Bool {
+        switch (old.rule, new.rule) {
         case (_, .none): return true
         case (.none, .allowance): return false
-        case let (.allowance(a, r1), .allowance(b, r2)): return b <= a && (r1 == r2 || resetRank(r2) > resetRank(r1))
+        case let (.allowance(a, _), .allowance(b, _)): return b <= a && new.periodAge >= old.periodAge
         }
     }
 
-    /// A longer reset period with the same minutes is stricter.
-    static func resetRank(_ r: AllowanceReset) -> Int {
-        switch r { case .segment: 0; case .day: 1; case .week: 2 }
+    /// The break rule in force at one minute of the week, and how many minutes earlier its allowance
+    /// period started (0 for no allowance).
+    struct MinuteRule: Equatable {
+        var rule: Break
+        var periodAge: Int
     }
 
-    /// The break rule at each minute of the week, `nil` entries outside the schedule; `nil` when a
-    /// segment lies outside the week.
-    static func minuteRules(_ b: Block) -> [Break?]? {
-        if b.mode == .continuous { return Array(repeating: b.continuousBreak, count: minutesPerWeek) }
+    /// The rule at each minute of the week, `nil` entries outside the schedule; `nil` when a segment lies
+    /// outside the week.
+    static func minuteRules(_ b: Block) -> [MinuteRule?]? {
+        func age(_ rule: Break, minute m: Int, intoSegment k: Int?) -> Int {
+            guard case let .allowance(_, reset) = rule else { return 0 }
+            switch reset {
+            case .segment: return k ?? m % minutesPerDay  // a continuous block's segment is the day
+            case .day: return m % minutesPerDay
+            case .week: return m
+            }
+        }
+        if b.mode == .continuous {
+            return (0..<minutesPerWeek).map { MinuteRule(rule: b.continuousBreak, periodAge: age(b.continuousBreak, minute: $0, intoSegment: nil)) }
+        }
         guard b.segments.allSatisfy(\.isInWeek) else { return nil }
-        var map = [Break?](repeating: nil, count: minutesPerWeek)
+        var map = [MinuteRule?](repeating: nil, count: minutesPerWeek)
         for s in b.segments {
             var m = s.start
             // The first segment covering a minute wins, as in `Block.activation`.
-            for _ in 0..<s.duration { if map[m] == nil { map[m] = s.breakRule }; m = (m + 1) % minutesPerWeek }
+            for k in 0..<s.duration {
+                if map[m] == nil { map[m] = MinuteRule(rule: s.breakRule, periodAge: age(s.breakRule, minute: m, intoSegment: k)) }
+                m = (m + 1) % minutesPerWeek
+            }
         }
         return map
     }

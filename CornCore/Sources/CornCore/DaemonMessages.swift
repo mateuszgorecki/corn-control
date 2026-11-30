@@ -16,6 +16,8 @@ public enum DaemonRequest: Codable, Hashable, Sendable {
     case saveBlock(Block)
     /// Deletes a block; deleting a locked block needs an unlock.
     case deleteBlock(String)
+    /// The agent's usage since its last report (also its heartbeat); answered with a snapshot.
+    case reportUsage(UsageReport)
 }
 
 /// The daemon's answer.
@@ -35,10 +37,13 @@ public enum DaemonReply: Codable, Hashable, Sendable {
 public struct StatusReport: Codable, Hashable, Sendable {
     public var at: Date
     public var blocks: [BlockStatus]
+    /// The agent sent no usage report for `Metering.silenceLimit`, so every allowance counts as used up.
+    public var usageReportsMissing: Bool
 
-    public init(at: Date, blocks: [BlockStatus]) {
+    public init(at: Date, blocks: [BlockStatus], usageReportsMissing: Bool = false) {
         self.at = at
         self.blocks = blocks
+        self.usageReportsMissing = usageReportsMissing
     }
 }
 
@@ -49,6 +54,8 @@ public struct BlockStatus: Codable, Hashable, Sendable {
         case inactive
         case blocking
         case metering(remaining: TimeInterval)
+        /// Blocking because its allowance is used up until the period ends (or the agent went silent).
+        case allowanceUsedUp
     }
 
     public enum LockStatus: Codable, Hashable, Sendable {
@@ -77,7 +84,7 @@ public struct BlockStatus: Codable, Hashable, Sendable {
 
     public var isActive: Bool {
         switch activity {
-        case .blocking, .metering: true
+        case .blocking, .metering, .allowanceUsedUp: true
         case .disabled, .inactive: false
         }
     }
