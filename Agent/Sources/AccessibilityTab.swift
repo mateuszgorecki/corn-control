@@ -14,13 +14,13 @@ final class AXSession: @unchecked Sendable {
     /// Kept across scans, so a focused address bar the agent left behind still reads as the page.
     private let tab: AXTab
 
-    /// Seconds one Accessibility request may take before it counts as no answer.
-    static let timeout: Float = 1
+    /// Set once for the whole process, before the first session makes a request.
+    private static let bounded: Bool = AXClient.boundEveryRequest()
 
     init(pid: pid_t) {
         self.pid = pid
+        if !Self.bounded { AgentLog.say("could not set the Accessibility timeout") }
         app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, Self.timeout)
         tab = AXTab(pid: pid, app: app)
         queue = DispatchQueue(label: "pl.mateusz.corncontrol.agent.ax.\(pid)")
     }
@@ -223,7 +223,7 @@ enum AX {
         switch err {
         case .success: return out
         case .apiDisabled: throw TabFailure.denied("Accessibility is not allowed for the agent")
-        case .cannotComplete: throw TabFailure.timedOut("no Accessibility answer within \(AXSession.timeout) s")
+        case .cannotComplete: throw TabFailure.timedOut("no Accessibility answer within \(AXClient.timeout) s")
         case .invalidUIElement where top: throw TabFailure.gone("the process has no Accessibility element")
         default: return nil
         }
@@ -253,7 +253,7 @@ enum AX {
         switch err {
         case .success: return
         case .apiDisabled: throw TabFailure.denied("Accessibility is not allowed for the agent")
-        case .cannotComplete: throw TabFailure.timedOut("no Accessibility answer within \(AXSession.timeout) s")
+        case .cannotComplete: throw TabFailure.timedOut("no Accessibility answer within \(AXClient.timeout) s")
         default: throw AXTab.Rejected(description: "can't \(what) (AXError \(err.rawValue))")
         }
     }
