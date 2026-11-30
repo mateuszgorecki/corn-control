@@ -2,6 +2,7 @@
 // (the process running the check needs the Accessibility permission).
 //
 //   safari-front url              prints the AXURL of the focused window's web area (empty if none)
+//   safari-front tabs             prints how many tabs the focused window has
 //   safari-front close-if TEXT    ⌘W to Safari when that URL contains TEXT; waits until the window
 //                                 has one tab less
 import AppKit
@@ -55,6 +56,8 @@ let args = CommandLine.arguments
 switch args.count > 1 ? args[1] : "" {
 case "url":
     print(frontURL(app))
+case "tabs":
+    print(tabCount(app))
 case "close-if" where args.count > 2:
     let before = frontURL(app)
     guard before.contains(args[2]) else { print("front tab is not \(args[2]): \(before)"); exit(1) }
@@ -68,6 +71,6 @@ case "close-if" where args.count > 2:
     for _ in 0 ..< 20 where !closed() { usleep(100_000) }
     if !closed() { print("tab not closed"); exit(1) }
 default:
-    FileHandle.standardError.write(Data("usage: safari-front url | close-if TEXT\n".utf8))
+    FileHandle.standardError.write(Data("usage: safari-front url | tabs | close-if TEXT\n".utf8))
     exit(64)
 }
