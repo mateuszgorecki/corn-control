@@ -10,8 +10,7 @@ extension Configuration {
             problems.append("block ID \(b.id.uuidString) is used more than once")
         }
         for b in blocks {
-            let range = 0..<minutesPerWeek
-            if b.segments.contains(where: { !range.contains($0.start) || !range.contains($0.end) }) {
+            if !b.segments.allSatisfy(\.isInWeek) {
                 problems.append("\(b.name) has a segment outside the week")
             } else if !b.overlappingSegments.isEmpty {
                 problems.append("\(b.name) has overlapping segments")

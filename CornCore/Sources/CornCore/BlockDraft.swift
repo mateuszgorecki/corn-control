@@ -112,9 +112,9 @@ public struct BlockDraft: Hashable, Sendable {
                 let what = "segment \(i + 1)"
                 let built = Segment.onDay(d.day, from: time(d.from, "\(what): start"), to: time(d.to, "\(what): end"),
                                           breakRule: breakRule(d.breakRule, what))
-                if let o = d.original, o.day == built.day, o.fromMinute == built.fromMinute,
-                   o.toMinute == built.toMinute, o.breakRule == built.breakRule {
-                    segs.append(o)  // unchanged: keep segments longer than a day as they were
+                if let o = d.original, o.day == built.day, o.fromMinute == built.fromMinute, o.toMinute == built.toMinute {
+                    // Same times: keep the stored endpoints (a segment may span several days), new break rule.
+                    segs.append(Segment(start: o.start, end: o.end, breakRule: built.breakRule))
                 } else {
                     segs.append(built)
                 }

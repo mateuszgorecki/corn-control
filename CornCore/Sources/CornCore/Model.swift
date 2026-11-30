@@ -76,6 +76,9 @@ public struct Segment: Codable, Hashable, Sendable {
 
     public var wraps: Bool { end <= start }
 
+    /// Whether `start` and `end` are minutes of the week; minute maps skip segments that aren't.
+    public var isInWeek: Bool { (0..<minutesPerWeek).contains(start) && (0..<minutesPerWeek).contains(end) }
+
     public var duration: Int { wraps ? minutesPerWeek - start + end : end - start }
 
     public func contains(minuteOfWeek m: Int) -> Bool {

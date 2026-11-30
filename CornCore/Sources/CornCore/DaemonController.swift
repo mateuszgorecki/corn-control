@@ -175,7 +175,7 @@ public struct DaemonController: Sendable {
             if let problem = install(configuration) { return .failed(problem) }
             return .done(message)
         case .needsUnlock:
-            return .refused("\(old.name) is locked and this change loosens it; run `cornctl unlock \(old.name)` first")
+            return .refused("\(old.name) is locked and this change loosens it; unlock it first")
         }
     }
 
@@ -211,7 +211,7 @@ public struct DaemonController: Sendable {
         } catch {
             switch error {
             case .lockWindow: return .refused("\(block.name) can't be unlocked at this time (lock window)")
-            case .noChallenge: return .failed("no challenge pending for \(block.name); run `cornctl unlock \(block.name)` first")
+            case .noChallenge: return .failed("no challenge pending for \(block.name); ask to unlock it first")
             case .wrongText: return .refused("wrong text for \(block.name)")
             }
         }
@@ -230,15 +230,16 @@ public struct DaemonController: Sendable {
             return .failed(problem)
         }
         var configuration = state.configuration
-        if let i = blocks.firstIndex(where: { $0.id == block.id }) {
+        let existing = blocks.firstIndex(where: { $0.id == block.id })
+        if let i = existing { configuration.blocks[i] = block } else { configuration.blocks.append(block) }
+        // Validate before the lock rules look at the schedule, as import does.
+        if let problem = configuration.problems.first { return .failed(problem) }
+        if let i = existing {
             let old = blocks[i]
             if old == block { return .done("\(block.name) is unchanged") }
             if engine.authorize(from: old, to: block, state: state.lockState(old.id), at: now) == .needsUnlock {
                 return .refused("\(old.name) is locked and this change loosens it; unlock it first")
             }
-            configuration.blocks[i] = block
-        } else {
-            configuration.blocks.append(block)
         }
         if let problem = install(configuration) { return .failed(problem) }
         return .done("saved \(block.name)")

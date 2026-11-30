@@ -35,12 +35,34 @@ import Testing
         var c = controller([Block(name: "Social")])
         #expect(c.handle(.saveBlock(Block(name: "  ")), at: t0) == .failed("a block needs a name"))
         #expect(c.handle(.saveBlock(Block(name: "social")), at: t0) == .failed("a block named social already exists"))
-        #expect(c.handle(.saveBlock(Block(name: "News", web: ["bad rule"])), at: t0) == .failed("“bad rule” contains a space"))
+        #expect(c.handle(.saveBlock(Block(name: "News", web: ["bad rule"])), at: t0) == .failed("“bad rule” has a space in its domain"))
         let overlapping = Block(name: "News", mode: .scheduled, segments: [
             .onDay(0, from: 8 * 60, to: 12 * 60), .onDay(0, from: 11 * 60, to: 14 * 60),
         ])
         #expect(c.handle(.saveBlock(overlapping), at: t0) == .failed("News has overlapping segments"))
         #expect(c.state.configuration.blocks.count == 1)
+    }
+
+    @Test func saveValidatesTheScheduleBeforeTheLockRules() {
+        // An out-of-range segment on a locked, enabled block must fail, not crash the lock comparison.
+        let locked = Block(name: "Locked", mode: .scheduled, web: ["a.example"],
+                           segments: [.onDay(0, from: 0, to: 600)], lock: .delay(minutes: 5))
+        var c = controller([locked])
+        var bad = locked
+        bad.segments = [Segment(start: 10085, end: 10)]
+        #expect(c.handle(.saveBlock(bad), at: t0) == .failed("Locked has a segment outside the week"))
+        #expect(c.state.configuration.blocks == [locked])
+        #expect(ChangeClassifier.isTightening(from: locked, to: bad) == false)
+        #expect(bad.coverage.allSatisfy { !$0 })
+        #expect(bad.overlappingSegments.isEmpty)
+    }
+
+    @Test func refusalsDoNotNameTheCLI() {
+        var c = controller([Block(name: "Locked", web: ["a.example"], lock: .delay(minutes: 5))])
+        #expect(c.handle(.removeSite(block: "Locked", rule: "a.example"), at: t0)
+                == .refused("Locked is locked and this change loosens it; unlock it first"))
+        #expect(c.handle(.setEnabled(block: "Locked", enabled: false), at: t0)
+                == .refused("Locked is locked and this change loosens it; unlock it first"))
     }
 
     @Test func deleteNeedsAnUnlockWhenLocked() {
@@ -58,7 +80,10 @@ import Testing
         #expect(WebRule("localhost:8080/admin").problem == nil)
         #expect(WebRule("zażółć.pl").problem == nil)
         #expect(WebRule("").problem == "empty rule")
-        #expect(WebRule("a b.com").problem == "“a b.com” contains a space")
+        #expect(WebRule("a b.com").problem == "“a b.com” has a space in its domain")
+        // Paths match percent-decoded URLs, so a space in the path is a valid rule.
+        #expect(WebRule("example.com/a b").problem == nil)
+        #expect(WebRule("example.com/a b").matches("https://example.com/a%20b/c"))
         #expect(WebRule("file:///Users").problem == "“file:///Users” is not a web address")
         #expect(WebRule("/path").problem == "“/path” has no domain")
         #expect(WebRule("exa$mple.com").problem == "“exa$mple.com” is not a valid domain")
@@ -127,7 +152,7 @@ import Testing
     @Test func editedFieldsBecomeTheBlock() {
         var d = BlockDraft()
         d.name = " Work "
-        #expect(d.addRules("x.example\nbad rule\n\nx.example\ny.example/path") == ["“bad rule” contains a space"])
+        #expect(d.addRules("x.example\nbad rule\n\nx.example\ny.example/path") == ["“bad rule” has a space in its domain"])
         #expect(d.addRules("x.example/allowed", exceptions: true).isEmpty)
         d.mode = .scheduled
         d.segments = [SegmentDraft(day: 0, from: "09:00", to: "17:00"), SegmentDraft(day: 4, from: "22:00", to: "02:00")]
@@ -139,6 +164,20 @@ import Testing
         #expect(b?.exceptions == ["x.example/allowed"])
         #expect(b?.segments == [.onDay(0, from: 540, to: 1020), .onDay(4, from: 1320, to: 120)])
         #expect(b?.lock == .delay(minutes: 1))
+    }
+
+    @Test func changingOnlyTheAllowanceKeepsAMultiDaySegment() {
+        let weekend = Segment(start: 4 * minutesPerDay + 18 * 60, end: 8 * 60,  // Friday 18:00 to Monday 08:00
+                              breakRule: .allowance(minutes: 10, reset: .day))
+        let block = Block(name: "Weekend", mode: .scheduled, segments: [weekend], lock: .delay(minutes: 5))
+        var d = BlockDraft(block)
+        d.segments[0].breakRule.minutes = "5"
+        let edited = Segment(start: weekend.start, end: weekend.end, breakRule: .allowance(minutes: 5, reset: .day))
+        #expect(d.block?.segments == [edited])
+        // A smaller allowance is a tightening, so a locked daemon accepts it.
+        var c = DaemonController(state: DaemonState(configuration: Configuration(blocks: [block])),
+                                 engine: LockEngine(clock: warsaw))
+        #expect(c.handle(.saveBlock(d.block!), at: local(2026, 12, 1, 18, 0)) == .done("saved Weekend"))
     }
 
     @Test func formProblems() {

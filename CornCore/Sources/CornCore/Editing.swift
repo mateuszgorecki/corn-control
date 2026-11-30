@@ -5,12 +5,13 @@ extension WebRule {
     public var problem: String? {
         let p = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
         if p.isEmpty { return "empty rule" }
-        if p.contains(where: \.isWhitespace) { return "“\(p)” contains a space" }
         if p.lowercased().hasPrefix("file:") { return "“\(p)” is not a web address" }
         var rest = p.lowercased()
         if let r = rest.range(of: "://") { rest = String(rest[r.upperBound...]) }
         let host = rest.prefix { $0 != "/" && $0 != "?" }
         if host.isEmpty { return "“\(p)” has no domain" }
+        // Paths may hold spaces (they match percent-decoded URLs); a domain can't.
+        if host.contains(where: \.isWhitespace) { return "“\(p)” has a space in its domain" }
         let allowed = host.allSatisfy { $0.isLetter || $0.isNumber || ".-*:_".contains($0) }
         if !allowed || host.hasPrefix(".") || host.contains("..") { return "“\(p)” is not a valid domain" }
         return nil
