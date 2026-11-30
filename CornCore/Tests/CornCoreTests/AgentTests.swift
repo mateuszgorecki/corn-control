@@ -139,6 +139,14 @@ import Testing
         </suite>
         """)
         #expect(ScriptingDictionary.tabAccess(sdef: noCodes) == nil)
+        // A read-only tab URL can't be set, so it is no tier 1 either.
+        let readOnly = sdef("""
+        <suite name="Example" code="exmp">
+          <class name="window" code="cwin"><property name="current tab" code="cTab" type="tab"/></class>
+          <class name="tab" code="bTab"><property name="URL" code="pURL" type="text" access="r"/></class>
+        </suite>
+        """)
+        #expect(ScriptingDictionary.tabAccess(sdef: readOnly) == nil)
     }
 }
 
@@ -213,6 +221,26 @@ import Testing
         #expect(moved.sets.isEmpty)
     }
 
+    /// A setter that throws is a refusal of that page, not an exit from the chain.
+    @Test func throwingSetterFallsThroughLikeARefusal() throws {
+        let r = redirector(policy)
+        let shortsURL = "https://video.example/shorts/1"
+        let block = try #require(r.block(for: shortsURL))
+
+        let noFiles = FakeTab(url: shortsURL, accepts: { _ in true }, throwsOn: { $0.hasPrefix("file:") })
+        #expect(try r.redirect(noFiles, original: shortsURL, block: block) == .redirected(to: served.url(for: shortsURL, block: "Shorts"), page: 1))
+        #expect(noFiles.sets.count == 2)
+
+        let readOnly = FakeTab(url: shortsURL, accepts: { _ in true }, throwsOn: { _ in true })
+        #expect(try r.redirect(readOnly, original: shortsURL, block: block) == .refused)
+        #expect(readOnly.sets.count == 2)
+
+        // Losing the browser altogether still ends the scan with its own failure.
+        let denied = FakeTab(url: shortsURL, accepts: { _ in true }, throwsOn: { _ in true }, error: TabFailure.denied("no"))
+        #expect(throws: TabFailure.denied("no")) { try r.redirect(denied, original: shortsURL, block: block) }
+        #expect(denied.sets.count == 1)
+    }
+
     @Test func refusalAndTimeoutsMakeTier1Unavailable() {
         var t = Tier1Tracker()
         #expect(t.firstContact)
@@ -269,21 +297,29 @@ import Testing
     }
 }
 
-/// A tab that keeps its URL unless `accepts` says the browser loads the new one.
+/// A tab that keeps its URL unless `accepts` says the browser loads the new one; `throwsOn` makes the
+/// setter throw `error` instead (a browser error, or a `TabFailure`).
 final class FakeTab: TabHandle {
+    struct Rejected: Error {}
+
     var current: String?
     var sets: [String] = []
     let accepts: (String) -> Bool
+    let throwsOn: (String) -> Bool
+    let error: Error
 
-    init(url: String?, accepts: @escaping (String) -> Bool) {
+    init(url: String?, accepts: @escaping (String) -> Bool, throwsOn: @escaping (String) -> Bool = { _ in false }, error: Error = Rejected()) {
         current = url
         self.accepts = accepts
+        self.throwsOn = throwsOn
+        self.error = error
     }
 
     func url() throws -> String? { current }
 
     func setURL(_ url: String) throws {
         sets.append(url)
+        if throwsOn(url) { throw error }
         if accepts(url) { current = url }
     }
 }

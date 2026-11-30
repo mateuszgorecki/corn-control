@@ -41,8 +41,8 @@ extension EffectivePolicy {
     }
 }
 
-/// One browser tab the agent can read and point elsewhere: Apple Events to one process in the agent,
-/// a double in tests. Both calls may throw the Apple Event error (denied, timed out…).
+/// One browser tab the agent can read and point elsewhere: Apple Events or Accessibility in the agent,
+/// a double in tests. Both calls throw `TabFailure` when the browser can't be reached at all.
 public protocol TabHandle {
     /// The tab's URL; `nil` when it has none.
     func url() throws -> String?
@@ -87,12 +87,19 @@ public struct Redirector {
     }
 
     /// Redirects a tab that showed `original`, starting at page `first` (a page this browser refused
-    /// before is skipped next time).
+    /// before is skipped next time). A setter that throws counts as a refusal of that page; only a
+    /// `TabFailure` ends the attempt.
     public func redirect(_ tab: TabHandle, original: String, block: Block, first: Int = 0) throws -> RedirectResult {
         guard try tab.url() == original else { return .moved }
         for i in pages.indices where i >= first {
             let target = pages[i].url(for: original, block: block.name)
-            try tab.setURL(target)
+            do {
+                try tab.setURL(target)
+            } catch let failure as TabFailure {
+                throw failure
+            } catch {
+                continue
+            }
             settle()
             if cleared(try tab.url()) { return .redirected(to: target, page: i) }
         }
@@ -249,4 +256,15 @@ public final class Terminator {
         }
         return true
     }
+}
+
+/// A tab error that says the whole browser can't be reached right now, as opposed to one rejected
+/// assignment. It ends the scan; any other error from a setter counts as a refused block page.
+public enum TabFailure: Error, Hashable, Sendable {
+    /// The permission for this tier is denied.
+    case denied(String)
+    /// No answer within the tier's timeout.
+    case timedOut(String)
+    /// The process quit.
+    case gone(String)
 }
