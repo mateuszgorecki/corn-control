@@ -120,11 +120,12 @@ flowchart LR
 - **Menu bar**: active blocks, allowance left, open window.
 - **Window**: Blocks and Filters lists with switches. Block details: Sites (with exceptions, multi-line paste), Apps (`NSOpenPanel`, stores bundle ID and path), Schedule (list of segments; a visual week grid later), Lock.
 - **Unlock**: a sheet with random text (paste disabled, optionally hidden, cleared on error) or a delay countdown.
+- Every change is a request to the daemon (`saveBlock`, `deleteBlock`, `setEnabled`, `unlock`); the app never decides whether it is allowed and shows refusals as the daemon words them. `--dev DIR` as a launch argument reaches a dev daemon.
 
 ### 4. `cornctl`: CLI
 `status`, `list`, `policy`, `add-site`, `remove-site`, `enable`, `disable`, `unlock`, `import --from FILE`, all over XPC to the daemon; `policy --config FILE` also works offline. For scripts and for testing without the UI.
 
-**Dev mode.** `corn-controld --dev DIR` runs the daemon as the current user with its store in `DIR`: it writes a LaunchAgent plist into `DIR`, bootstraps it into the user's launchd session (a Mach service needs launchd), follows the log and removes the job on Ctrl-C. Any local client may connect; no root or signing is needed. `cornctl --dev DIR …` reaches it. `Daemon/Tests/dev-smoke.sh` runs the whole flow end to end. The agent joins with `open -n CornControlAgent.app --args --dev DIR` (through `open`, so macOS asks for Automation on behalf of the agent's bundle) and logs to `DIR/agent.log`; `Agent/Tests/dev-live.sh` checks it with Safari and Calculator in a GUI session.
+**Dev mode.** `corn-controld --dev DIR` runs the daemon as the current user with its store in `DIR`: it writes a LaunchAgent plist into `DIR`, bootstraps it into the user's launchd session (a Mach service needs launchd), follows the log and removes the job on Ctrl-C. Any local client may connect; no root or signing is needed. `cornctl --dev DIR …` reaches it. `Daemon/Tests/dev-smoke.sh` runs the whole flow end to end. The agent joins with `open -n CornControlAgent.app --args --dev DIR` (through `open`, so macOS asks for Automation on behalf of the agent's bundle) and logs to `DIR/agent.log`; `Agent/Tests/dev-live.sh` checks it with Safari and Calculator in a GUI session. `UITests/ui-test.sh` drives the app against a dev daemon with an XCUITest (GUI session, Xcode automation mode) and leaves screenshots.
 
 ### 5. `CornCore`: shared library (Swift package)
 Pure logic, no system access, fully covered by `swift test`:
@@ -219,6 +220,7 @@ corn-control/
   project.yml                  # XcodeGen: the Xcode project is generated from YAML
   CornCore/                    # Swift package + tests (also builds cornctl)
   App/                         # CornControl.app (SwiftUI)
+  UITests/                     # XCUITest of the app + ui-test.sh
   Agent/                       # corn-control-agent.app
   Daemon/                      # corn-controld + launchd plist
   Resources/blocked.html
