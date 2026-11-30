@@ -60,12 +60,6 @@ public enum TabReading: Hashable, Sendable {
     /// Nothing tier 2 can trust: a missing or non-string value, a web area without `AXURL` and no
     /// usable address bar, a bar being typed in on a page not seen before. Counts as a tier failure.
     case unreadable
-
-    /// The URL, if the tab shows one.
-    public var url: String? {
-        if case let .present(u) = self { return u }
-        return nil
-    }
 }
 
 /// Turns window snapshots into the front tab's URL for one browser process. Keeps the last URL it
