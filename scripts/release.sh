@@ -5,6 +5,10 @@
 # Notarizes and staples only when all three notary variables are set; otherwise it stops after the
 # signed build and says notarization was skipped.
 #
+# Output in OUT: CornControl.app and, when notarized, CornControl.zip made from the stapled app (the
+# upload to Apple is a separate zip that is deleted). Without notarization the zip is
+# CornControl-unnotarized.zip instead. Zips from an earlier run are removed first.
+#
 #   scripts/release.sh
 #
 # Environment (all optional):
@@ -38,6 +42,9 @@ out="${OUT:-$root/.build/release}"
 identity="${SIGN_IDENTITY:-Developer ID Application}"
 archive="$out/CornControl.xcarchive"
 app="$out/CornControl.app"
+zip="$out/CornControl.zip"
+unnotarized_zip="$out/CornControl-unnotarized.zip"
+upload_zip="$out/CornControl-upload.zip"
 fail() { echo "release: $*" >&2; exit 1; }
 
 command -v xcodegen >/dev/null || fail "xcodegen missing (brew install xcodegen)"
@@ -52,7 +59,8 @@ restore_search_list() {
       || echo "release: could not restore the keychain search list" >&2
   fi
 }
-trap restore_search_list EXIT
+# The upload zip holds the app before stapling: it never stays in OUT, also after a failure.
+trap 'rm -f "$upload_zip"; restore_search_list' EXIT
 # One keychain path in a form that compares: `~` expanded, symlinks resolved (unchanged if it doesn't exist).
 canonical_keychain() {
   local path="$1"
@@ -118,7 +126,7 @@ fi
 team_text="${team:-taken from the identity}"
 (( adhoc )) && team_text="none (ad-hoc)"
 echo "release: identity \"${cert_name:-$identity}\" ${sign_hash:+($sign_hash) }team $team_text, output $out"
-rm -rf "$archive" "$app"
+rm -rf "$archive" "$app" "$zip" "$unnotarized_zip" "$upload_zip"
 mkdir -p "$out"
 xcodegen generate --quiet
 
@@ -180,17 +188,18 @@ fi
 
 if (( ! notarize )); then
   echo "release: notarization skipped (set NOTARY_KEY, NOTARY_KEY_ID and NOTARY_ISSUER to notarize)"
-  echo "release: signed app in $app"
+  ditto -c -k --keepParent "$app" "$unnotarized_zip"
+  echo "release: signed app in $app, unnotarized zip in $unnotarized_zip (Gatekeeper rejects it on other Macs)"
   exit 0
 fi
 
-zip="$out/CornControl.zip"
-rm -f "$zip"
-ditto -c -k --keepParent "$app" "$zip"
-xcrun notarytool submit "$zip" --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait
+# Apple gets its own zip; the one we ship is made only once the ticket is stapled into the app, so it
+# opens offline. A failure before that leaves no zip in OUT.
+ditto -c -k --keepParent "$app" "$upload_zip"
+xcrun notarytool submit "$upload_zip" --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait
+rm -f "$upload_zip"
 xcrun stapler staple "$app"
 xcrun stapler validate "$app"
 spctl --assess --type execute -vv "$app"
-rm -f "$zip"
 ditto -c -k --keepParent "$app" "$zip"
 echo "release: notarized and stapled app in $app, zip in $zip"

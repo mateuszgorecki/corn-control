@@ -130,8 +130,8 @@ There is no uninstall button on purpose: removing the daemon would bypass the lo
 ### Build a release
 
 ```bash
-scripts/release.sh                       # Developer ID signed, hardened; notarization skipped
-NOTARY_KEY=… NOTARY_KEY_ID=… NOTARY_ISSUER=… scripts/release.sh   # also notarize and staple
+scripts/release.sh                       # Developer ID signed, hardened; notarization skipped (CornControl-unnotarized.zip)
+NOTARY_KEY=… NOTARY_KEY_ID=… NOTARY_ISSUER=… scripts/release.sh   # also notarize and staple (CornControl.zip)
 SIGN_IDENTITY=- scripts/release.sh       # ad-hoc, for a local check only
 ```
 
