@@ -1,0 +1,345 @@
+import AppKit
+import CornCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Creates or edits one block. Saving sends the whole block to the daemon, which refuses a loosening
+/// edit of a locked block; its answer is shown as it worded it.
+struct BlockEditor: View {
+    let model: DaemonModel
+    @State var draft: BlockDraft
+    let isNew: Bool
+    @State private var daemonError: String?
+    @State private var busy = false
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    TextField("Name", text: $draft.name).accessibilityIdentifier("editor.name")
+                    Toggle("On", isOn: $draft.enabled).accessibilityIdentifier("editor.enabled")
+                }
+                Section("Sites") {
+                    RuleEditor(draft: $draft, exceptions: false)
+                }
+                Section("Exceptions (allowed even when a site rule matches)") {
+                    RuleEditor(draft: $draft, exceptions: true)
+                }
+                Section("Apps") {
+                    AppsEditor(apps: $draft.apps)
+                }
+                Section("Schedule") {
+                    ScheduleEditor(draft: $draft)
+                }
+                Section("Lock") {
+                    LockEditor(draft: $draft)
+                }
+            }
+            .formStyle(.grouped)
+            Divider()
+            footer.padding(12)
+        }
+        .frame(minWidth: 620, idealWidth: 660, minHeight: 640, idealHeight: 760)
+    }
+
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(draft.problems, id: \.self) { p in
+                Text(p).foregroundStyle(.orange).accessibilityIdentifier("editor.problem")
+            }
+            if let daemonError {
+                Text(daemonError).foregroundStyle(.red).accessibilityIdentifier("editor.error")
+            }
+            HStack {
+                if !isNew {
+                    Button("Delete Block", role: .destructive) { Task { await delete() } }
+                        .accessibilityIdentifier("editor.delete")
+                }
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("editor.cancel")
+                Button(isNew ? "Create" : "Save") { Task { await save() } }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(draft.block == nil || busy)
+                    .accessibilityIdentifier("editor.save")
+            }
+        }
+    }
+
+    private func save() async {
+        guard let block = draft.block else { return }
+        busy = true
+        defer { busy = false }
+        let reply = await model.send(.saveBlock(block))
+        if let problem = reply.problem {
+            daemonError = problem
+        } else {
+            dismiss()
+        }
+    }
+
+    private func delete() async {
+        busy = true
+        defer { busy = false }
+        let reply = await model.send(.deleteBlock(draft.id.uuidString))
+        if let problem = reply.problem {
+            daemonError = problem
+        } else {
+            dismiss()
+        }
+    }
+}
+
+/// Site rules or exceptions: the list, and a box for one rule per line (a pasted list works).
+struct RuleEditor: View {
+    @Binding var draft: BlockDraft
+    let exceptions: Bool
+    @State private var input = ""
+    @State private var problems: [String] = []
+
+    private var key: String { exceptions ? "exceptions" : "sites" }
+    private var rules: [WebRule] { exceptions ? draft.exceptions : draft.web }
+
+    var body: some View {
+        ForEach(rules, id: \.self) { rule in
+            HStack {
+                Text(rule.pattern).font(.body.monospaced())
+                Spacer()
+                Button("Remove") {
+                    if exceptions { draft.exceptions.removeAll { $0 == rule } } else { draft.web.removeAll { $0 == rule } }
+                }
+                .accessibilityIdentifier("\(key).remove.\(rule.pattern)")
+            }
+        }
+        VStack(alignment: .leading, spacing: 4) {
+            Text(exceptions ? "Add exceptions, one per line" : "Add sites, one per line (e.g. example.com, example.com/path, *.xxx)")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack(alignment: .bottom) {
+                TextEditor(text: $input)
+                    .font(.body.monospaced())
+                    .frame(height: 48)
+                    .accessibilityIdentifier("\(key).input")
+                Button("Add") {
+                    problems = draft.addRules(input, exceptions: exceptions)
+                    if problems.isEmpty { input = "" }
+                }
+                .disabled(WebRule.rules(fromLines: input).isEmpty)
+                .accessibilityIdentifier("\(key).add")
+            }
+            ForEach(livePlusLast, id: \.self) { p in
+                Text(p).font(.caption).foregroundStyle(.red).accessibilityIdentifier("\(key).problem")
+            }
+        }
+        .onChange(of: input) { problems = [] }
+    }
+
+    /// Problems of what is typed now, plus those of the last "Add".
+    private var livePlusLast: [String] {
+        var seen = Set<String>()
+        return (WebRule.rules(fromLines: input).compactMap(\.problem) + problems).filter { seen.insert($0).inserted }
+    }
+}
+
+/// App rules: an app (bundle ID and path), a folder, or one executable.
+struct AppsEditor: View {
+    @Binding var apps: [AppRule]
+    @State private var problem: String?
+
+    var body: some View {
+        ForEach(apps, id: \.self) { app in
+            HStack {
+                Text(Describe.app(app))
+                Spacer()
+                Button("Remove") { apps.removeAll { $0 == app } }
+                    .accessibilityIdentifier("apps.remove.\(Describe.app(app))")
+            }
+        }
+        HStack {
+            Button("Add App…") { pick(.app) }.accessibilityIdentifier("apps.addApp")
+            Button("Add Folder…") { pick(.folder) }.accessibilityIdentifier("apps.addFolder")
+            Button("Add Executable…") { pick(.binary) }.accessibilityIdentifier("apps.addBinary")
+        }
+        if let problem {
+            Text(problem).font(.caption).foregroundStyle(.red)
+        }
+    }
+
+    enum Kind { case app, folder, binary }
+
+    private func pick(_ kind: Kind) {
+        problem = nil
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        switch kind {
+        case .app:
+            panel.allowedContentTypes = [.application]
+            panel.directoryURL = URL(fileURLWithPath: "/Applications")
+            panel.message = "Choose an app to block"
+        case .folder:
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.message = "Choose a folder: every program inside it is blocked"
+        case .binary:
+            panel.treatsFilePackagesAsDirectories = true
+            panel.message = "Choose an executable to block"
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let rule: AppRule
+        switch kind {
+        case .app:
+            guard let id = Bundle(url: url)?.bundleIdentifier else {
+                problem = "\(url.lastPathComponent) has no bundle ID; add its folder or executable instead"
+                return
+            }
+            rule = .bundle(id: id, path: url.path)
+        case .folder:
+            rule = .folder(path: url.path)
+        case .binary:
+            guard FileManager.default.isExecutableFile(atPath: url.path) else {
+                problem = "\(url.lastPathComponent) is not an executable"
+                return
+            }
+            rule = .binary(path: url.path)
+        }
+        if !apps.contains(rule) { apps.append(rule) }
+    }
+}
+
+/// Continuous, or a list of weekly segments (day, start, end, break rule).
+struct ScheduleEditor: View {
+    @Binding var draft: BlockDraft
+
+    var body: some View {
+        Picker("When", selection: $draft.mode) {
+            Text("Always").tag(BlockMode.continuous)
+            Text("On a schedule").tag(BlockMode.scheduled)
+        }
+        .pickerStyle(.segmented)
+        .accessibilityIdentifier("schedule.mode")
+        if draft.mode == .continuous {
+            BreakEditor(rule: $draft.continuousBreak, key: "continuous")
+        } else {
+            ForEach($draft.segments) { $segment in
+                let i = draft.segments.firstIndex { $0.id == segment.id } ?? 0
+                VStack(alignment: .leading) {
+                    HStack {
+                        Picker("Day", selection: $segment.day) {
+                            ForEach(0..<7, id: \.self) { d in Text(Self.dayNames[d]).tag(d) }
+                        }
+                        .fixedSize()
+                        .accessibilityIdentifier("segment.\(i).day")
+                        TextField("From", text: $segment.from)
+                            .frame(width: 70)
+                            .accessibilityIdentifier("segment.\(i).from")
+                        Text("to")
+                        TextField("To", text: $segment.to)
+                            .frame(width: 70)
+                            .accessibilityIdentifier("segment.\(i).to")
+                        Spacer()
+                        Button("Remove") { draft.segments.removeAll { $0.id == segment.id } }
+                            .accessibilityIdentifier("segment.\(i).remove")
+                    }
+                    BreakEditor(rule: $segment.breakRule, key: "segment.\(i)")
+                }
+            }
+            Button("Add Segment") {
+                let today = (Calendar.current.component(.weekday, from: .now) + 5) % 7
+                draft.segments.append(SegmentDraft(day: today))
+            }
+            .accessibilityIdentifier("schedule.addSegment")
+            Text("An end at or before the start ends on the next day; 24:00 is midnight.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    static let dayNames = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+}
+
+/// No break, or an allowance of minutes per segment, day or week.
+struct BreakEditor: View {
+    @Binding var rule: BreakDraft
+    let key: String
+
+    var body: some View {
+        HStack {
+            Toggle("Allowance", isOn: $rule.allowance).accessibilityIdentifier("\(key).allowance")
+            if rule.allowance {
+                TextField("Minutes", text: $rule.minutes)
+                    .frame(width: 60)
+                    .accessibilityIdentifier("\(key).allowanceMinutes")
+                Text("min per")
+                Picker("Reset", selection: $rule.reset) {
+                    Text("segment").tag(AllowanceReset.segment)
+                    Text("day").tag(AllowanceReset.day)
+                    Text("week").tag(AllowanceReset.week)
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+        }
+    }
+}
+
+/// None, random text or delay, plus an optional lock window.
+struct LockEditor: View {
+    @Binding var draft: BlockDraft
+
+    var body: some View {
+        Picker("Lock", selection: $draft.lockKind) {
+            Text("None").tag(BlockDraft.LockKind.none)
+            Text("Random text").tag(BlockDraft.LockKind.randomText)
+            Text("Delay").tag(BlockDraft.LockKind.delay)
+        }
+        .pickerStyle(.segmented)
+        .accessibilityIdentifier("lock.kind")
+        switch draft.lockKind {
+        case .none:
+            EmptyView()
+        case .randomText:
+            HStack {
+                TextField("Length", text: $draft.textLength)
+                    .frame(width: 60)
+                    .accessibilityIdentifier("lock.length")
+                Picker("Length in", selection: $draft.textKind) {
+                    Text("characters").tag(TextKind.characters)
+                    Text("words").tag(TextKind.words)
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+            Toggle("Hide what I type", isOn: $draft.hidden).accessibilityIdentifier("lock.hidden")
+            Toggle("Clear the input on a wrong entry", isOn: $draft.clearOnError).accessibilityIdentifier("lock.clear")
+        case .delay:
+            HStack {
+                Text("Wait")
+                TextField("Minutes", text: $draft.delayMinutes)
+                    .frame(width: 60)
+                    .accessibilityIdentifier("lock.delay")
+                Text("minutes after asking to unlock")
+            }
+        }
+        Toggle("Lock window", isOn: $draft.hasLockWindow).accessibilityIdentifier("lock.window")
+        if draft.hasLockWindow {
+            Picker("Unlocking is", selection: $draft.window.kind) {
+                Text("impossible during").tag(LockWindow.Kind.lockedDuring)
+                Text("only possible during").tag(LockWindow.Kind.unlockableOnlyDuring)
+            }
+            HStack {
+                TextField("From", text: $draft.window.from).frame(width: 70).accessibilityIdentifier("lock.window.from")
+                Text("to")
+                TextField("To", text: $draft.window.to).frame(width: 70).accessibilityIdentifier("lock.window.to")
+            }
+            HStack {
+                ForEach(0..<7, id: \.self) { d in
+                    Toggle(Describe.dayNames[d], isOn: Binding(
+                        get: { draft.window.days.contains(d) },
+                        set: { on in if on { draft.window.days.insert(d) } else { draft.window.days.remove(d) } }
+                    ))
+                    .toggleStyle(.button)
+                }
+            }
+        }
+    }
+}

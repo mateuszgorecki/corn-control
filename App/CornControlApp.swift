@@ -1,75 +1,44 @@
 import CornCore
 import SwiftUI
 
-/// Stage 0 placeholder: shows the blocks from `~/Library/Application Support/corn-control/blocks.json`, read-only.
-/// The real UI talks to `corn-controld` over XPC (stage 4).
+/// The app: a window with the blocks, their editor and the unlock sheet, and a menu bar item.
+/// Everything goes through `corn-controld` (`--dev DIR` reaches a dev daemon).
 @main
 struct CornControlApp: App {
-    @State private var model = PreviewModel()
+    @State private var model = DaemonModel()
 
     var body: some Scene {
-        WindowGroup("CornControl") {
+        Window("corn-control", id: "main") {
             BlockListView(model: model)
-                .frame(minWidth: 520, minHeight: 360)
+                .frame(minWidth: 560, minHeight: 380)
         }
-        MenuBarExtra("CornControl", systemImage: "leaf") {
-            Text("\(model.policy?.active.count ?? 0) blocks active")
-            Divider()
-            Button("Quit") { NSApplication.shared.terminate(nil) }
+        MenuBarExtra("corn-control", systemImage: "leaf") {
+            MenuBarContent(model: model)
         }
     }
 }
 
-@MainActor @Observable
-final class PreviewModel {
-    var blocks: [Block] = []
-    var policy: EffectivePolicy?
-    var error: String?
-
-    init() { load() }
-
-    func load() {
-        do {
-            let url = URL.applicationSupportDirectory.appending(path: "corn-control/blocks.json")
-            let configuration = try JSONDecoder().decode(Configuration.self, from: Data(contentsOf: url))
-            blocks = configuration.blocks
-            policy = EffectivePolicy(configuration: configuration, at: .now)
-        } catch {
-            self.error = "\(error)"
-        }
-    }
-}
-
-struct BlockListView: View {
-    let model: PreviewModel
+/// The menu bar item: blocks active now, the daemon's reachability and a way to the window.
+struct MenuBarContent: View {
+    let model: DaemonModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        if let error = model.error {
-            ContentUnavailableView("No configuration", systemImage: "tray", description: Text(error))
+        if model.unreachable != nil {
+            Text("corn-controld isn't running")
+        } else if model.activeBlocks.isEmpty {
+            Text("No blocks active")
         } else {
-            List(model.blocks) { block in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(block.name).font(.headline)
-                        Spacer()
-                        Text(state(of: block)).foregroundStyle(.secondary)
-                    }
-                    Text(Describe.block(block, maxSites: 3)
-                        .split(separator: "\n").dropFirst().joined(separator: "\n"))
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 4)
+            Text("Active now:")
+            ForEach(model.activeBlocks, id: \.id) { b in
+                Text("\(b.name): \(BlockRow.activityText(b.activity))")
             }
         }
-    }
-
-    private func state(of block: Block) -> String {
-        guard block.enabled else { return "disabled" }
-        guard let a = model.policy?.active.first(where: { $0.block.id == block.id }) else { return "inactive" }
-        switch a.state {
-        case .blocking: return "blocking"
-        case let .metering(_, remaining): return "\(Int(remaining / 60)) min left"
+        Divider()
+        Button("Open corn-control") {
+            openWindow(id: "main")
+            NSApplication.shared.activate(ignoringOtherApps: true)
         }
+        Button("Quit corn-control") { NSApplication.shared.terminate(nil) }
     }
 }

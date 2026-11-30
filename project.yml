@@ -40,6 +40,9 @@ targets:
             subpath: Contents/Library/LaunchAgents
     dependencies:
       - package: CornCore
+        product: CornCore
+      - package: CornCore
+        product: CornXPC
       - target: CornControlAgent
         embed: true
         copy:

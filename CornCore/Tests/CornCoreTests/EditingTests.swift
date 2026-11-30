@@ -106,3 +106,59 @@ import Testing
         }
     }
 }
+
+@Suite struct BlockDraftTests {
+    @Test func unchangedDraftGivesTheSameBlock() {
+        let block = Block(
+            name: "Evenings", mode: .scheduled, web: ["a.example"], exceptions: ["a.example/ok"],
+            apps: [.bundle(id: "com.example.game", path: "/Applications/Game.app"), .folder(path: "/opt/games")],
+            segments: [
+                Segment(start: 4 * minutesPerDay + 18 * 60, end: 8 * 60),  // Friday 18:00 to Monday 08:00
+                .onDay(1, from: 17 * 60, to: 1440, breakRule: .allowance(minutes: 5, reset: .segment)),
+            ],
+            lock: .randomText(length: 30, kind: .words, hidden: true, clearOnError: false),
+            lockWindow: LockWindow(kind: .unlockableOnlyDuring, startMinute: 8 * 60, endMinute: 9 * 60, days: [5, 6])
+        )
+        #expect(BlockDraft(block).block == block)
+        let continuous = Block(name: "All day", continuousBreak: .allowance(minutes: 20, reset: .week), lock: .delay(minutes: 90))
+        #expect(BlockDraft(continuous).block == continuous)
+    }
+
+    @Test func editedFieldsBecomeTheBlock() {
+        var d = BlockDraft()
+        d.name = " Work "
+        #expect(d.addRules("x.example\nbad rule\n\nx.example\ny.example/path") == ["“bad rule” contains a space"])
+        #expect(d.addRules("x.example/allowed", exceptions: true).isEmpty)
+        d.mode = .scheduled
+        d.segments = [SegmentDraft(day: 0, from: "09:00", to: "17:00"), SegmentDraft(day: 4, from: "22:00", to: "02:00")]
+        d.lockKind = .delay
+        d.delayMinutes = "1"
+        let b = d.block
+        #expect(b?.name == "Work")
+        #expect(b?.web == ["x.example", "y.example/path"])
+        #expect(b?.exceptions == ["x.example/allowed"])
+        #expect(b?.segments == [.onDay(0, from: 540, to: 1020), .onDay(4, from: 1320, to: 120)])
+        #expect(b?.lock == .delay(minutes: 1))
+    }
+
+    @Test func formProblems() {
+        var d = BlockDraft()
+        d.mode = .scheduled
+        d.segments = [SegmentDraft(day: 0, from: "9", to: "17:00")]
+        d.lockKind = .randomText
+        d.textLength = "0"
+        d.hasLockWindow = true
+        d.window.days = []
+        #expect(d.problems == [
+            "the block needs a name", "segment 1: start must be a time like 09:30",
+            "text length must be a number from 1 to 500", "the lock window needs at least one day",
+        ])
+        #expect(d.block == nil)
+
+        d = BlockDraft()
+        d.name = "Overlap"
+        d.mode = .scheduled
+        d.segments = [SegmentDraft(day: 0, from: "08:00", to: "12:00"), SegmentDraft(day: 0, from: "11:00", to: "13:00")]
+        #expect(d.problems == ["segments 1, 2 overlap"])
+    }
+}
