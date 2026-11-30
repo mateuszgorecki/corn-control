@@ -40,7 +40,7 @@ struct BlockEditor: View {
             Divider()
             footer.padding(12)
         }
-        .frame(minWidth: 620, idealWidth: 660, minHeight: 640, idealHeight: 760)
+        .frame(minWidth: 620, idealWidth: 660, minHeight: 460, idealHeight: 560)
     }
 
     private var footer: some View {
@@ -228,13 +228,16 @@ struct ScheduleEditor: View {
                         Picker("Day", selection: $segment.day) {
                             ForEach(0..<7, id: \.self) { d in Text(Self.dayNames[d]).tag(d) }
                         }
+                        .labelsHidden()
                         .fixedSize()
                         .accessibilityIdentifier("segment.\(i).day")
                         TextField("From", text: $segment.from)
+                            .labelsHidden()
                             .frame(width: 70)
                             .accessibilityIdentifier("segment.\(i).from")
-                        Text("to")
+                        Text("to").fixedSize()
                         TextField("To", text: $segment.to)
+                            .labelsHidden()
                             .frame(width: 70)
                             .accessibilityIdentifier("segment.\(i).to")
                         Spacer()
@@ -267,6 +270,7 @@ struct BreakEditor: View {
             Toggle("Allowance", isOn: $rule.allowance).accessibilityIdentifier("\(key).allowance")
             if rule.allowance {
                 TextField("Minutes", text: $rule.minutes)
+                    .labelsHidden()
                     .frame(width: 60)
                     .accessibilityIdentifier("\(key).allowanceMinutes")
                 Text("min per")
@@ -300,6 +304,7 @@ struct LockEditor: View {
         case .randomText:
             HStack {
                 TextField("Length", text: $draft.textLength)
+                    .labelsHidden()
                     .frame(width: 60)
                     .accessibilityIdentifier("lock.length")
                 Picker("Length in", selection: $draft.textKind) {
@@ -315,6 +320,7 @@ struct LockEditor: View {
             HStack {
                 Text("Wait")
                 TextField("Minutes", text: $draft.delayMinutes)
+                    .labelsHidden()
                     .frame(width: 60)
                     .accessibilityIdentifier("lock.delay")
                 Text("minutes after asking to unlock")
@@ -327,9 +333,9 @@ struct LockEditor: View {
                 Text("only possible during").tag(LockWindow.Kind.unlockableOnlyDuring)
             }
             HStack {
-                TextField("From", text: $draft.window.from).frame(width: 70).accessibilityIdentifier("lock.window.from")
+                TextField("From", text: $draft.window.from).labelsHidden().frame(width: 70).accessibilityIdentifier("lock.window.from")
                 Text("to")
-                TextField("To", text: $draft.window.to).frame(width: 70).accessibilityIdentifier("lock.window.to")
+                TextField("To", text: $draft.window.to).labelsHidden().frame(width: 70).accessibilityIdentifier("lock.window.to")
             }
             HStack {
                 ForEach(0..<7, id: \.self) { d in
