@@ -55,8 +55,15 @@ public enum RedirectResult: Hashable, Sendable {
     case redirected(to: String, page: Int)
     /// The tab no longer showed the blocked URL before anything was set.
     case moved
-    /// No block page took: the browser kept the blocked URL for every one of them.
+    /// No block page took, so the tab was closed (tier 2).
+    case closed
+    /// No block page took: the browser kept the blocked URL for every one of them (and its tab).
     case refused
+}
+
+/// A tab tier 2 can also close (`⌘W` to its process).
+public protocol ClosableTab: TabHandle {
+    func close() throws
 }
 
 /// Sends blocked tabs to the block page, trying the pages in order (the bundled `file://` page, then the
@@ -105,57 +112,22 @@ public struct Redirector {
         }
         return .refused
     }
-}
 
-/// Tier-1 health of one browser from the outcome of each scan.
-public struct Tier1Tracker: Hashable, Sendable {
-    /// One scan's outcome.
-    public enum Outcome: Hashable, Sendable {
-        /// The browser answered (even "no such window").
-        case answered
-        /// errAEEventNotPermitted: Automation is denied.
-        case denied
-        /// No answer within the event timeout.
-        case timedOut
-        /// The browser kept a blocked URL for every block page.
-        case refused
-    }
-
-    /// Consecutive timeouts after which the browser counts as unreadable (and is closed while paths matter).
-    public static let timeoutLimit = 2
-
-    public private(set) var state: Tier1State
-    public private(set) var timeouts = 0
-
-    public init(state: Tier1State = .pending) { self.state = state }
-
-    /// The first request may wait on the Automation prompt, so it gets a long timeout.
-    public var firstContact: Bool { state == .pending && timeouts == 0 }
-
-    public mutating func record(_ outcome: Outcome) {
-        if case .unavailable = state { return }
-        switch outcome {
-        case .answered:
-            state = .working
-            timeouts = 0
-        case .denied:
-            state = .unavailable("Automation denied")
-        case .refused:
-            state = .unavailable("the browser refused every block page")
-        case .timedOut:
-            timeouts += 1
-            if timeouts >= Self.timeoutLimit { state = .unavailable("no answer to \(timeouts) Apple Events in a row") }
+    /// Tier 2: `redirect`, and when no block page takes, closes the tab and checks that the window
+    /// no longer shows `original`. `.refused` means the browser needs tier 4.
+    public func redirectOrClose(_ tab: ClosableTab, original: String, block: Block, first: Int = 0) throws -> RedirectResult {
+        let result = try redirect(tab, original: original, block: block, first: first)
+        guard result == .refused else { return result }
+        do {
+            try tab.close()
+        } catch let failure as TabFailure {
+            throw failure
+        } catch {
+            return .refused
         }
+        settle()
+        return try tab.url() == original ? .refused : .closed
     }
-}
-
-/// How far tier 1 (Apple Events) works for a running browser.
-public enum Tier1State: Hashable, Sendable {
-    /// Not tried yet, or the first request is still waiting (e.g. on the Automation prompt).
-    case pending
-    case working
-    /// No tab URL in the scripting dictionary, the script doesn't compile, or Automation was denied.
-    case unavailable(String)
 }
 
 /// One running process as the agent sees it.
@@ -163,10 +135,11 @@ public struct RunningProcess: Hashable, Sendable {
     public var pid: Int32
     public var name: String
     public var identity: AppIdentity
-    /// `nil` for apps that are not browsers.
-    public var browser: Tier1State?
+    /// `nil` for apps that are not browsers; otherwise the state of the tier that reads its tabs
+    /// (`unavailable` when none does, see `BrowserTiers.state`).
+    public var browser: TierState?
 
-    public init(pid: Int32, name: String, identity: AppIdentity, browser: Tier1State? = nil) {
+    public init(pid: Int32, name: String, identity: AppIdentity, browser: TierState? = nil) {
         self.pid = pid
         self.name = name
         self.identity = identity
