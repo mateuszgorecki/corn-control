@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "blocks": [
+    {
+      "id": "0E6C1D8A-0000-4000-8000-000000000001",
+      "name": "Social",
+      "enabled": true,
+      "mode": "continuous",
+      "web": ["social.example", "video.example/shorts"],
+      "exceptions": [],
+      "apps": [],
+      "segments": [],
+      "continuousBreak": { "none": {} },
+      "lock": { "delay": { "minutes": 1 } }
+    },
+    {
+      "id": "0E6C1D8A-0000-4000-8000-000000000002",
+      "name": "Video",
+      "enabled": true,
+      "mode": "continuous",
+      "web": ["video.example"],
+      "exceptions": [],
+      "apps": [],
+      "segments": [],
+      "continuousBreak": { "allowance": { "minutes": 10, "reset": "day" } },
+      "lock": { "none": {} }
+    },
+    {
+      "id": "0E6C1D8A-0000-4000-8000-000000000003",
+      "name": "Never",
+      "enabled": true,
+      "mode": "scheduled",
+      "web": ["news.example"],
+      "exceptions": [],
+      "apps": [],
+      "segments": [],
+      "continuousBreak": { "none": {} },
+      "lock": { "none": {} }
+    }
+  ]
+}

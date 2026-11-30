@@ -85,6 +85,9 @@ targets:
       - Daemon/Sources
     dependencies:
       - package: CornCore
+        product: CornCore
+      - package: CornCore
+        product: CornXPC
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_PREFIX).daemon

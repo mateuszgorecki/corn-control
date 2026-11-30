@@ -1,13 +1,26 @@
 import CornCore
+import CornXPC
 import Foundation
 
 let usage = """
-    usage: cornctl <command> [options]
+    usage: cornctl [--dev DIR] <command> [options]
 
-    commands:
-      policy --config FILE [--at YYYY-MM-DDTHH:MM] [--url URL]...
-          Show which blocks are active at a moment and whether URLs would be blocked.
-      help
+    commands (talk to corn-controld):
+      status                       Blocks active now, blocking or counting allowance, and their locks.
+      list                         All blocks with sites, schedule and lock.
+      policy [--at YYYY-MM-DDTHH:MM] [--url URL]...
+                                   Which blocks are active at a moment and whether URLs would be blocked.
+      add-site BLOCK RULE          Add a web rule (always allowed: it tightens the block).
+      remove-site BLOCK RULE       Remove a web rule (needs an unlock if the block is locked).
+      enable BLOCK | disable BLOCK
+      unlock BLOCK [--text TEXT]   Start an unlock; answer a random-text challenge with --text.
+      import --from FILE           Replace the configuration with FILE (JSON); locked blocks can't get looser.
+
+    offline:
+      policy --config FILE [--at …] [--url …]...   Same as policy, for a configuration file.
+
+    --dev DIR reaches a dev daemon started with `corn-controld --dev DIR`.
+    BLOCK is a block name (case-insensitive) or its ID.
     """
 
 struct Failure: Error, CustomStringConvertible { var description: String }
@@ -20,21 +33,85 @@ func value(after flag: String, in args: inout [String]) throws -> String? {
     return v
 }
 
-func flag(_ name: String, in args: inout [String]) -> Bool {
-    guard let i = args.firstIndex(of: name) else { return false }
-    args.remove(at: i)
-    return true
+func positional(_ args: inout [String], _ names: String...) throws -> [String] {
+    guard args.count == names.count else {
+        throw Failure(description: "expected \(names.joined(separator: " ")), got: \(args.joined(separator: " "))")
+    }
+    defer { args.removeAll() }
+    return args
 }
 
-func encoder() -> JSONEncoder {
-    let e = JSONEncoder()
-    e.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-    e.dateEncodingStrategy = .iso8601
-    return e
+func noMoreArguments(_ args: [String]) throws {
+    guard args.isEmpty else { throw Failure(description: "unknown arguments: \(args.joined(separator: " "))") }
 }
 
-func policy(_ args: inout [String]) throws {
-    guard let path = try value(after: "--config", in: &args) else { throw Failure(description: "--config FILE is required") }
+func time(_ d: Date) -> String { d.formatted(date: .omitted, time: .shortened) }
+
+func minutes(_ t: TimeInterval) -> String { "\(Int((t / 60).rounded(.up))) min" }
+
+/// Sends a request and turns refusals and errors into failures.
+func send(_ request: DaemonRequest, _ client: DaemonClient) throws -> DaemonReply {
+    let reply = try client.send(request)
+    switch reply {
+    case let .refused(why): throw Failure(description: "refused: \(why)")
+    case let .failed(why): throw Failure(description: why)
+    default: return reply
+    }
+}
+
+func printMessage(_ reply: DaemonReply) {
+    switch reply {
+    case let .done(message): print(message)
+    case let .challenge(block, text):
+        print("type this text to unlock \(block):\n\n  \(text)\n\nthen run: cornctl unlock \(block) --text '<text>'")
+    default: print(reply)
+    }
+}
+
+func describe(_ lock: BlockStatus.LockStatus) -> String {
+    switch lock {
+    case .none: "no lock"
+    case .locked: "locked"
+    case let .unlocked(until): until.map { "unlocked until \(time($0))" } ?? "unlockable now (lock window)"
+    case let .waiting(until): "unlock pending, loosening allowed from \(time(until))"
+    case .challenge: "unlock challenge pending"
+    }
+}
+
+func status(_ client: DaemonClient) throws {
+    guard case let .status(report) = try send(.status, client) else { throw Failure(description: "unexpected reply") }
+    let active = report.blocks.filter(\.isActive)
+    print("at \(report.at.formatted(date: .abbreviated, time: .shortened)): \(active.count) of \(report.blocks.count) blocks active")
+    for b in active {
+        let what: String
+        switch b.activity {
+        case let .metering(remaining): what = "allowance, \(minutes(remaining)) left"
+        default: what = "blocking"
+        }
+        print("  \(b.name): \(what) · \(describe(b.lock))")
+    }
+    let rest = report.blocks.filter { !$0.isActive }
+    if !rest.isEmpty {
+        print("not active now:")
+        for b in rest { print("  \(b.name)\(b.activity == .disabled ? " [disabled]" : "") · \(describe(b.lock))") }
+    }
+}
+
+func snapshot(_ client: DaemonClient) throws -> DaemonState {
+    guard case let .snapshot(state) = try send(.snapshot, client) else { throw Failure(description: "unexpected reply") }
+    return state
+}
+
+func list(_ client: DaemonClient) throws {
+    let state = try snapshot(client)
+    if state.configuration.blocks.isEmpty { print("no blocks") }
+    for b in state.configuration.blocks {
+        print(Describe.block(b))
+        print("  id: \(b.id.uuidString)")
+    }
+}
+
+func policy(_ args: inout [String], _ client: DaemonClient) throws {
     var date = Date()
     if let at = try value(after: "--at", in: &args) {
         let f = DateFormatter()
@@ -43,18 +120,25 @@ func policy(_ args: inout [String]) throws {
         guard let d = f.date(from: at) else { throw Failure(description: "--at expects YYYY-MM-DDTHH:MM (local time)") }
         date = d
     }
+    let configPath = try value(after: "--config", in: &args)
     var urls: [String] = []
     while let u = try value(after: "--url", in: &args) { urls.append(u) }
-    guard args.isEmpty else { throw Failure(description: "unknown arguments: \(args.joined(separator: " "))") }
+    try noMoreArguments(args)
 
-    let config = try JSONDecoder().decode(Configuration.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
-    let p = EffectivePolicy(configuration: config, at: date)
+    let p: EffectivePolicy
+    if let configPath {
+        let config = try JSONDecoder().decode(Configuration.self, from: Data(contentsOf: URL(fileURLWithPath: configPath)))
+        p = EffectivePolicy(configuration: config, at: date)
+    } else {
+        let state = try snapshot(client)
+        p = EffectivePolicy(configuration: state.configuration, at: date, usage: state.usage)
+    }
     print("at \(date.formatted(date: .abbreviated, time: .shortened)):")
     if p.active.isEmpty { print("  no active blocks") }
     for a in p.active {
         switch a.state {
         case .blocking: print("  \(a.block.name): blocking")
-        case let .metering(_, remaining): print("  \(a.block.name): allowance, \(Int(remaining / 60)) min left")
+        case let .metering(_, remaining): print("  \(a.block.name): allowance, \(minutes(remaining)) left")
         }
     }
     for u in urls {
@@ -64,16 +148,51 @@ func policy(_ args: inout [String]) throws {
     }
 }
 
+func importConfiguration(_ args: inout [String], _ client: DaemonClient) throws {
+    guard let path = try value(after: "--from", in: &args) else { throw Failure(description: "--from FILE is required") }
+    try noMoreArguments(args)
+    let data = try Data(contentsOf: URL(fileURLWithPath: path))
+    let config: Configuration
+    do { config = try JSONDecoder().decode(Configuration.self, from: data) } catch {
+        throw Failure(description: "\(path) is not a valid configuration: \(error)")
+    }
+    printMessage(try send(.importConfiguration(config), client))
+}
+
 var args = Array(CommandLine.arguments.dropFirst())
 do {
-    switch args.first {
+    let endpoint = try value(after: "--dev", in: &args).map { DaemonEndpoint.dev(directory: URL(fileURLWithPath: $0)) } ?? .production
+    let client = DaemonClient(endpoint: endpoint)
+    let command = args.first
+    if command != nil { args.removeFirst() }
+    switch command {
+    case "status":
+        try noMoreArguments(args)
+        try status(client)
+    case "list":
+        try noMoreArguments(args)
+        try list(client)
     case "policy":
-        args.removeFirst()
-        try policy(&args)
+        try policy(&args, client)
+    case "add-site":
+        let a = try positional(&args, "BLOCK", "RULE")
+        printMessage(try send(.addSite(block: a[0], rule: a[1]), client))
+    case "remove-site":
+        let a = try positional(&args, "BLOCK", "RULE")
+        printMessage(try send(.removeSite(block: a[0], rule: a[1]), client))
+    case "enable", "disable":
+        let a = try positional(&args, "BLOCK")
+        printMessage(try send(.setEnabled(block: a[0], enabled: command == "enable"), client))
+    case "unlock":
+        let text = try value(after: "--text", in: &args)
+        let a = try positional(&args, "BLOCK")
+        printMessage(try send(.unlock(block: a[0], text: text), client))
+    case "import":
+        try importConfiguration(&args, client)
     case nil, "help", "-h", "--help":
         print(usage)
     default:
-        throw Failure(description: "unknown command \(args[0])\n\n\(usage)")
+        throw Failure(description: "unknown command \(command!)\n\n\(usage)")
     }
 } catch {
     FileHandle.standardError.write(Data("cornctl: \(error)\n".utf8))
