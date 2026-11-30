@@ -4,6 +4,17 @@ import SwiftUI
 /// The app: a window with the blocks, their editor and the unlock sheet, and a menu bar item.
 /// Everything goes through `corn-controld` (`--dev DIR` reaches a dev daemon).
 @main
+struct CornControlMain {
+    static func main() {
+        #if DEBUG
+        if CommandLine.arguments.contains("--unregister-services") {
+            exit(MainActor.assumeIsolated { ServicesModel.unregisterAll() })
+        }
+        #endif
+        CornControlApp.main()
+    }
+}
+
 struct CornControlApp: App {
     @State private var model = DaemonModel()
     /// Registers the daemon and the agent with `SMAppService`, except in dev mode.

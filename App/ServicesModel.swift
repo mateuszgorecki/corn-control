@@ -22,6 +22,7 @@ final class ServicesModel {
     /// Whether this app instance manages the services (production) or not (dev mode).
     let managed: Bool
     private(set) var services: [Service] = []
+    private var didLogStates = false
 
     static let daemonPlist = "pl.mateusz.corncontrol.daemon.plist"
     static let agentPlist = "pl.mateusz.corncontrol.agent.plist"
@@ -51,9 +52,14 @@ final class ServicesModel {
     /// Re-reads each service's state.
     func refresh() {
         for i in services.indices {
-            services[i].state = ServiceState(rawStatus: services[i].service.status.rawValue)
+            let state = ServiceState(rawStatus: services[i].service.status.rawValue)
+            if state != services[i].state || !didLogStates {
+                Self.note("service \(services[i].id): \(state.summary)")
+            }
+            services[i].state = state
             if services[i].state == .enabled || services[i].state == .requiresApproval { services[i].problem = nil }
         }
+        didLogStates = true
     }
 
     /// Registers each service that isn't registered yet; a failure is kept in words next to its service.
@@ -62,14 +68,38 @@ final class ServicesModel {
             do {
                 try services[i].service.register()
                 services[i].problem = nil
-                log.notice("registered \(self.services[i].id, privacy: .public)")
+                Self.note("registered \(services[i].id)")
             } catch {
                 let text = Self.describe(error)
                 services[i].problem = text
-                log.error("register \(self.services[i].id, privacy: .public) failed: \(text, privacy: .public) (\(String(describing: error), privacy: .public))")
+                Self.note("register \(services[i].id) failed: \(text) (\(error))", error: true)
             }
         }
         refresh()
+    }
+
+    #if DEBUG
+    /// Debug builds only, for the live test (`App/Tests/services-live.sh`): unregisters both services.
+    /// Release builds have no way to unregister; removing the daemon would bypass the locks.
+    static func unregisterAll() -> Int32 {
+        var failed: Int32 = 0
+        for (name, service) in [("daemon", SMAppService.daemon(plistName: daemonPlist)), ("agent", SMAppService.agent(plistName: agentPlist))] {
+            do {
+                try service.unregister()
+                print("unregister \(name): done; now \(ServiceState(rawStatus: service.status.rawValue).summary)")
+            } catch {
+                print("unregister \(name): \(describe(error)) (\(error)); now \(ServiceState(rawStatus: service.status.rawValue).summary)")
+                failed = 1
+            }
+        }
+        return failed
+    }
+    #endif
+
+    /// Logs a service event, and writes it to stdout unbuffered (the live test reads it through `open --stdout`).
+    static func note(_ text: String, error: Bool = false) {
+        if error { log.error("\(text, privacy: .public)") } else { log.notice("\(text, privacy: .public)") }
+        FileHandle.standardOutput.write(Data((text + "\n").utf8))
     }
 
     /// Opens System Settings → Login Items, where the user allows the daemon and the agent.
