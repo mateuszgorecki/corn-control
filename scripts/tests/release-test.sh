@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Tests scripts/release.sh with stubbed security, xcodebuild, xcodegen, codesign, spctl and xcrun on PATH:
+# nothing is signed, no keychain is read or changed, nothing is sent to Apple. Synthetic identities only.
+#
+#   scripts/tests/release-test.sh
+set -euo pipefail
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+work="$(mktemp -d -t corn-control-release-test)"
+trap 'rm -rf "$work"' EXIT
+stub="$work/bin"
+mkdir -p "$stub"
+devid=2222222222222222222222222222222222222222
+appledev=1111111111111111111111111111111111111111
+keychain="$work/Signing Keys/release keys.keychain-db"
+mkdir -p "$(dirname "$keychain")"; : >"$keychain"
+fails=0
+fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
+
+# security: a keychain search list kept in a file; the Developer ID identity exists only in $keychain.
+cat >"$stub/security" <<STUB
+#!/usr/bin/env bash
+list="$work/search-list"
+case "\$1" in
+  list-keychains)
+    if [[ "\${4:-}" == "-s" ]]; then shift 4; : >"\$list"; for k in "\$@"; do echo "\$k" >>"\$list"; done
+    else while IFS= read -r k; do echo "    \"\$k\""; done <"\$list"; fi ;;
+  find-identity)
+    echo "  1) $appledev \"Apple Development: Example Dev (ZZZZZZZZZ9)\""
+    if grep -qxF "$keychain" "\$list"; then echo "  2) $devid \"Developer ID Application: Example Corp (ABCDE12345)\""; fi
+    echo "     N valid identities found" ;;
+  *) echo "security stub: unexpected \$*" >&2; exit 1 ;;
+esac
+STUB
+# xcodebuild: records each call with the search list at that moment; a Developer ID signature fails
+# unless its keychain is on the list, as the real codesign would.
+cat >"$stub/xcodebuild" <<STUB
+#!/usr/bin/env bash
+log="$work/xcodebuild.log"
+{ printf '%s\n' "--- call"; printf '%s\n' "\$@"; echo "--- search list"; cat "$work/search-list"; } >>"\$log"
+args=" \$* "
+needs_key=0
+[[ "\$args" == *"CODE_SIGN_IDENTITY=$devid"* ]] && needs_key=1
+while (( \$# )); do
+  case "\$1" in
+    -archivePath) archive="\$2"; shift ;;
+    -exportPath) export="\$2"; shift ;;
+    -exportOptionsPlist) cp "\$2" "$work/export-options.plist"; grep -q "$devid" "\$2" && needs_key=1; shift ;;
+  esac
+  shift
+done
+if (( needs_key )) && ! grep -qxF "$keychain" "$work/search-list"; then echo "stub: identity not found" >&2; exit 65; fi
+[[ -n "\${STUB_FAIL_ARCHIVE:-}" && "\$args" == *" archive "* ]] && exit 65
+if [[ "\$args" == *" -exportArchive "* ]]; then
+  mkdir -p "\$export/CornControl.app"
+else
+  a="\$archive/Products/Applications/CornControl.app/Contents"
+  mkdir -p "\$a/MacOS" "\$a/Library/LoginItems/CornControlAgent.app"; : >"\$a/MacOS/corn-controld"
+fi
+STUB
+cat >"$stub/codesign" <<'STUB'
+#!/usr/bin/env bash
+if [[ " $* " == *" -dv "* ]]; then
+  printf '%s\n' "Identifier=example" "CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+7 location=embedded" \
+    "Timestamp=Dec 1, 2026 at 9:00:00 AM" "TeamIdentifier=ABCDE12345" >&2
+fi
+STUB
+printf '#!/usr/bin/env bash\nexit 0\n' >"$stub/xcodegen"
+# spctl: rejects until the app was stapled, as Gatekeeper does before notarization.
+printf '#!/usr/bin/env bash\ngrep -q "stapler staple" "%s/xcrun.log" 2>/dev/null || exit 3\n' "$work" >"$stub/spctl"
+printf '#!/usr/bin/env bash\necho "$*" >>"%s/xcrun.log"\n' "$work" >"$stub/xcrun"
+chmod +x "$stub"/*
+
+run() {  # run NAME [VAR=value...]: runs release.sh with the stubs, output in $work/NAME.out
+  local name="$1"; shift
+  printf '%s\n' "/Users/example/Library/Keychains/login.keychain-db" "/Library/Keychains/System.keychain" >"$work/search-list"
+  cp "$work/search-list" "$work/search-list.before"
+  rm -f "$work/xcodebuild.log" "$work/xcrun.log" "$work/export-options.plist"
+  set +e
+  env PATH="$stub:$PATH" OUT="$work/out-$name" DEVELOPMENT_TEAM= "$@" "$root/scripts/release.sh" >"$work/$name.out" 2>&1
+  status=$?
+  set -e
+  cmp -s "$work/search-list" "$work/search-list.before" || fail "$name: keychain search list not restored: $(tr '\n' ' ' <"$work/search-list")"
+}
+
+# 1. A Developer ID identity given by SHA-1, only in a keychain whose path has spaces: Developer ID
+#    export and notarization, keychain on the list for archive and export, list restored.
+run sha1 SIGN_IDENTITY="$devid" SIGN_KEYCHAIN="$keychain" NOTARY_KEY=/dev/null NOTARY_KEY_ID=K NOTARY_ISSUER=I
+[[ $status == 0 ]] || { fail "sha1: exit $status"; cat "$work/sha1.out" >&2; }
+grep -q "CODE_SIGN_IDENTITY=$devid" "$work/xcodebuild.log" || fail "sha1: archive not signed with the hash"
+grep -q -- "-exportArchive" "$work/xcodebuild.log" || fail "sha1: no Developer ID export"
+grep -q "<string>$devid</string>" "$work/export-options.plist" 2>/dev/null || fail "sha1: export doesn't name the certificate"
+grep -q "<string>ABCDE12345</string>" "$work/export-options.plist" 2>/dev/null || fail "sha1: export has no team"
+[[ "$(grep -c -xF "$keychain" "$work/xcodebuild.log")" == 2 ]] || fail "sha1: keychain not on the search list for both archive and export"
+grep -q "^OTHER_CODE_SIGN_FLAGS=--timestamp$" "$work/xcodebuild.log" || fail "sha1: signing flags aren't just --timestamp"
+grep -q "notarytool submit" "$work/xcrun.log" 2>/dev/null || fail "sha1: notarization path not taken"
+
+# 2. A failing archive still restores the search list.
+run broken SIGN_KEYCHAIN="$keychain" STUB_FAIL_ARCHIVE=1
+[[ $status != 0 ]] || fail "broken: a failed archive must fail the script"
+
+# 3. An Apple Development identity: no export, and notarization is refused before building.
+run appledev SIGN_IDENTITY="$appledev"
+[[ $status == 0 ]] || { fail "appledev: exit $status"; cat "$work/appledev.out" >&2; }
+grep -q -- "-exportArchive" "$work/xcodebuild.log" && fail "appledev: must not export as Developer ID"
+grep -q "notarization skipped" "$work/appledev.out" || fail "appledev: should say notarization was skipped"
+run appledev-notary SIGN_IDENTITY="$appledev" NOTARY_KEY=/dev/null NOTARY_KEY_ID=K NOTARY_ISSUER=I
+[[ $status != 0 ]] && grep -q "notarization needs a Developer ID" "$work/appledev-notary.out" || fail "appledev-notary: must refuse"
+[[ -f "$work/xcodebuild.log" ]] && fail "appledev-notary: built before refusing"
+
+# 4. The default name without the keychain: the Developer ID identity isn't found.
+run missing
+[[ $status != 0 ]] && grep -q "no valid code-signing identity" "$work/missing.out" || fail "missing: must fail to find the identity"
+
+(( fails == 0 )) || { echo "release-test: $fails failure(s)" >&2; exit 1; }
+echo "release-test: ok"

@@ -86,7 +86,10 @@ final class ServicesModel {
         for (name, service) in [("daemon", SMAppService.daemon(plistName: daemonPlist)), ("agent", SMAppService.agent(plistName: agentPlist))] {
             do {
                 try service.unregister()
-                print("unregister \(name): done; now \(ServiceState(rawStatus: service.status.rawValue).summary)")
+                let after = ServiceState(rawStatus: service.status.rawValue)
+                print("unregister \(name): done; now \(after.summary)")
+                // Still enabled or waiting for approval means macOS kept it registered.
+                if !after.needsRegistration { failed = 1 }
             } catch {
                 print("unregister \(name): \(describe(error)) (\(error)); now \(ServiceState(rawStatus: service.status.rawValue).summary)")
                 failed = 1

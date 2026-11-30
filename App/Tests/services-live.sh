@@ -4,7 +4,7 @@
 # (LaunchAgent), and reports each service's state from the app's log: `running` (enabled) or
 # `waiting for approval…` (requiresApproval; allowing it needs a click in System Settings → Login Items).
 # At the end it unregisters both (`--unregister-services`, Debug builds only), quits the app and
-# removes the copy. Installs nothing by hand: no launchctl, no files in /Library.
+# removes the copy; if unregistering fails, the script fails and keeps the copy for a retry. Installs nothing by hand: no launchctl, no files in /Library.
 #
 #   SIGN_IDENTITY=<name or SHA-1> App/Tests/services-live.sh     (default "-": ad-hoc)
 set -euo pipefail
@@ -15,13 +15,19 @@ work="$(mktemp -d -t corn-control-services)"
 copy="$work/CornControl.app"
 out="$work/app.out"
 
+# Unregistering is part of the check: when it fails, the script fails and keeps the copy, because the
+# services can only be unregistered from the bundle they were registered from.
 cleanup() {
+  local status=$?
   pkill -f "$copy/Contents/MacOS/CornControl" 2>/dev/null || true
-  if [[ -x "$copy/Contents/MacOS/CornControl" ]]; then
-    "$copy/Contents/MacOS/CornControl" --unregister-services || echo "services-live: unregister reported a problem" >&2
+  if [[ -x "$copy/Contents/MacOS/CornControl" ]] && ! "$copy/Contents/MacOS/CornControl" --unregister-services; then
+    echo "FAIL: unregistering failed; the app stays at $copy, retry with:" >&2
+    echo "  \"$copy/Contents/MacOS/CornControl\" --unregister-services && rm -rf \"$work\"" >&2
+    exit 1
   fi
   pkill -f "$copy/" 2>/dev/null || true
   rm -rf "$work"
+  exit "$status"
 }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
