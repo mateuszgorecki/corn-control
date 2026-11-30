@@ -24,6 +24,8 @@ cleanup() {
   pkill -f "$agent/Contents/MacOS/CornControlAgent" 2>/dev/null || true
   if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   pkill -x Calculator 2>/dev/null || true
+  # Keep the work dir only when the screenshots live in it.
+  if [[ "$out" != "$work" ]]; then rm -rf "$work"; fi
 }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; echo "--- agent log" >&2; cat "$store/agent.log" >&2 || true; exit 1; }
