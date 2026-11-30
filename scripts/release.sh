@@ -55,7 +55,9 @@ if [[ -n "${NOTARY_KEY:-}" && -n "${NOTARY_KEY_ID:-}" && -n "${NOTARY_ISSUER:-}"
   (( developer_id )) || fail "notarization needs a Developer ID Application identity, not \"$identity\""
 fi
 
-echo "release: identity \"$identity\", team ${team:-from the identity}, output $out"
+team_text="${team:-taken from the identity}"
+(( adhoc )) && team_text="none (ad-hoc)"
+echo "release: identity \"$identity\", team $team_text, output $out"
 rm -rf "$archive" "$app"
 mkdir -p "$out"
 xcodegen generate --quiet
