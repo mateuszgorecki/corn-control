@@ -1,13 +1,15 @@
 import AppKit
 import CornCore
 
-/// What one scan of a browser's tabs found and did.
+/// What one scan of a browser's tabs (tier 1 or 2) found and did.
 struct ScanResult: Sendable {
     /// `nil` when the scan didn't reach the browser in a way that says anything (it quit meanwhile).
-    var outcome: Tier1Tracker.Outcome?
+    var outcome: TierTracker.Outcome?
     var detail: String?
     /// `(original, block page)` for every tab that left a blocked URL.
     var redirected: [(String, String)] = []
+    /// Blocked URLs whose tab was closed because no block page took (tier 2).
+    var closed: [String] = []
     /// The first block page this browser accepted, so later redirects start there.
     var acceptedPage: Int?
 }
@@ -64,7 +66,7 @@ final class BrowserSession: @unchecked Sendable {
                     result.redirected.append((original, target))
                     result.acceptedPage = page
                     first = page
-                case .moved:
+                case .moved, .closed:  // tier 1 never closes tabs
                     continue
                 case .refused:
                     return ScanResult(outcome: .refused, detail: "kept \(original)")

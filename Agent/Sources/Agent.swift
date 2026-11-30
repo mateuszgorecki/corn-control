@@ -2,16 +2,19 @@ import AppKit
 import CornCore
 import UserNotifications
 
-/// Enforces the effective policy in the user session: tier-1 tab redirects, closing blocked apps
-/// and browsers the agent can't read.
+/// Enforces the effective policy in the user session: tab redirects through tier 1 (Apple Events) or
+/// tier 2 (Accessibility), closing blocked apps and browsers no tier can read (tier 4).
 @MainActor
 final class Agent {
     /// One running browser process.
     private struct Browser {
         var name: String
-        /// `nil` when its dictionary has no tab URL.
+        /// `nil` when tier 1 isn't offered (no writable tab URL, or forced to tier 2).
         var session: BrowserSession?
-        var tier1: Tier1Tracker
+        let ax: AXSession
+        var tiers: BrowserTiers
+        /// The tier last logged, so changes are logged once.
+        var logged: Tier?
         var scanning = false
         var lastFullScan: Date = .distantPast
         /// Index into `pages` of the first block page this browser accepted.
@@ -21,19 +24,26 @@ final class Agent {
     private let feed: PolicyFeed
     /// Block pages in order of preference: the bundled file, then the `127.0.0.1` copy.
     private let pages: [BlockPage]
+    /// Bundle IDs whose tier 1 is ignored (dev test switch `--tier2`).
+    private let forceTier2: Set<String>
     private let finder = BrowserFinder()
     private let terminator: Terminator
     private let ownBundleID = Bundle.main.bundleIdentifier
     private var browsers: [pid_t: Browser] = [:]
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
+    /// The Accessibility permission as last checked (a live input to tier choice).
+    private var trusted = AXIsProcessTrusted()
+    private var askedForAccessibility = false
 
-    /// Front tab about once a second, every tab every `fullScanInterval` seconds.
+    /// Tier 1: front tab about once a second, every tab every `fullScanInterval` seconds.
+    /// Tier 2: the focused window about once a second (no background tabs).
     private let fullScanInterval: TimeInterval = 10
 
-    init(feed: PolicyFeed, pages: [BlockPage]) {
+    init(feed: PolicyFeed, pages: [BlockPage], forceTier2: Set<String> = []) {
         self.feed = feed
         self.pages = pages
+        self.forceTier2 = forceTier2
         terminator = Terminator(control: WorkspaceProcesses()) { delay, work in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { work() } }
         }
@@ -57,7 +67,8 @@ final class Agent {
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
-        AgentLog.say("agent started, block pages \(pages.map(\.base.absoluteString).joined(separator: ", "))")
+        if !forceTier2.isEmpty { AgentLog.say("test switch: tier 1 ignored for \(forceTier2.sorted().joined(separator: ", "))") }
+        AgentLog.say("agent started, Accessibility \(trusted ? "allowed" : "not allowed"), block pages \(pages.map(\.base.absoluteString).joined(separator: ", "))")
     }
 
     private func tick() {
@@ -70,6 +81,7 @@ final class Agent {
 
     private func enforceProcesses(_ given: EffectivePolicy? = nil) {
         guard let policy = given ?? feed.policy(at: Date()) else { return }
+        refreshTrust()
         var processes: [RunningProcess] = []
         var alive = Set<pid_t>()
         for app in NSWorkspace.shared.runningApplications where !app.isTerminated {
@@ -77,60 +89,97 @@ final class Agent {
             let pid = app.processIdentifier
             alive.insert(pid)
             let identity = AppIdentity(bundleID: app.bundleIdentifier, path: url.path, executablePath: app.executableURL?.path)
-            var tier1: Tier1State?
+            var state: TierState?
             let verdict = finder.verdict(for: url, bundleID: app.bundleIdentifier)
             if verdict.isBrowser {
                 if browsers[pid] == nil {
-                    let session = verdict.tabs.map { BrowserSession(pid: pid, dictionary: $0) }
-                    let tracker = Tier1Tracker(state: session == nil ? .unavailable("no tab URL in its scripting dictionary") : .pending)
-                    browsers[pid] = Browser(name: "\(app.bundleIdentifier ?? url.path) (pid \(pid))", session: session, tier1: tracker)
+                    let forced = app.bundleIdentifier.map(forceTier2.contains) ?? false
+                    let session = forced ? nil : verdict.tabs.map { BrowserSession(pid: pid, dictionary: $0) }
+                    browsers[pid] = Browser(name: "\(app.bundleIdentifier ?? url.path) (pid \(pid))", session: session,
+                                            ax: AXSession(pid: pid), tiers: BrowserTiers(scriptable: session != nil))
                 }
-                tier1 = browsers[pid]?.tier1.state
+                if var b = browsers[pid] {
+                    logTier(&b)
+                    browsers[pid] = b
+                    state = b.tiers.state(accessibilityTrusted: trusted)
+                }
             }
-            processes.append(RunningProcess(pid: pid, name: app.localizedName ?? url.lastPathComponent, identity: identity, browser: tier1))
+            processes.append(RunningProcess(pid: pid, name: app.localizedName ?? url.lastPathComponent, identity: identity, browser: state))
         }
         browsers = browsers.filter { alive.contains($0.key) }
         for order in ClosePlanner.orders(for: processes, policy: policy, ownBundleID: ownBundleID) where terminator.close(pid: order.pid) {
             switch order.reason {
             case let .blockedApp(block): AgentLog.say("closing \(order.name) (pid \(order.pid)): blocked by \(block)")
-            case let .unreadableBrowser(why): AgentLog.say("closing browser \(order.name) (pid \(order.pid)): tier 1 unavailable (\(why)) while a path rule is active")
+            case let .unreadableBrowser(why): AgentLog.say("closing browser \(order.name) (pid \(order.pid)): tier 4 (\(why)) while a path rule is active")
             }
             notify(order.message)
         }
     }
 
-    // MARK: Tier 1
+    /// Checks the Accessibility permission, and asks for it once when a browser needs tier 2.
+    private func refreshTrust() {
+        let now = AXIsProcessTrusted()
+        if now != trusted { AgentLog.say("Accessibility \(now ? "allowed" : "not allowed") now") }
+        trusted = now
+        guard !trusted, !askedForAccessibility, browsers.values.contains(where: { $0.tiers.appleEvents.state.isUnavailable }) else { return }
+        askedForAccessibility = true
+        // The value of `kAXTrustedCheckOptionPrompt`, a global var Swift 6 won't read.
+        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    }
+
+    private func logTier(_ b: inout Browser) {
+        let tier = b.tiers.active(accessibilityTrusted: trusted)
+        guard tier != b.logged else { return }
+        b.logged = tier
+        var why = ""
+        if case let .unavailable(reason) = b.tiers.state(accessibilityTrusted: trusted) { why = " (\(reason))" }
+        else if tier == .accessibility, case let .unavailable(reason) = b.tiers.appleEvents.state { why = " (tier 1: \(reason))" }
+        AgentLog.say("\(b.name) uses \(tier)\(why)")
+    }
+
+    // MARK: Tiers 1 and 2
 
     private func scanTabs(_ policy: EffectivePolicy) {
         guard policy.hasBlockingWebRules else { return }
         let now = Date()
-        // Each browser has its own queue: a stalled one only holds up its own next scan.
+        // Each browser has its own queues: a stalled one only holds up its own next scan.
         for (pid, b) in browsers where !b.scanning {
-            guard let session = b.session else { continue }
-            if case .unavailable = b.tier1.state { continue }
-            let all = now.timeIntervalSince(b.lastFullScan) >= fullScanInterval
-            browsers[pid]?.scanning = true
-            if all { browsers[pid]?.lastFullScan = now }
-            session.scan(allTabs: all, firstContact: b.tier1.firstContact, policy: policy, pages: pages, firstPage: b.firstPage) { [weak self] result in
-                self?.finished(pid: pid, result)
+            let tier = b.tiers.active(accessibilityTrusted: trusted)
+            let done: @MainActor @Sendable (ScanResult) -> Void = { [weak self] result in self?.finished(pid: pid, tier: tier, result) }
+            switch tier {
+            case .appleEvents:
+                guard let session = b.session else { continue }
+                let all = now.timeIntervalSince(b.lastFullScan) >= fullScanInterval
+                browsers[pid]?.scanning = true
+                if all { browsers[pid]?.lastFullScan = now }
+                session.scan(allTabs: all, firstContact: b.tiers.appleEvents.firstContact, policy: policy, pages: pages,
+                             firstPage: b.firstPage, done: done)
+            case .accessibility:
+                browsers[pid]?.scanning = true
+                b.ax.scan(policy: policy, pages: pages, firstPage: b.firstPage, done: done)
+            case .close:
+                continue
             }
         }
     }
 
-    private func finished(pid: pid_t, _ result: ScanResult) {
+    private func finished(pid: pid_t, tier: Tier, _ result: ScanResult) {
         guard var b = browsers[pid] else { return }
         b.scanning = false
-        let before = b.tier1.state
-        if let outcome = result.outcome { b.tier1.record(outcome) }
+        let before = b.tiers.active(accessibilityTrusted: trusted)
+        if let outcome = result.outcome { b.tiers.record(outcome, for: tier) }
         if let page = result.acceptedPage, page != b.firstPage {
             AgentLog.say("\(b.name) refused \(pages[b.firstPage].base.scheme ?? "") block page, using \(pages[page].base.absoluteString)")
             b.firstPage = page
         }
-        if result.outcome == .timedOut { AgentLog.say("\(b.name) didn't answer: \(result.detail ?? "")") }
-        if b.tier1.state != before { AgentLog.say("\(b.name) tier 1: \(b.tier1.state)" + (result.detail.map { " — \($0)" } ?? "")) }
+        if result.outcome == .timedOut { AgentLog.say("\(b.name) didn't answer on \(tier): \(result.detail ?? "")") }
+        for (from, to) in result.redirected { AgentLog.say("redirected \(b.name) via \(tier): \(from) -> \(to)") }
+        for url in result.closed { AgentLog.say("closed a tab of \(b.name) via \(tier): \(url) (no block page took)") }
+        let after = b.tiers.active(accessibilityTrusted: trusted)
+        if after != before, let detail = result.detail { AgentLog.say("\(b.name) \(tier) failed: \(detail)") }
+        logTier(&b)
         browsers[pid] = b
-        for (from, to) in result.redirected { AgentLog.say("redirected \(b.name): \(from) -> \(to)") }
-        if case .unavailable = b.tier1.state { enforceProcesses() }
+        if after != before { enforceProcesses() }
     }
 
     // MARK: Notifications

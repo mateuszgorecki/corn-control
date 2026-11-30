@@ -6,6 +6,7 @@ import CornXPC
 ///
 ///     CornControlAgent              production: the root daemon's Mach service
 ///     CornControlAgent --dev DIR    dev: the daemon started with `corn-controld --dev DIR`; log in DIR/agent.log
+///         [--tier2 ID[,ID…]]        dev test switch: ignore tier 1 for these bundle IDs, so tier 2 runs
 ///
 /// In dev, start it with `open -n CornControlAgent.app --args --dev DIR` so macOS asks for Automation
 /// on behalf of the agent's own bundle, not the terminal.
@@ -17,10 +18,14 @@ final class AgentDelegate: NSObject, NSApplicationDelegate {
         MainActor.assumeIsolated {
             let args = CommandLine.arguments
             var endpoint = DaemonEndpoint.production
+            var forceTier2: Set<String> = []
             if let i = args.firstIndex(of: "--dev"), i + 1 < args.count {
                 let dir = URL(fileURLWithPath: args[i + 1], isDirectory: true)
                 endpoint = .dev(directory: dir)
                 AgentLog.useFile(URL(fileURLWithPath: DaemonEndpoint.devPath(dir)).appendingPathComponent("agent.log"))
+                if let j = args.firstIndex(of: "--tier2"), j + 1 < args.count {
+                    forceTier2 = Set(args[j + 1].split(separator: ",").map(String.init))
+                }
             }
             guard let pageURL = Bundle.main.url(forResource: "blocked", withExtension: "html"),
                   let html = try? Data(contentsOf: pageURL)
@@ -36,7 +41,7 @@ final class AgentDelegate: NSObject, NSApplicationDelegate {
                 AgentLog.say("can't serve the block page on 127.0.0.1; browsers that refuse file:// will be closed")
             }
             self.server = server
-            let agent = Agent(feed: PolicyFeed(endpoint: endpoint), pages: pages)
+            let agent = Agent(feed: PolicyFeed(endpoint: endpoint), pages: pages, forceTier2: forceTier2)
             agent.start()
             self.agent = agent
         }
