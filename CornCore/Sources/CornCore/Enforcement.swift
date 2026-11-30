@@ -74,10 +74,14 @@ public struct Redirector {
     public var policy: EffectivePolicy
     /// Waits for the browser to start loading before the URL is read back.
     public var settle: () -> Void
+    /// Whether a tab that shows no URL after a write counts as having left the blocked one. Tier 1
+    /// reads the tab itself, so yes; tier 2 reads the window, where nothing can also mean "can't tell".
+    public var emptyReadbackClears: Bool
 
-    public init(pages: [BlockPage], policy: EffectivePolicy, settle: @escaping () -> Void) {
+    public init(pages: [BlockPage], policy: EffectivePolicy, emptyReadbackClears: Bool = true, settle: @escaping () -> Void) {
         self.pages = pages
         self.policy = policy
+        self.emptyReadbackClears = emptyReadbackClears
         self.settle = settle
     }
 
@@ -87,9 +91,9 @@ public struct Redirector {
         return policy.blockingBlock(for: url)
     }
 
-    /// Whether a tab showing `url` (or nothing) is no longer blocked.
+    /// Whether a tab showing `url` (or nothing, see `emptyReadbackClears`) is no longer blocked.
     func cleared(_ url: String?) -> Bool {
-        guard let url else { return true }
+        guard let url else { return emptyReadbackClears }
         return block(for: url) == nil
     }
 

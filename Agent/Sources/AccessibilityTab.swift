@@ -11,6 +11,8 @@ final class AXSession: @unchecked Sendable {
     private let queue: DispatchQueue
     /// Touched on `queue` only.
     private var prepared = false
+    /// Kept across scans, so a focused address bar the agent left behind still reads as the page.
+    private let tab: AXTab
 
     /// Seconds one Accessibility request may take before it counts as no answer.
     static let timeout: Float = 1
@@ -19,6 +21,7 @@ final class AXSession: @unchecked Sendable {
         self.pid = pid
         app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, Self.timeout)
+        tab = AXTab(pid: pid, app: app)
         queue = DispatchQueue(label: "pl.mateusz.corncontrol.agent.ax.\(pid)")
     }
 
@@ -28,8 +31,9 @@ final class AXSession: @unchecked Sendable {
               done: @escaping @MainActor @Sendable (ScanResult) -> Void) {
         queue.async { [self] in
             prepareOnce()
-            // The tab waits for the browser itself after each write, so no extra settle time.
-            let redirector = Redirector(pages: pages, policy: policy, settle: {})
+            // The tab waits for the browser itself after each write, so no extra settle time. An empty
+            // readback means "can't tell" here, not "left the blocked URL".
+            let redirector = Redirector(pages: pages, policy: policy, emptyReadbackClears: false, settle: {})
             let result = scanNow(redirector: redirector, firstPage: firstPage)
             DispatchQueue.main.async { MainActor.assumeIsolated { done(result) } }
         }
@@ -44,13 +48,12 @@ final class AXSession: @unchecked Sendable {
     }
 
     private func scanNow(redirector: Redirector, firstPage: Int) -> ScanResult {
-        let tab = AXTab(pid: pid, app: app)
         do {
             let original: String
             switch try tab.read() {
             case let .url(u): original = u
             case .none: return ScanResult(outcome: .answered)
-            case .unknown: return ScanResult(outcome: .unreadable, detail: "no web area URL or address bar in the focused window")
+            case .unknown: return ScanResult(outcome: .unreadable, detail: "no readable web area URL or address bar in the focused window")
             }
             guard let block = redirector.block(for: original) else { return ScanResult(outcome: .answered) }
             var result = ScanResult(outcome: .answered)
@@ -78,25 +81,17 @@ final class AXSession: @unchecked Sendable {
     }
 }
 
-/// The front tab of a browser's focused window, through Accessibility. Read again on every call,
-/// because navigating or closing a tab rebuilds the tree.
+/// The front tab of a browser's focused window, through Accessibility. The window is read again on
+/// every call, because navigating or closing a tab rebuilds the tree; `FocusedTabReader` decides what
+/// it shows. Used on its session's queue only.
 final class AXTab: ClosableTab {
-    enum Reading: Equatable {
-        case url(String)
-        /// No address to act on: no window, an empty bar, search text, or the user is typing in the bar.
-        case none
-        /// Neither a web area with `AXURL` nor an address bar: a UI tier 2 doesn't know.
-        case unknown
-    }
-
     struct Rejected: Error, CustomStringConvertible {
         var description: String
     }
 
     let pid: pid_t
     let app: AXUIElement
-    /// The URL read before the agent focused the address bar, shown while the bar stays focused.
-    private var lastSeen: String?
+    private var reader = FocusedTabReader()
 
     /// How long a write waits for the browser to show a new address.
     static let changeWait: TimeInterval = 1.5
@@ -111,26 +106,23 @@ final class AXTab: ClosableTab {
         return nil
     }
 
-    func read() throws -> Reading {
-        guard let window = try AX.element(app, kAXFocusedWindowAttribute, top: true) else { return .none }
+    func read() throws -> TabReading { reader.read(try snapshot()) }
+
+    func snapshot() throws -> WindowSnapshot {
+        guard let window = try AX.element(app, kAXFocusedWindowAttribute, top: true) else { return WindowSnapshot(window: nil) }
         let found = try AXWindowSearch(window: window)
-        if let u = found.webAreaURL { lastSeen = u; return .url(u) }
-        guard let bar = found.addressBar else {
-            if found.hasWebArea { return .none }
-            return try otherWindowIsKnown(than: window) ? .none : .unknown
+        var s = WindowSnapshot(window: Int(bitPattern: CFHash(window)), title: try AX.string(window, kAXTitleAttribute))
+        if let u = found.webAreaURL { s.webArea = .url(u) } else if found.hasWebArea { s.webArea = .withoutURL }
+        if let bar = found.addressBar {
+            s.addressBar = .init(focused: try AX.bool(bar, kAXFocusedAttribute) == true, text: try AX.string(bar, kAXValueAttribute))
         }
-        if try AX.bool(bar, kAXFocusedAttribute) == true {
-            // The user is typing, or the agent's own write didn't take yet.
-            return lastSeen.map { .url($0) } ?? .none
-        }
-        guard let text = try AX.string(bar, kAXValueAttribute), let u = AddressBar.url(from: text) else { return .none }
-        lastSeen = u
-        return .url(u)
+        if s.webArea == .absent, s.addressBar == nil { s.otherWindowReadable = try otherWindowIsReadable(than: window) }
+        return s
     }
 
     /// Whether another window of the process has a web area or an address bar, so the focused one is a
     /// settings or downloads window, not a browser UI tier 2 doesn't know.
-    private func otherWindowIsKnown(than focused: AXUIElement) throws -> Bool {
+    private func otherWindowIsReadable(than focused: AXUIElement) throws -> Bool {
         let windows = (try AX.value(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
         for w in windows where !CFEqual(w, focused) {
             let found = try AXWindowSearch(window: w)
@@ -152,15 +144,15 @@ final class AXTab: ClosableTab {
         _ = try waitForChange(from: before)
     }
 
-    /// `⌘W` to this process only.
+    /// `⌘W` to this process only. What the reader saw stays: only a different URL, window or page
+    /// confirms the close.
     func close() throws {
         let before = try read()
-        lastSeen = nil
         Keys.post(Keys.wKey, flags: .maskCommand, to: pid)
         _ = try waitForChange(from: before)
     }
 
-    private func waitForChange(from before: Reading) throws -> Bool {
+    private func waitForChange(from before: TabReading) throws -> Bool {
         let end = Date().addingTimeInterval(Self.changeWait)
         while Date() < end {
             usleep(100_000)
