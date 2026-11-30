@@ -250,6 +250,12 @@ struct ScheduleEditor: View {
                             .frame(width: 70)
                             .accessibilityIdentifier("segment.\(i).from")
                         Text("to").fixedSize()
+                        Picker("End day", selection: $segment.endsAfterDays) {
+                            ForEach(0...7, id: \.self) { n in Text(Self.endDayName(start: segment.day, after: n)).tag(n) }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        .accessibilityIdentifier("segment.\(i).endDay")
                         TextField("To", text: $segment.to)
                             .labelsHidden()
                             .frame(width: 70)
@@ -266,12 +272,21 @@ struct ScheduleEditor: View {
                 draft.segments.append(SegmentDraft(day: today))
             }
             .accessibilityIdentifier("schedule.addSegment")
-            Text("An end at or before the start ends on the next day; 24:00 is midnight.")
+            Text("On the same day, an end at or before the start ends on the next day; 24:00 is midnight.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
 
     static let dayNames = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+    /// Label of the end-day choice `after` days past `start`: "same day", or the day's name.
+    static func endDayName(start: Int, after: Int) -> String {
+        switch after {
+        case 0: "same day"
+        case 7: "\(dayNames[(start + 7) % 7]) next week"
+        default: dayNames[(start + after) % 7]
+        }
+    }
 }
 
 /// No break, or an allowance of minutes per segment, day or week.
@@ -327,6 +342,7 @@ struct LockEditor: View {
                 }
                 .labelsHidden()
                 .fixedSize()
+                .accessibilityIdentifier("lock.textKind")
             }
             Toggle("Hide what I type", isOn: $draft.hidden).accessibilityIdentifier("lock.hidden")
             Toggle("Clear the input on a wrong entry", isOn: $draft.clearOnError).accessibilityIdentifier("lock.clear")

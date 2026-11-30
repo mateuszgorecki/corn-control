@@ -158,6 +158,88 @@ final class CornControlUITests: XCTestCase {
         app.typeKey(.escape, modifierFlags: [])
     }
 
+    /// A multi-day segment ending at midnight and a URL-wide rule survive an edit of a locked block; a
+    /// 500-word hidden challenge scrolls inside the unlock sheet while its field and buttons stay usable.
+    func testEditingKeepsWhatWasNotEditedAndLongChallengesFit() throws {
+        press(app.buttons["list.new"])
+        type("Weekend", into: app.textFields["editor.name"])
+        type("*item=42*\nweekend.example", into: app.textViews["sites.input"])
+        press(app.buttons["sites.add"])
+        XCTAssertTrue(app.buttons["sites.remove.*item=42*"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["sites.problem"].exists)
+        // Friday 18:00 to Monday 00:00.
+        press(app.radioGroups["schedule.mode"].radioButtons["On a schedule"])
+        press(app.buttons["schedule.addSegment"])
+        pick("Friday", in: app.popUpButtons["segment.0.day"])
+        replace(app.textFields["segment.0.from"], with: "18:00")
+        pick("Monday", in: app.popUpButtons["segment.0.endDay"])
+        replace(app.textFields["segment.0.to"], with: "00:00")
+        press(app.radioGroups["lock.kind"].radioButtons["Random text"])
+        replace(app.textFields["lock.length"], with: "500")
+        pick("words", in: app.popUpButtons["lock.textKind"])
+        press(app.descendants(matching: .any).matching(identifier: "lock.hidden").firstMatch)  // checkbox or switch
+        press(app.buttons["editor.save"])
+        XCTAssertTrue(wait { !self.app.buttons["editor.save"].exists })
+        let segment = "Fri 18:00–+3d 00:00"
+        for part in ["Weekend · locked", "sites (2): *item=42*, weekend.example", segment, "random text 500 words, hidden"] {
+            XCTAssertTrue(wait { self.cornctl().contains(part) }, "\(part) missing in:\n\(cornctl())")
+        }
+
+        // Reopened, the row reads Friday 18:00 to Sunday 24:00; renaming the locked block and adding a
+        // site leaves the segment and the URL-wide rule as they were.
+        press(app.buttons["block.edit.Weekend"])
+        XCTAssertEqual(app.popUpButtons["segment.0.endDay"].value as? String, "Sunday")
+        XCTAssertEqual(app.textFields["segment.0.to"].value as? String, "24:00")
+        replace(app.textFields["editor.name"], with: "Weekend off")
+        type("later.example", into: app.textViews["sites.input"])
+        press(app.buttons["sites.add"])
+        press(app.buttons["editor.save"])
+        XCTAssertTrue(wait { !self.app.buttons["editor.save"].exists },
+                      app.staticTexts["editor.error"].value as? String ?? "editor still open")
+        XCTAssertTrue(wait {
+            let out = self.cornctl()
+            return out.contains("Weekend off · locked") && out.contains("later.example") && out.contains(segment)
+                && out.contains("*item=42*")
+        }, cornctl())
+
+        // The 500-word challenge: a bounded region scrolls; the field and buttons stay on screen.
+        press(app.buttons["block.unlock.Weekend off"])
+        let challenge = app.staticTexts["unlock.challenge"]
+        XCTAssertTrue(challenge.waitForExistence(timeout: 5))
+        let text = try XCTUnwrap(challenge.value as? String)
+        XCTAssertEqual(text.split(separator: " ").count, 500)
+        let sheet = app.sheets.firstMatch
+        let region = app.scrollViews["unlock.challengeScroll"]
+        let input = app.textFields["unlock.input"]
+        let submit = app.buttons["unlock.submit"], close = app.buttons["unlock.close"]
+        XCTAssertLessThanOrEqual(region.frame.height, 260)
+        XCTAssertLessThanOrEqual(sheet.frame.height, 620, "the sheet must fit a normal-height window")
+        XCTAssertGreaterThan(challenge.frame.height, region.frame.height, "the challenge should need scrolling")
+        for element in [input, submit, close] {
+            XCTAssertTrue(element.isHittable, "\(element) is not usable")
+            XCTAssertTrue(sheet.frame.contains(element.frame), "\(element) is outside the sheet")
+        }
+        region.scroll(byDeltaX: 0, deltaY: -4000)
+        XCTAssertTrue(input.isHittable)
+        shot("unlock-long", of: sheet)
+
+        // Hidden mode: typing is blind, the count shows progress, a wrong entry clears it.
+        let count = app.staticTexts["unlock.typedCount"]
+        XCTAssertTrue(count.exists)
+        func typed(_ n: Int) -> String { "Hidden while you type: \(n.formatted()) of \(text.count.formatted()) characters" }
+        XCTAssertEqual(count.value as? String, typed(0))
+        input.click()
+        input.typeText("abcde")
+        XCTAssertTrue(wait { (count.value as? String) == typed(5) },
+                      "\(count.value ?? "")")
+        shot("unlock-hidden", of: sheet)
+        press(submit)
+        let answer = app.staticTexts["unlock.answer"]
+        XCTAssertTrue(wait { (answer.value as? String) == "Refused: wrong text for Weekend off" }, "\(answer.value ?? "")")
+        XCTAssertTrue(wait { (count.value as? String) == typed(0) })
+        press(close)
+    }
+
     // MARK: Helpers
 
     /// A delay of 1 minute shows `1:00` in its first second, then `0:59` down to `0:00`.
@@ -189,6 +271,14 @@ final class CornControlUITests: XCTestCase {
                 scroll.scroll(byDeltaX: 0, deltaY: f.minY < v.minY ? 40 : -40)
             }
         }
+    }
+
+    /// Chooses `item` in a pop-up button.
+    func pick(_ item: String, in popUp: XCUIElement) {
+        press(popUp)
+        let entry = popUp.menuItems[item]
+        XCTAssertTrue(entry.waitForExistence(timeout: 5), "\(item) missing in \(popUp)")
+        entry.click()
     }
 
     func type(_ text: String, into element: XCUIElement) {
