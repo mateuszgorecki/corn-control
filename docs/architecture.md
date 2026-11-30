@@ -45,7 +45,7 @@ There is no hard-coded list. A **browser** is an app that:
 1. is registered in LaunchServices to open `https`, `http` **and** `public.html` (`NSWorkspace.urlsForApplications(toOpen:)` for each). This drops apps that only grab links (ChatGPT, Downie, cmux);
 2. is not on a small built-in list of known non-browsers (terminals such as iTerm, which also claim HTML), and not marked "not a browser" by the user.
 
-A running process is also treated as a browser if its bundle embeds a browser engine (Chromium framework, Gecko `XUL`), even when it is not registered as a handler (portable or test builds).
+A running process is also treated as a browser if its bundle embeds a browser engine, even when it is not registered as a handler (portable or test builds): Gecko is `Contents/MacOS/XUL`; Chromium is a framework in `Contents/Frameworks` that carries its own `… Helper (Renderer).app` in `Helpers`. Electron and embedded-Chromium apps keep their helpers next to the framework, so they don't count.
 
 Checked on the dev Mac:
 
@@ -61,12 +61,12 @@ Checked on the dev Mac:
 
 For each running browser the agent picks the best tier available:
 
-1. **Apple Events.** Capability is detected at runtime from the app's scripting dictionary (`OSAScriptingDefinition`): a `tab` class with a `URL` property, reached through `active tab` or `current tab`. Read the URL about once a second; on a match, set it to the block page with a return address. Works for every Chromium and WebKit browser that keeps the standard dictionary, including new ones.
+1. **Apple Events.** Capability is detected at runtime from the app's scripting dictionary (the `.sdef` named by `OSAScriptingDefinition` in its `Info.plist`): a `tab` class with a `URL` property, reached through the window's `active tab` or `current tab`. Read the URL about once a second; on a match, set it to the block page with a return address. Works for every Chromium and WebKit browser that keeps the standard dictionary, including new ones.
 2. **Accessibility.** For Firefox, Zen, Ladybird and any browser without AppleScript: read the URL from the focused window's `AXWebArea` (`AXURL`) or the address bar text field. On a match, put the block page URL in the address bar (focus it, set `AXValue`, confirm), or close the tab with `⌘W`. Needs the Accessibility permission once for the agent.
 3. **DNS.** Pure-domain rules of active blocks also go to the resolver, so a browser the agent can't read still can't reach `reddit.com`. Paths and exceptions can't be expressed in DNS.
 4. **Close.** A browser with no working tier 1 or 2 (permission denied, unknown UI) is closed while any block with path rules or exceptions is active.
 
-Without the Automation permission for a browser, tier 1 falls back to tier 2; without Accessibility, to tier 4.
+Without the Automation permission for a browser, tier 1 falls back to tier 2; without Accessibility, to tier 4. Until stage 3 adds tier 2, a denied Automation permission goes straight to tier 4.
 
 ---
 
@@ -110,7 +110,8 @@ flowchart LR
 ### 2. `corn-control-agent`: user-session agent
 - A helper `.app` inside the bundle, registered with `SMAppService.agent`, `KeepAlive`. It needs its own bundle because macOS ties the Automation and Accessibility permissions to a bundle ID.
 - **Browser adapters**: the tiers above. Only talks to browsers that are already running, because an Apple Event would otherwise launch the app. Uses `NSAppleScript` compiled once (or raw `NSAppleEventDescriptor`), not `osascript`. Every ~10 s it also reads all tabs to catch background video.
-- **Apps**: listens to `NSWorkspace.didLaunchApplicationNotification` and `didActivateApplicationNotification`; `terminate`, then `forceTerminate` after 2 s; shows a notification.
+- **Policy**: asks the daemon for a snapshot every 2 s and computes the effective policy from it every second, so schedule changes apply even between answers; the last snapshot is kept while the daemon is unreachable.
+- **Apps**: listens to `NSWorkspace.didLaunchApplicationNotification` and `didActivateApplicationNotification`, and checks running apps every second, so an app also closes when its block starts; `terminate`, then `forceTerminate` after 2 s; shows a notification.
 - **Allowance metering**: counts the frontmost app and the active tab of the frontmost browser, only while the user is active (`CGEventSource.secondsSinceLastEventType` < 180 s). Reports to the daemon every 5–10 s.
 - **Notifications**: block start and end, warning N minutes ahead, allowance used up.
 - **Block page**: a local HTML file in the bundle (`blocked.html?url=…&block=…`). If a browser refuses a `file://` URL set from a script, the agent serves it over HTTP on `127.0.0.1`.
@@ -123,7 +124,7 @@ flowchart LR
 ### 4. `cornctl`: CLI
 `status`, `list`, `policy`, `add-site`, `remove-site`, `enable`, `disable`, `unlock`, `import --from FILE`, all over XPC to the daemon; `policy --config FILE` also works offline. For scripts and for testing without the UI.
 
-**Dev mode.** `corn-controld --dev DIR` runs the daemon as the current user with its store in `DIR`: it writes a LaunchAgent plist into `DIR`, bootstraps it into the user's launchd session (a Mach service needs launchd), follows the log and removes the job on Ctrl-C. Any local client may connect; no root or signing is needed. `cornctl --dev DIR …` reaches it. `Daemon/Tests/dev-smoke.sh` runs the whole flow end to end.
+**Dev mode.** `corn-controld --dev DIR` runs the daemon as the current user with its store in `DIR`: it writes a LaunchAgent plist into `DIR`, bootstraps it into the user's launchd session (a Mach service needs launchd), follows the log and removes the job on Ctrl-C. Any local client may connect; no root or signing is needed. `cornctl --dev DIR …` reaches it. `Daemon/Tests/dev-smoke.sh` runs the whole flow end to end. The agent joins with `open -n CornControlAgent.app --args --dev DIR` (through `open`, so macOS asks for Automation on behalf of the agent's bundle) and logs to `DIR/agent.log`; `Agent/Tests/dev-live.sh` checks it with Safari and Calculator in a GUI session.
 
 ### 5. `CornCore`: shared library (Swift package)
 Pure logic, no system access, fully covered by `swift test`:
