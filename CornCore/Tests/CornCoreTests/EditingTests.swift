@@ -90,6 +90,29 @@ import Testing
         #expect(WebRule("a..com").problem == "“a..com” is not a valid domain")
     }
 
+    /// Every rule the matcher matches with is one the editor accepts, and URL-wide wildcards keep their own syntax.
+    @Test func rulesTheMatcherSupportsAreValid() {
+        let cases: [(rule: WebRule, url: String)] = [
+            ("reddit.com", "https://www.reddit.com/r/swift"), ("music.youtube.com", "https://music.youtube.com/watch?v=1"),
+            ("youtube.com/shorts", "https://m.youtube.com/shorts?feature=share"),
+            ("WWW.Example.com/Path", "HTTPS://example.COM:8443/path/x"), ("example.com/a b", "https://example.com/a%20b/c"),
+            ("*.xxx", "https://anything.xxx/page"), ("*unicorn*", "https://example.com/my-unicorn-page"),
+            ("*.*", "https://a.b/c"), ("google.com/*q=*unicorn*", "https://www.google.com/search?q=pink+unicorn"),
+            ("*item=42*", "https://example.com/?item=42"), ("*a b*", "https://example.com/a%20b"),
+            ("*", "https://example.com/"),
+        ]
+        for (rule, url) in cases {
+            #expect(rule.matches(url), "\(rule) should match \(url)")
+            #expect(rule.problem == nil, "\(rule): \(rule.problem ?? "")")
+        }
+        for rule: WebRule in ["*item=42*", "*a b*", "*x=1&y=2*"] { #expect(rule.isURLWide) }
+        // Domain restrictions still hold where the pattern is a domain, even next to a wildcard.
+        for rule: WebRule in ["reddit.com", "*.xxx", "youtube.com/shorts", "google.com/*q=*"] { #expect(!rule.isURLWide) }
+        #expect(WebRule("*a b*.com").problem == "“*a b*.com” has a space in its domain")
+        #expect(WebRule("a=b.com/x").problem == "“a=b.com/x” is not a valid domain")
+        #expect(WebRule("file://*x*").problem == "“file://*x*” is not a web address")
+    }
+
     @Test func pastedLinesBecomeRules() {
         let text = " reddit.com\n\nx.com\r\nreddit.com\n  youtube.com/shorts  \n"
         #expect(WebRule.rules(fromLines: text) == ["reddit.com", "x.com", "youtube.com/shorts"])
@@ -178,6 +201,72 @@ import Testing
         var c = DaemonController(state: DaemonState(configuration: Configuration(blocks: [block])),
                                  engine: LockEngine(clock: warsaw))
         #expect(c.handle(.saveBlock(d.block!), at: local(2026, 12, 1, 18, 0)) == .done("saved Weekend"))
+    }
+
+    /// Draft → segment is the identity for every segment shape when the row isn't touched.
+    @Test func untouchedSegmentsRoundTrip() {
+        var shapes: [Segment] = []
+        for day in 0..<7 {
+            for from in [0, 1, 9 * 60 + 30, 18 * 60, 23 * 60 + 59] {
+                let start = day * minutesPerDay + from
+                let toMidnights = (1...7).map { $0 * minutesPerDay - from }.filter { $0 <= minutesPerWeek }
+                for length in [1, 30, 8 * 60, minutesPerDay - 1, minutesPerDay, minutesPerDay + 1, 2 * minutesPerDay + 360,
+                               3240, minutesPerWeek - 1, minutesPerWeek] + toMidnights {
+                    shapes.append(Segment(start: start, end: (start + length) % minutesPerWeek,
+                                          breakRule: length % 2 == 0 ? .none : .allowance(minutes: 7, reset: .segment)))
+                }
+            }
+        }
+        for s in shapes {
+            let block = Block(name: "S", mode: .scheduled, segments: [s])
+            let draft = BlockDraft(block)
+            #expect(draft.block?.segments == [s], "\(s) → \(draft.segments[0])")
+        }
+    }
+
+    /// Friday 18:00 to Monday 00:00 shows as Friday 18:00 to Sunday 24:00 and survives a rename.
+    @Test func multiDaySegmentEndingAtMidnightSurvivesAnEdit() {
+        let weekend = Segment(start: 6840, end: 0)
+        let block = Block(name: "Weekend", mode: .scheduled, segments: [weekend], lock: .delay(minutes: 5))
+        var d = BlockDraft(block)
+        #expect(d.segments[0].day == 4)
+        #expect(d.segments[0].endsAfterDays == 2)
+        #expect([d.segments[0].from, d.segments[0].to] == ["18:00", "24:00"])
+        d.name = "Weekend off"
+        #expect(d.block?.segments == [weekend])
+        // A locked daemon sees no loosening in a rename.
+        var c = DaemonController(state: DaemonState(configuration: Configuration(blocks: [block])),
+                                 engine: LockEngine(clock: warsaw))
+        #expect(c.handle(.saveBlock(d.block!), at: local(2026, 12, 1, 18, 0)) == .done("saved Weekend off"))
+        // Editing its times keeps the end-day offset: Friday 20:00 to Sunday 24:00.
+        d.segments[0].from = "20:00"
+        #expect(d.block?.segments == [Segment(start: 4 * minutesPerDay + 20 * 60, end: 0)])
+        // Moving the start day moves the end with it: Saturday 20:00 to Monday 24:00.
+        d.segments[0].day = 5
+        #expect(d.block?.segments == [Segment(start: 5 * minutesPerDay + 20 * 60, end: minutesPerDay)])
+    }
+
+    @Test func endDayOffsets() {
+        func built(_ row: SegmentDraft) -> [Segment]? {
+            var d = BlockDraft()
+            d.name = "S"
+            d.mode = .scheduled
+            d.segments = [row]
+            return d.block?.segments
+        }
+        #expect(built(SegmentDraft(day: 0, from: "22:00", to: "06:00")) == [Segment(start: 1320, end: 1440 + 360)])
+        #expect(built(SegmentDraft(day: 0, from: "22:00", to: "06:00", endsAfterDays: 1)) == [Segment(start: 1320, end: 1440 + 360)])
+        #expect(built(SegmentDraft(day: 6, from: "18:00", to: "08:00", endsAfterDays: 3)) == [Segment(start: 6 * 1440 + 1080, end: 2 * 1440 + 480)])
+        #expect(built(SegmentDraft(day: 2, from: "09:00", to: "09:00", endsAfterDays: 7)) == [Segment(start: 2 * 1440 + 540, end: 2 * 1440 + 540)])
+        var d = BlockDraft()
+        d.name = "S"
+        d.mode = .scheduled
+        d.segments = [SegmentDraft(day: 2, from: "09:00", to: "10:00", endsAfterDays: 7)]
+        #expect(d.problems == ["segment 1 is longer than a week"])
+        d.segments = [SegmentDraft(day: 2, from: "24:00", to: "10:00")]
+        #expect(d.problems == ["segment 1: start must be before 24:00"])
+        d.segments = [SegmentDraft(day: 2, from: "08:00", to: "10:00", endsAfterDays: -1)]
+        #expect(d.problems == ["segment 1: the end day must be 0 to 7 days after the start"])
     }
 
     @Test func formProblems() {

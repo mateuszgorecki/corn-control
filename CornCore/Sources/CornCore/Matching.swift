@@ -58,7 +58,7 @@ extension WebRule {
         let hostMatches: Bool
         if p.host.contains("*") {
             hostMatches = glob(p.host, url.host) || glob("*." + p.host, url.host)
-            if p.path == nil, p.host.hasSuffix("*"), glob(p.host, url.full) { return true }
+            if isURLWide, glob(p.host, url.full) { return true }
         } else {
             hostMatches = url.host == p.host || url.host.hasSuffix("." + p.host)
         }
@@ -66,6 +66,13 @@ extension WebRule {
         guard let path = p.path else { return true }
         if path.hasSuffix("/") || path.hasSuffix("*") { return glob(path + "*", url.rest) }
         return glob(path, url.rest) || glob(path + "/*", url.rest) || glob(path + "?*", url.rest)
+    }
+
+    /// Whether the pattern is a wildcard over the whole URL (`*item=42*`): no path, a starred host ending in `*`.
+    /// Such a pattern is matched against host plus percent-decoded path and query, so it isn't a domain.
+    public var isURLWide: Bool {
+        let p = parts
+        return p.path == nil && p.host.contains("*") && p.host.hasSuffix("*")
     }
 
     public func matches(_ urlString: String) -> Bool {
