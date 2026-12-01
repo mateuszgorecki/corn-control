@@ -25,7 +25,7 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
     listener.resume()
     let ticker = Ticker(queue: service.queue) { reason in service.tick(reason: reason) }
     ticker.start()
-    let watch = ProcessWatch(queue: service.queue, protected: .current(onlyUID: onlyUID)) { service.policy() }
+    let watch = ProcessWatch(queue: service.queue, backstop: .current(onlyUID: onlyUID)) { service.policy() }
     watch.start()
     say("corn-controld serving \(endpoint.serviceName), store \(store.directory.path)")
     withExtendedLifetime((listener, ticker, watch)) { dispatchMain() }

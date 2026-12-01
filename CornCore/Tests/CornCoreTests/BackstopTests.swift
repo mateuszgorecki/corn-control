@@ -4,8 +4,8 @@ import Testing
 
 @Suite struct BackstopTests {
     let user: UInt32 = 501
-    let ours = ProtectedProcesses(ownPID: 400, ownPath: "/Applications/CornControl.app/Contents/MacOS/corn-controld",
-                                  bundleIDPrefix: "pl.example.corn")
+    let ours = ProtectedProcesses(ownPID: 400,
+                                  ownPaths: ProtectedProcesses.ownPaths(daemon: "/Applications/CornControl.app/Contents/MacOS/corn-controld"))
     let bundleIDs = [
         "/System/Applications/Calculator.app": "com.example.calculator",
         "/Applications/Game.app": "com.example.game",
@@ -82,29 +82,62 @@ import Testing
             #expect(ProtectedProcesses.isSystem(p), "\(p.path) uid \(p.uid)")
             #expect(backstop.block(for: p, policy: everything, bundleID: bundleID) == nil, "\(p.path)")
         }
+        // System folder names elsewhere are not the system's: a home folder can't claim them.
+        for path in ["/Users/someone/System/Library/Game.app/Contents/MacOS/Game",
+                     "/Users/someone/System/iOSSupport/Game.app/Contents/MacOS/Game",
+                     "/Applications/x/usr/bin/game", "/System/Volumes/Data/Users/someone/Game.app/Contents/MacOS/Game",
+                     "/System/Library/../../Users/someone/Game.app/Contents/MacOS/Game"] {
+            #expect(!ProtectedProcesses.isSystem(entry(31, path)), "\(path)")
+            #expect(backstop.block(for: entry(31, path), policy: everything, bundleID: bundleID)?.name == "All", "\(path)")
+        }
+        // A setuid-root executable started by the user runs as root: never closed.
+        let setuid = ProcessEntry(pid: 32, uid: 501, euid: 0, path: "/opt/tools/bin/helper")
+        #expect(ProtectedProcesses.isSystem(setuid))
+        #expect(backstop.block(for: setuid, policy: everything, bundleID: bundleID) == nil)
+        #expect(ProtectedProcesses.isSystem(ProcessEntry(pid: 33, uid: 0, euid: 501, path: "/opt/tools/bin/helper")))
         // Apps the system ships outside its own folders can be blocked.
         #expect(!ProtectedProcesses.isSystem(entry(30, calculator)))
         #expect(backstop.block(for: entry(30, calculator), policy: everything, bundleID: bundleID)?.name == "All")
     }
 
-    @Test func neverClosesTheDaemonTheAgentOrTheApp() {
-        let backstop = ProcessBackstop(protected: ours)
-        let everything = policy([Block(name: "All", apps: [.folder(path: "/")]),
-                                 Block(name: "Ours", apps: [.bundle(id: "pl.example.corn.agent", path: ""),
-                                                            .bundle(id: "pl.example.corn", path: "")])])
+    @Test func neverClosesTheDaemonTheAgentTheAppOrCornctl() {
+        let everything = policy([Block(name: "All", apps: [.folder(path: "/")])])
         let own = [
             entry(400, "/somewhere/else/corn-controld"),  // own pid
             entry(401, "/Applications/CornControl.app/Contents/MacOS/corn-controld"),  // own path, another pid
             entry(402, "/Applications/CornControl.app/Contents/MacOS/CornControl"),
             entry(403, "/Applications/CornControl.app/Contents/Library/LoginItems/CornControlAgent.app/Contents/MacOS/CornControlAgent"),
-            entry(404, "/Users/someone/Build/CornControlAgent.app/Contents/MacOS/CornControlAgent"),  // a dev agent
+            entry(404, "/Applications/CornControl.app/Contents/MacOS/cornctl"),
+            entry(405, "/Applications/CornControl.app/Contents/Helpers/cornctl"),
         ]
+        let backstop = ProcessBackstop(protected: ours)
         for p in own {
             #expect(backstop.block(for: p, policy: everything, bundleID: bundleID) == nil, "\(p.path)")
         }
-        // An unrelated ID that only starts with the same letters is not ours.
-        #expect(!ours.isOwn(bundleID: "pl.example.cornfield"))
-        #expect(ours.isOwn(bundleID: "PL.example.corn.Agent"))
+        // A dev daemon protects the app built next to it.
+        let dev = ProtectedProcesses.ownPaths(daemon: "/Users/someone/Build/Debug/corn-controld")
+        #expect(dev.contains("/Users/someone/Build/Debug/CornControl.app/Contents/Library/LoginItems/CornControlAgent.app/Contents/MacOS/CornControlAgent"))
+        // Code signed by our team: protected wherever it lives, checked only for processes a rule catches.
+        let signed = ProcessBackstop(protected: ours, signedByUs: { $0.pid == 406 })
+        #expect(signed.block(for: entry(406, "/Users/someone/Tools/cornctl"), policy: everything, bundleID: bundleID) == nil)
+        #expect(signed.block(for: entry(407, "/Users/someone/Tools/cornctl"), policy: everything, bundleID: bundleID)?.name == "All")
+    }
+
+    /// A wrapper bundle whose `Info.plist` claims our bundle ID protects nothing: neither the blocked app
+    /// inside it nor a copy of our agent outside our install.
+    @Test func aBundleClaimingOurIDIsNotProtected() {
+        let ids = [
+            "/Users/someone/Wrapper.app": "pl.mateusz.corncontrol",
+            "/Users/someone/Wrapper.app/Contents/Game.app": "com.example.game",
+            "/Users/someone/Fake.app": "pl.mateusz.corncontrol.agent",
+        ]
+        let backstop = ProcessBackstop(protected: ours)
+        let game = policy([Block(name: "Games", apps: [.bundle(id: "com.example.game", path: "")])])
+        let wrapped = entry(30, "/Users/someone/Wrapper.app/Contents/Game.app/Contents/MacOS/Game")
+        #expect(backstop.block(for: wrapped, policy: game, bundleID: { ids[$0] })?.name == "Games")
+        let folder = policy([Block(name: "Home", apps: [.folder(path: "/Users/someone")])])
+        #expect(backstop.block(for: entry(31, "/Users/someone/Fake.app/Contents/MacOS/CornControlAgent"),
+                               policy: folder, bundleID: { ids[$0] })?.name == "Home")
     }
 
     @Test func devDaemonClosesOnlyItsUsersProcesses() {
@@ -122,26 +155,48 @@ import Testing
         var backstop = ProcessBackstop(protected: ours, grace: 3)
         let calc = policy([Block(name: "Calc", apps: [.bundle(id: "com.example.calculator", path: "")])])
         let t0 = local(2026, 12, 1, 10, 0)
-        let procs = [entry(10, calculator), entry(11, "/Applications/Notes.app/Contents/MacOS/Notes")]
-        #expect(backstop.step(processes: procs, policy: calc, bundleID: bundleID, at: t0)
-            == [.terminate(pid: 10, path: calculator, block: "Calc")])
+        let first = ProcessEntry(pid: 10, uid: user, started: 1000, path: calculator)
+        let procs = [first, entry(11, "/Applications/Notes.app/Contents/MacOS/Notes")]
+        #expect(backstop.step(processes: procs, policy: calc, bundleID: bundleID, at: t0) == [.terminate(first, block: "Calc")])
         #expect(backstop.step(processes: procs, policy: calc, bundleID: bundleID, at: t0 + 2).isEmpty)
-        #expect(backstop.step(processes: procs, policy: calc, bundleID: bundleID, at: t0 + 3)
-            == [.kill(pid: 10, path: calculator, block: "Calc")])
+        #expect(backstop.step(processes: procs, policy: calc, bundleID: bundleID, at: t0 + 3) == [.kill(first, block: "Calc")])
         #expect(backstop.step(processes: procs, policy: calc, bundleID: bundleID, at: t0 + 4).isEmpty)
-        #expect(backstop.step(processes: procs, policy: calc, bundleID: bundleID, at: t0 + 6)
-            == [.kill(pid: 10, path: calculator, block: "Calc")])
-        // Gone, then relaunched with the same pid: a new process, asked politely first.
-        #expect(backstop.step(processes: [], policy: calc, bundleID: bundleID, at: t0 + 7).isEmpty)
-        #expect(backstop.step(processes: procs, policy: calc, bundleID: bundleID, at: t0 + 8)
-            == [.terminate(pid: 10, path: calculator, block: "Calc")])
-        // A reused pid with another executable is another process too.
-        let reused = ProcessEntry(pid: 10, uid: user, path: "/System/Applications/Calculator.app/Contents/MacOS/Other")
-        #expect(backstop.step(processes: [reused], policy: calc, bundleID: bundleID, at: t0 + 9)
-            == [.terminate(pid: 10, path: reused.path, block: "Calc")])
+        #expect(backstop.step(processes: procs, policy: calc, bundleID: bundleID, at: t0 + 6) == [.kill(first, block: "Calc")])
+        // Gone, then relaunched: same pid and path, later start, so a new process asked politely first.
+        let relaunched = ProcessEntry(pid: 10, uid: user, started: 9000, path: calculator)
+        #expect(backstop.step(processes: [relaunched], policy: calc, bundleID: bundleID, at: t0 + 7)
+            == [.terminate(relaunched, block: "Calc")])
+        // The same start with another executable (an `exec`) is another process too.
+        let execed = ProcessEntry(pid: 10, uid: user, started: 9000, path: "/System/Applications/Calculator.app/Contents/MacOS/Other")
+        #expect(backstop.step(processes: [execed], policy: calc, bundleID: bundleID, at: t0 + 8) == [.terminate(execed, block: "Calc")])
         // A clock that went back doesn't postpone the SIGKILL.
-        #expect(backstop.step(processes: [reused], policy: calc, bundleID: bundleID, at: t0 - 60)
-            == [.kill(pid: 10, path: reused.path, block: "Calc")])
+        #expect(backstop.step(processes: [execed], policy: calc, bundleID: bundleID, at: t0 - 60) == [.kill(execed, block: "Calc")])
+    }
+
+    /// Right before a signal the daemon reads the pid again; the action goes out only to the same process,
+    /// still blocked and not protected.
+    @Test func confirmsAgainstTheProcessAsItIsNow() {
+        var backstop = ProcessBackstop(protected: ours)
+        let calc = policy([Block(name: "Calc", apps: [.bundle(id: "com.example.calculator", path: "")])])
+        let p = ProcessEntry(pid: 10, uid: user, started: 1000, path: calculator)
+        let action = backstop.step(processes: [p], policy: calc, bundleID: bundleID, at: local(2026, 12, 1, 10, 0))[0]
+        #expect(backstop.confirm(action, current: p, policy: calc, bundleID: bundleID))
+        // Gone.
+        #expect(!backstop.confirm(action, current: nil, policy: calc, bundleID: bundleID))
+        // The pid now belongs to another process.
+        var reused = p
+        reused.started = 2000
+        #expect(!backstop.confirm(action, current: reused, policy: calc, bundleID: bundleID))
+        // It exec'd a protected system executable.
+        var execed = p
+        execed.path = "/bin/sleep"
+        #expect(!backstop.confirm(action, current: execed, policy: calc, bundleID: bundleID))
+        // It gained root through setuid.
+        var root = p
+        root.euid = 0
+        #expect(!backstop.confirm(action, current: root, policy: calc, bundleID: bundleID))
+        // The block went away in between.
+        #expect(!backstop.confirm(action, current: p, policy: policy([]), bundleID: bundleID))
     }
 
     @Test func forgetsAProcessThatIsNoLongerBlocked() {
@@ -154,7 +209,7 @@ import Testing
         #expect(backstop.step(processes: procs, policy: policy([block]), bundleID: bundleID, at: t0).count == 1)
         #expect(backstop.step(processes: procs, policy: policy([disabled]), bundleID: bundleID, at: t0 + 5).isEmpty)
         #expect(backstop.step(processes: procs, policy: policy([block]), bundleID: bundleID, at: t0 + 6)
-            == [.terminate(pid: 10, path: calculator, block: "Calc")])
+            == [.terminate(entry(10, calculator), block: "Calc")])
     }
 
     /// The backstop follows the daemon's policy: an allowance with time left keeps the app open, the same
@@ -171,7 +226,60 @@ import Testing
         #expect(backstop.step(processes: procs, policy: controller.policy(at: early), bundleID: bundleID, at: early).isEmpty)
         let late = start + Metering.silenceLimit + 1
         #expect(backstop.step(processes: procs, policy: controller.policy(at: late), bundleID: bundleID, at: late)
-            == [.terminate(pid: 10, path: calculator, block: "Calc")])
+            == [.terminate(entry(10, calculator), block: "Calc")])
+    }
+
+    // MARK: Bundle IDs
+
+    func writePlist(_ bundle: URL, id: String, padding: Int = 0) throws {
+        let dir = bundle.appendingPathComponent("Contents")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var plist: [String: Any] = ["CFBundleIdentifier": id]
+        if padding > 0 { plist["Padding"] = String(repeating: "x", count: padding) }
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: dir.appendingPathComponent("Info.plist"))
+    }
+
+    /// A bundle replaced at the same path (an allowed app swapped for a blocked one) is read again.
+    @Test func bundleIDsAreReadAgainWhenTheBundleIsReplaced() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("backstop-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = root.appendingPathComponent("Utility.app")
+        try writePlist(app, id: "com.example.utility")
+        var reader = BundleIDReader()
+        #expect(reader.bundleID(of: app.path) == "com.example.utility")
+        #expect(reader.bundleID(of: app.path) == "com.example.utility")
+        // Replace the whole bundle, the same size and possibly the same second.
+        let staged = root.appendingPathComponent("staged.app")
+        try writePlist(staged, id: "com.example.blocked")
+        try FileManager.default.removeItem(at: app)
+        try FileManager.default.moveItem(at: staged, to: app)
+        #expect(reader.bundleID(of: app.path) == "com.example.blocked")
+        try FileManager.default.removeItem(at: app)
+        #expect(reader.bundleID(of: app.path) == nil)
+    }
+
+    /// The root daemon reads user-writable `Info.plist` files: only regular files, no symlinks, capped size.
+    @Test func bundleIDsComeOnlyFromSmallRegularFiles() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("backstop-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        var reader = BundleIDReader()
+        let big = root.appendingPathComponent("Big.app")
+        try writePlist(big, id: "com.example.big", padding: BundleIDReader.maxSize)
+        #expect(reader.bundleID(of: big.path) == nil)
+        let small = root.appendingPathComponent("Small.app")
+        try writePlist(small, id: "com.example.small", padding: 1000)
+        #expect(reader.bundleID(of: small.path) == "com.example.small")
+        let linked = root.appendingPathComponent("Linked.app/Contents")
+        try FileManager.default.createDirectory(at: linked, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: linked.appendingPathComponent("Info.plist"),
+                                                   withDestinationURL: small.appendingPathComponent("Contents/Info.plist"))
+        #expect(reader.bundleID(of: root.appendingPathComponent("Linked.app").path) == nil)
+        let fifo = root.appendingPathComponent("Fifo.app/Contents")
+        try FileManager.default.createDirectory(at: fifo, withIntermediateDirectories: true)
+        #expect(mkfifo(fifo.appendingPathComponent("Info.plist").path, 0o600) == 0)
+        #expect(reader.bundleID(of: root.appendingPathComponent("Fifo.app").path) == nil)  // and doesn't hang
+        #expect(reader.bundleID(of: root.appendingPathComponent("Missing.app").path) == nil)
     }
 
     @Test func listsProcessesOnlyWhenABlockingBlockHasAppRules() {
