@@ -3,8 +3,13 @@ import Foundation
 
 /// The real system calls behind the resolver (root): launchctl, pfctl, networksetup, dig, chflags and the
 /// dnscrypt-proxy download. Every call blocks, so it runs on the resolver guard's own queue.
-final class SystemResolver: ResolverSystem, @unchecked Sendable {
+final class SystemResolver: ResolverSystem, PolicySystem, @unchecked Sendable {
     let flags: any FileFlags = SystemFileFlags()
+
+    func reloadPreferences() {
+        // cfprefsd caches preference files; once it's gone (launchd restarts it) the new policies are read.
+        _ = run("/usr/bin/killall", "cfprefsd", errors: false)
+    }
 
     func scriptInstall() -> String? {
         ScriptInstall.evidence(fileExists: { FileManager.default.fileExists(atPath: $0) },
