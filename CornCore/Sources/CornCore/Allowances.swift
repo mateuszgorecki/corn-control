@@ -1,12 +1,13 @@
 import Foundation
 
-/// Seconds of use the agent counted per block since its previous report.
+/// Seconds of use the agent counted per allowance period since its previous report. Each second is keyed
+/// by the period it was used in, so use reported just after a period boundary is charged to the old period.
 public struct UsageReport: Codable, Hashable, Sendable {
-    public var seconds: [UUID: TimeInterval]
+    public var seconds: [AllowancePeriod: TimeInterval]
     /// The agent's clock when it made the report.
     public var at: Date
 
-    public init(seconds: [UUID: TimeInterval], at: Date) {
+    public init(seconds: [AllowancePeriod: TimeInterval], at: Date) {
         self.seconds = seconds
         self.at = at
     }
@@ -16,7 +17,9 @@ public struct UsageReport: Codable, Hashable, Sendable {
 public enum Metering {
     /// Without a report for this long, every allowance counts as used up (fail closed).
     public static let silenceLimit: TimeInterval = 60
-    /// A report made later than this past the daemon's clock is ignored.
+    /// A report made later than this past the daemon's clock is ignored. Also the slack before the previous
+    /// report within which a period may have ended and still take time (the agent takes its seconds a moment
+    /// before the daemon records them).
     public static let futureTolerance: TimeInterval = 2
     /// Ledger entries older than this are dropped (a week period plus a DST hour, with room to spare).
     public static let retention: TimeInterval = 8 * 24 * 3600
@@ -27,31 +30,35 @@ public enum Metering {
 }
 
 extension UsageLedger {
-    /// The seconds a report adds to each block's current period, after the daemon's checks: a report from the
-    /// future is ignored, negative or non-finite entries are ignored, and no block gets more than `cap`
-    /// (the wall-clock time since the last report). Only blocks counting an allowance at `now` take time,
-    /// and no period goes past its allowance.
-    public mutating func record(_ report: UsageReport, cap: TimeInterval, policy: EffectivePolicy) -> Bool {
-        guard report.at <= policy.at.addingTimeInterval(Metering.futureTolerance), cap > 0 else { return false }
+    /// Adds a report to the periods it names, after the daemon's checks: a report from the future is ignored,
+    /// negative or non-finite entries are ignored, a period counts only if it is an allowance period its block
+    /// was in at some moment since `since` (the previous report), no block gets more than the wall-clock time
+    /// since then in total, and no period goes past its allowance. Returns whether the ledger changed.
+    public mutating func record(_ report: UsageReport, since: Date, at now: Date, configuration: Configuration,
+                                clock: WeekClock) -> Bool {
+        let cap = now.timeIntervalSince(since)
+        guard report.at <= now.addingTimeInterval(Metering.futureTolerance), cap > 0 else { return false }
+        let blocks = [UUID: Block](configuration.blocks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var left: [UUID: TimeInterval] = [:]
         var changed = false
-        for a in policy.active {
-            guard case let .metering(period, remaining) = a.state,
-                  let seconds = report.seconds[a.block.id], seconds.isFinite, seconds > 0
+        let entries = report.seconds.sorted { ($0.key.start, $0.key.reset.rawValue) < ($1.key.start, $1.key.reset.rawValue) }
+        for (period, seconds) in entries {
+            guard seconds.isFinite, seconds > 0, let block = blocks[period.blockID],
+                  let minutes = block.allowanceMinutes(of: period, from: since.addingTimeInterval(-Metering.futureTolerance),
+                                                       to: now, clock: clock)
             else { continue }
-            self[period, default: 0] += Swift.min(seconds, cap, remaining)
+            let add = Swift.min(seconds, left[block.id] ?? cap, TimeInterval(minutes * 60) - self[period, default: 0])
+            guard add > 0 else { continue }
+            self[period, default: 0] += add
+            left[block.id] = (left[block.id] ?? cap) - add
             changed = true
         }
         return changed
     }
 
-    /// The ledger with `pending` seconds (not yet reported) added to each block's current period at `date`.
-    public func adding(_ pending: [UUID: TimeInterval], configuration: Configuration, at date: Date, clock: WeekClock) -> UsageLedger {
-        var out = self
-        for block in configuration.blocks {
-            guard let seconds = pending[block.id], seconds > 0, let (period, _) = block.allowancePeriod(at: date, clock: clock) else { continue }
-            out[period, default: 0] += seconds
-        }
-        return out
+    /// The ledger with `pending` seconds (not yet reported) added to the periods they were counted in.
+    public func adding(_ pending: [AllowancePeriod: TimeInterval]) -> UsageLedger {
+        merging(pending.filter { $0.value > 0 }, uniquingKeysWith: +)
     }
 
     /// Drops periods that started more than `Metering.retention` ago. Entries of a deleted block stay until
@@ -145,11 +152,32 @@ extension Block {
     }
 }
 
+extension Block {
+    /// The allowance minutes of `period` if this block was in it at some moment between `start` and `now`
+    /// (both ends included). Schedules change only on whole minutes, so the moments checked are the ends
+    /// and the minute boundaries between them (at most a dozen).
+    func allowanceMinutes(of period: AllowancePeriod, from start: Date, to now: Date, clock: WeekClock) -> Int? {
+        let first = Swift.max(period.start, start)
+        guard period.blockID == id, first <= now else { return nil }
+        var moments = [first, now]
+        var minute = (first.timeIntervalSinceReferenceDate / 60).rounded(.up) * 60
+        while minute < now.timeIntervalSinceReferenceDate, moments.count < 12 {
+            moments.append(Date(timeIntervalSinceReferenceDate: minute))
+            minute += 60
+        }
+        for moment in moments {
+            if let (p, minutes) = allowancePeriod(at: moment, clock: clock), p == period { return minutes }
+        }
+        return nil
+    }
+}
+
 /// Counts use in the agent: one tick per second adds the elapsed time to every block counting an allowance
 /// whose rules catch the frontmost app or the active tab of the frontmost browser, while the user is active.
+/// The time goes to the allowance period in force at the tick, so a later report charges the right one.
 public struct UsageMeter: Sendable {
-    /// Seconds counted per block since the last `take()`.
-    public private(set) var pending: [UUID: TimeInterval] = [:]
+    /// Seconds counted per allowance period since the last `take()`.
+    public private(set) var pending: [AllowancePeriod: TimeInterval] = [:]
 
     public init() {}
 
@@ -162,25 +190,28 @@ public struct UsageMeter: Sendable {
                               tabUnreadable: Bool = false, policy: EffectivePolicy) -> Set<UUID> {
         guard elapsed > 0, idle < Metering.idleLimit else { return [] }
         let seconds = min(elapsed, Metering.maxTick)
-        var hit: Set<UUID> = []
-        for a in app.map(policy.blocks(catching:)) ?? [] where !a.isBlocking { hit.insert(a.block.id) }
+        var hit: [ActiveBlock] = app.map(policy.blocks(catching:)) ?? []
         if tabUnreadable {
-            for a in policy.active where !a.isBlocking && a.block.web.contains(where: \.isWebRule) { hit.insert(a.block.id) }
+            hit += policy.active.filter { $0.block.web.contains(where: \.isWebRule) }
         } else {
-            for a in url.map(policy.blocks(catching:)) ?? [] where !a.isBlocking { hit.insert(a.block.id) }
+            hit += url.map(policy.blocks(catching:)) ?? []
         }
-        for id in hit { pending[id, default: 0] += seconds }
-        return hit
+        var counted: Set<UUID> = []
+        for a in hit {
+            guard case let .metering(period, _) = a.state, counted.insert(a.block.id).inserted else { continue }
+            pending[period, default: 0] += seconds
+        }
+        return counted
     }
 
     /// Hands the pending seconds over for a report.
-    public mutating func take() -> [UUID: TimeInterval] {
+    public mutating func take() -> [AllowancePeriod: TimeInterval] {
         defer { pending = [:] }
         return pending
     }
 
     /// Puts back seconds whose report didn't reach the daemon.
-    public mutating func restore(_ seconds: [UUID: TimeInterval]) {
-        for (id, s) in seconds { pending[id, default: 0] += s }
+    public mutating func restore(_ seconds: [AllowancePeriod: TimeInterval]) {
+        for (period, s) in seconds { pending[period, default: 0] += s }
     }
 }

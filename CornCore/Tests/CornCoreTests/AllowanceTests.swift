@@ -18,8 +18,13 @@ import Testing
                          lastUsageReport: reported ?? t0)
     }
 
-    func report(_ seconds: [UUID: TimeInterval], at date: Date) -> DaemonRequest {
+    func report(_ seconds: [AllowancePeriod: TimeInterval], at date: Date) -> DaemonRequest {
         .reportUsage(UsageReport(seconds: seconds, at: date))
+    }
+
+    /// The period of an `evening()` block on Tuesday 1 December.
+    func tonight(_ b: Block) -> AllowancePeriod {
+        AllowancePeriod(blockID: b.id, reset: .segment, start: local(2026, 12, 1, 17, 0))
     }
 
     // MARK: Ledger arithmetic and caps
@@ -30,22 +35,22 @@ import Testing
         var c = controller([video, other])
         let period = AllowancePeriod(blockID: video.id, reset: .segment, start: local(2026, 12, 1, 17, 0))
 
-        guard case .snapshot = c.handle(report([video.id: 5, other.id: 5], at: t0 + 5), at: t0 + 5) else {
+        guard case .snapshot = c.handle(report([tonight(video): 5, AllowancePeriod(blockID: other.id, reset: .day, start: local(2026, 12, 1, 0, 0)): 5], at: t0 + 5), at: t0 + 5) else {
             Issue.record("a report is answered with a snapshot"); return
         }
         #expect(c.state.usage == [period: 5])  // a block without an allowance takes nothing
         // Claims more than the 3 s since the last report: capped.
-        _ = c.handle(report([video.id: 30], at: t0 + 8), at: t0 + 8)
+        _ = c.handle(report([tonight(video): 30], at: t0 + 8), at: t0 + 8)
         #expect(c.state.usage[period] == 8)
         // Negative, non-finite and future reports change nothing.
-        _ = c.handle(report([video.id: -20], at: t0 + 13), at: t0 + 13)
-        _ = c.handle(report([video.id: .infinity], at: t0 + 18), at: t0 + 18)
-        _ = c.handle(report([video.id: 5], at: t0 + 3600), at: t0 + 23)
-        _ = c.handle(report([video.id: .nan], at: t0 + 28), at: t0 + 28)
+        _ = c.handle(report([tonight(video): -20], at: t0 + 13), at: t0 + 13)
+        _ = c.handle(report([tonight(video): .infinity], at: t0 + 18), at: t0 + 18)
+        _ = c.handle(report([tonight(video): 5], at: t0 + 3600), at: t0 + 23)
+        _ = c.handle(report([tonight(video): .nan], at: t0 + 28), at: t0 + 28)
         #expect(c.state.usage[period] == 8)
         #expect(c.lastUsageReport == t0 + 28)
         // A clock that went back caps the next report to nothing.
-        _ = c.handle(report([video.id: 5], at: t0 + 20), at: t0 + 20)
+        _ = c.handle(report([tonight(video): 5], at: t0 + 20), at: t0 + 20)
         #expect(c.state.usage[period] == 8)
     }
 
@@ -54,12 +59,12 @@ import Testing
         let period = AllowancePeriod(blockID: video.id, reset: .segment, start: local(2026, 12, 1, 17, 0))
         #expect(controller([video], usage: [period: 299.5]).status(at: t0).blocks[0].activity == .allowanceUsedUp)
         var c = controller([video], usage: [period: 295])
-        _ = c.handle(report([video.id: 10], at: t0 + 10), at: t0 + 10)
+        _ = c.handle(report([tonight(video): 10], at: t0 + 10), at: t0 + 10)
         #expect(c.state.usage[period] == 300)
         #expect(c.status(at: t0 + 10).blocks[0].activity == .allowanceUsedUp)
         #expect(c.policy(at: t0 + 10).isBlocked(url: "https://video.example/"))
         // Used up: further reports add nothing.
-        _ = c.handle(report([video.id: 10], at: t0 + 20), at: t0 + 20)
+        _ = c.handle(report([tonight(video): 10], at: t0 + 20), at: t0 + 20)
         #expect(c.state.usage[period] == 300)
     }
 
@@ -70,7 +75,7 @@ import Testing
         var saves = 0
         let heartbeat = c.handle(report([:], at: t0 + 5), at: t0 + 5, rng: &rng) { _ in saves += 1 }
         #expect(!heartbeat.changed && saves == 0)
-        let used = c.handle(report([video.id: 5], at: t0 + 10), at: t0 + 10, rng: &rng) { _ in saves += 1 }
+        let used = c.handle(report([tonight(video): 5], at: t0 + 10), at: t0 + 10, rng: &rng) { _ in saves += 1 }
         #expect(used.changed && saves == 1)
     }
 
@@ -118,6 +123,62 @@ import Testing
         #expect(remaining(night(.day), usage: [dayPeriod: 300], at: after) == 300)
     }
 
+    /// Seconds used before a period boundary and reported after it are charged to the period they were used
+    /// in: at midnight (day reset), at the edge between two segments (segment reset) and at Monday 00:00
+    /// (week reset). The agent's own policy agrees before and after the daemon has them.
+    @Test func reportsCrossingABoundaryChargeThePeriodTheTimeWasUsedIn() throws {
+        let segments = Block(name: "Seg", mode: .scheduled, web: ["x.example"],
+                             segments: [Segment(day: 1, startMinute: 17 * 60, endMinute: 20 * 60, breakRule: .allowance(minutes: 5, reset: .segment)),
+                                        Segment(day: 1, startMinute: 20 * 60, endMinute: 23 * 60, breakRule: .allowance(minutes: 5, reset: .segment))])
+        let cases: [(Block, Date)] = [
+            (Block(name: "Day", web: ["x.example"], continuousBreak: .allowance(minutes: 5, reset: .day)), local(2026, 12, 2, 0, 0)),
+            (segments, local(2026, 12, 1, 20, 0)),
+            (Block(name: "Week", web: ["x.example"], continuousBreak: .allowance(minutes: 5, reset: .week)), local(2026, 12, 7, 0, 0)),
+        ]
+        for (block, boundary) in cases {
+            let old = try #require(block.allowancePeriod(at: boundary - 1, clock: warsaw)).period
+            let new = try #require(block.allowancePeriod(at: boundary, clock: warsaw)).period
+            #expect(old != new, "\(block.name)")
+            var daemon = controller([block], usage: [old: 100], reported: boundary - 3)
+            var account = UsageAccount()
+            account.update(daemon.state)
+            for t in [boundary - 2, boundary - 1, boundary + 1] {
+                let policy = try #require(account.policy(at: t, clock: warsaw))
+                _ = account.tick(elapsed: 1, idle: 0, app: nil, url: "https://x.example/", tabUnreadable: false, policy: policy)
+            }
+            // Before the report: the new period shows only its own second as used.
+            #expect(account.policy(at: boundary + 1, clock: warsaw)?.active.first?.state == .metering(period: new, remaining: 299), "\(block.name)")
+            let seconds = account.takeReport()
+            _ = daemon.handle(report(seconds, at: boundary + 2), at: boundary + 2)
+            #expect(daemon.state.usage == [old: 102, new: 1], "\(block.name)")
+            account.acknowledge(daemon.state)
+            #expect(account.policy(at: boundary + 2, clock: warsaw)?.active.first?.state == .metering(period: new, remaining: 299), "\(block.name)")
+        }
+    }
+
+    /// A report can't charge a period beyond its allowance (the excess isn't moved to the next one), a period
+    /// the block wasn't in since the previous report, or another block's period; all a block's periods
+    /// together take at most the wall-clock time since the previous report.
+    @Test func reportsChargeOnlyPeriodsInTheirWindow() throws {
+        let daily = Block(name: "Day", web: ["x.example"], continuousBreak: .allowance(minutes: 5, reset: .day))
+        let midnight = local(2026, 12, 2, 0, 0)
+        let old = try #require(daily.allowancePeriod(at: midnight - 1, clock: warsaw)).period
+        let new = try #require(daily.allowancePeriod(at: midnight, clock: warsaw)).period
+        let lastWeek = AllowancePeriod(blockID: daily.id, reset: .day, start: local(2026, 11, 24, 0, 0))
+        let stranger = AllowancePeriod(blockID: UUID(), reset: .day, start: midnight)
+
+        var c = controller([daily], usage: [old: 299], reported: midnight - 2)
+        _ = c.handle(report([old: 2, new: 1, lastWeek: 1, stranger: 1], at: midnight + 3), at: midnight + 3)
+        #expect(c.state.usage == [old: 300, new: 1])
+        // The old period is over: once the window has moved past it, it takes nothing more.
+        _ = c.handle(report([old: 1, new: 1], at: midnight + 8), at: midnight + 8)
+        #expect(c.state.usage == [old: 300, new: 2])
+        // Two periods of one block share the cap of 5 s since the previous report.
+        var d = controller([daily], reported: midnight - 2)
+        _ = d.handle(report([old: 4, new: 4], at: midnight + 3), at: midnight + 3)
+        #expect(d.state.usage == [old: 4, new: 1])
+    }
+
     @Test func oldPeriodsArePruned() {
         let video = evening()
         let other = AllowancePeriod(blockID: UUID(), reset: .day, start: local(2026, 12, 1, 0, 0))
@@ -141,7 +202,7 @@ import Testing
         #expect(silent.blocks[0].activity == .allowanceUsedUp && silent.usageReportsMissing)
         #expect(c.policy(at: t0 + 61).isBlocked(url: "https://video.example/"))
         // Reports resume: the allowance is back, and the silence isn't credited as use beyond what was reported.
-        _ = c.handle(report([video.id: 4], at: t0 + 90), at: t0 + 90)
+        _ = c.handle(report([tonight(video): 4], at: t0 + 90), at: t0 + 90)
         #expect(c.status(at: t0 + 90).blocks[0].activity == .metering(remaining: 296))
         // A daemon that never heard from the agent fails closed as well.
         let never = DaemonController(state: DaemonState(configuration: Configuration(blocks: [video])), engine: engine)
@@ -296,10 +357,10 @@ import Testing
         var c = controller([video], reported: t0)
         var rng = SystemRandomNumberGenerator()
         struct DiskFull: Error {}
-        let failed = c.handle(report([video.id: 5], at: t0 + 5), at: t0 + 5, rng: &rng) { _ in throw DiskFull() }
+        let failed = c.handle(report([tonight(video): 5], at: t0 + 5), at: t0 + 5, rng: &rng) { _ in throw DiskFull() }
         guard case .failed = failed.reply else { Issue.record("a failed save is reported to the agent"); return }
         #expect(c.state.usage.isEmpty && c.lastUsageReport == t0 + 5)  // the agent still counts as alive
-        let retried = c.handle(report([video.id: 10], at: t0 + 10), at: t0 + 10, rng: &rng) { _ in }
+        let retried = c.handle(report([tonight(video): 10], at: t0 + 10), at: t0 + 10, rng: &rng) { _ in }
         #expect(retried.changed)
         #expect(c.state.usage[period] == 10)
     }
@@ -365,7 +426,12 @@ import Testing
         #expect(meter.tick(elapsed: 1, idle: 0, app: browser, url: "https://other.example/", policy: policy).isEmpty)
         // Idle still counts nothing.
         #expect(meter.tick(elapsed: 1, idle: 200, app: browser, url: nil, tabUnreadable: true, policy: policy).isEmpty)
-        #expect(meter.pending == [news.id: 1, video.id: 1])
+        #expect(meter.pending == [today(news): 1, today(video): 1])
+    }
+
+    /// The day period of a continuous block with a day allowance on Tuesday 1 December.
+    func today(_ b: Block) -> AllowancePeriod {
+        AllowancePeriod(blockID: b.id, reset: .day, start: local(2026, 12, 1, 0, 0))
     }
 
     @Test func meterCountsWhatIsInFrontWhileTheUserIsActive() {
@@ -383,16 +449,16 @@ import Testing
         // Idle: nothing counts. A long gap (sleep) counts as one capped tick.
         #expect(meter.tick(elapsed: 1, idle: 180, app: browserApp, url: "https://news.example/a", policy: policy).isEmpty)
         meter.tick(elapsed: 600, idle: 0, app: AppIdentity(bundleID: "com.example.calc", path: "/Applications/Calc.app"), url: nil, policy: policy)
-        #expect(meter.pending == [news.id: 1, browser.id: 2, calc.id: Metering.maxTick])
+        #expect(meter.pending == [today(news): 1, today(browser): 2, today(calc): Metering.maxTick])
 
         let taken = meter.take()
         #expect(meter.pending.isEmpty)
         meter.restore(taken)
-        meter.restore([news.id: 1])
-        #expect(meter.pending[news.id] == 2)
+        meter.restore([today(news): 1])
+        #expect(meter.pending[today(news)] == 2)
 
         // Pending seconds count in the agent's own policy before the daemon has them.
-        let ledger = UsageLedger().adding([news.id: 600, hard.id: 5], configuration: Configuration(blocks: [news, hard]), at: t0, clock: warsaw)
+        let ledger = UsageLedger().adding([today(news): 600])
         let after = EffectivePolicy(configuration: Configuration(blocks: [news, hard]), at: t0, usage: ledger, clock: warsaw)
         #expect(after.isBlocked(url: "https://news.example/a") && ledger.count == 1)
     }
