@@ -36,6 +36,13 @@ private let settings = ResolverSettings(upstream: "filtering-upstream", bootstra
         #expect(rules.split(separator: "\n").filter { $0.hasPrefix("table <doh>") }.first?.contains("2a07:e340::4 }") == true)
     }
 
+    @Test func anchorReferenceIsFoundByItsExactName() {
+        let rules = "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\nanchor \"corn_controld_test\" all\n"
+        #expect(PFAnchor.isReferenced("corn_controld_test", in: rules))
+        #expect(!PFAnchor.isReferenced("corn_controld", in: rules))
+        #expect(PFAnchor.isReferenced("corn_controld", in: rules + "anchor \"corn_controld\" all\n"))
+    }
+
     @Test func plistRunsTheBinaryWithTheConfig() throws {
         let data = Data(ResolverJob.plist(paths: ResolverPaths(store: store, names: .test)).utf8)
         let plist = try #require(try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])

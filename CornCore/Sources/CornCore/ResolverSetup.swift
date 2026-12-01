@@ -199,6 +199,13 @@ public enum PFAnchor {
     }
 }
 
+extension PFAnchor {
+    /// Whether the main ruleset (`pfctl -s rules` output) references exactly this anchor.
+    public static func isReferenced(_ anchor: String, in rules: String) -> Bool {
+        rules.split(whereSeparator: \.isNewline).contains { $0 == "anchor \"\(anchor)\"" || $0.hasPrefix("anchor \"\(anchor)\" ") }
+    }
+}
+
 /// The launchd job that runs dnscrypt-proxy (a LaunchDaemon the daemon bootstraps itself).
 public enum ResolverJob {
     public static func plist(paths: ResolverPaths) -> String {

@@ -79,7 +79,7 @@ final class SystemResolver: ResolverSystem, @unchecked Sendable {
 
     func anchorLoaded(_ anchor: String) -> Bool {
         let main = run("/sbin/pfctl", "-s", "rules").output
-        guard main.split(whereSeparator: \.isNewline).contains(where: { $0.hasPrefix("anchor \"\(anchor)\"") }) else { return false }
+        guard PFAnchor.isReferenced(anchor, in: main) else { return false }
         guard !run("/sbin/pfctl", "-a", anchor, "-s", "rules").output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         return run("/sbin/pfctl", "-s", "info").output.contains("Status: Enabled")
     }
@@ -88,7 +88,7 @@ final class SystemResolver: ResolverSystem, @unchecked Sendable {
         let check = run("/sbin/pfctl", "-q", "-n", "-a", anchor, "-f", rules.path)
         guard check.status == 0 else { throw SystemError("pf rejected \(rules.path): \(check.output)") }
         let main = run("/sbin/pfctl", "-s", "rules").output
-        if !main.split(whereSeparator: \.isNewline).contains(where: { $0.hasPrefix("anchor \"\(anchor)\"") }) {
+        if !PFAnchor.isReferenced(anchor, in: main) {
             // The main ruleset is reloaded from the unchanged /etc/pf.conf with our anchor appended.
             let conf = (try? String(contentsOfFile: "/etc/pf.conf", encoding: .utf8)) ?? ""
             let r = run("/sbin/pfctl", "-q", "-f", "-", input: conf + "\nanchor \"\(anchor)\"\n")
