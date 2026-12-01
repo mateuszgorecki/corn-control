@@ -29,15 +29,11 @@ final class PolicyFeed: @unchecked Sendable {
 
     func start() { timers.forEach { $0.resume() } }
 
-    /// The policy at `date` from the last known daemon state plus unreported use; `nil` before the first answer.
+    /// The policy at `date` from the last known daemon state plus unreported use, with the configuration it
+    /// was worked out from (`EffectivePolicy.configuration`); `nil` before the first answer.
     func policy(at date: Date) -> EffectivePolicy? {
         let clock = WeekClock.system()
         return lock.withLock { account.policy(at: date, clock: clock) }
-    }
-
-    /// The configuration from the last known daemon state; `nil` before the first answer.
-    func configuration() -> Configuration? {
-        lock.withLock { account.state?.configuration }
     }
 
     /// Counts one meter tick (see `UsageMeter.tick`); returns the blocks counted.

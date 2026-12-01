@@ -20,22 +20,38 @@ public enum NoticeTiming {
     public static let defaultLeadMinutes = 5
     /// A start or end older than this isn't announced any more (the agent wasn't running when it happened).
     public static let staleAfter: TimeInterval = 120
-    /// A notice the system refused is tried again after this long while it still applies.
+    /// A notice the system refused is tried again after this long while it still applies; the wait doubles
+    /// with every further refusal, up to `retryLimit`.
     public static let retryAfter: TimeInterval = 60
+    /// The longest wait between two tries of a refused notice.
+    public static let retryLimit: TimeInterval = 3600
+    /// A notice handed out whose result never came back counts as refused after this long.
+    public static let answerTimeout: TimeInterval = 30
 }
 
-/// Decides which notices are due at a moment, from the configuration and the effective policy (the daemon's
-/// state plus the agent's unreported use). Every event has a stable key. A key counts as posted only once the
-/// notification centre took it (`delivered`); `posted` is kept across agent restarts, so a restart never
-/// repeats a notice. A notice being submitted isn't handed out again, and one the system refused (e.g. while
-/// notifications aren't allowed) is handed out again after `NoticeTiming.retryAfter` while it still applies.
+/// Decides which notices are due at a moment, from the effective policy (the daemon's state plus the agent's
+/// unreported use) and the configuration it was worked out from. Every event has a stable key. A key counts as
+/// posted only once the notification centre took it (`delivered`); `posted` is kept across agent restarts, so
+/// a restart never repeats a notice. A notice being submitted isn't handed out again. One the system refused
+/// (e.g. while notifications aren't allowed) is handed out again while it still applies: after a wait that
+/// doubles with every refusal, or at once when the notification permission changes.
 public struct NoticePlanner: Sendable {
+    /// A key handed out and not posted yet.
+    struct Attempt: Sendable {
+        /// When it may be handed out again (`distantFuture` while in flight).
+        var until: Date
+        /// How often the system refused it.
+        var refusals = 0
+        /// When it was last handed out (set while in flight).
+        var handedOut: Date?
+    }
+
     /// How long before a block starts it is announced, and how much allowance left counts as "a few minutes".
     public var lead: TimeInterval
     /// Keys the notification centre took, with when.
     public private(set) var posted: [String: Date]
-    /// Keys handed out and not posted yet: when they may be handed out again (`distantFuture` while in flight).
-    private var waiting: [String: Date] = [:]
+    /// Keys handed out and not posted yet; a refused key is dropped as soon as it no longer applies.
+    private(set) var attempts: [String: Attempt] = [:]
 
     public init(leadMinutes: Int = NoticeTiming.defaultLeadMinutes, posted: [String: Date] = [:]) {
         lead = TimeInterval(max(leadMinutes, 1) * 60)
@@ -43,37 +59,58 @@ public struct NoticePlanner: Sendable {
     }
 
     /// The notices due at `policy.at` that aren't posted, in flight or waiting for a retry; they count as in
-    /// flight until `delivered` or `refused`.
-    public mutating func due(configuration: Configuration, policy: EffectivePolicy, clock: WeekClock) -> [Notice] {
+    /// flight until `delivered` or `refused`, or until `NoticeTiming.answerTimeout` passes without either.
+    public mutating func due(policy: EffectivePolicy, clock: WeekClock) -> [Notice] {
         let now = policy.at
         posted = posted.filter { now.timeIntervalSince($0.value) <= Metering.retention }
-        let notices = candidates(configuration: configuration, policy: policy, clock: clock) { [posted, waiting] key in
-            posted[key] == nil && (waiting[key].map { $0 <= now } ?? true)
+        // A notice whose result never came back (a lost completion) counts as refused, so it isn't stuck.
+        for (key, a) in attempts where a.until == .distantFuture {
+            if let handedOut = a.handedOut, now.timeIntervalSince(handedOut) >= NoticeTiming.answerTimeout {
+                refused(key, at: handedOut.addingTimeInterval(NoticeTiming.answerTimeout))
+            }
         }
-        let keys = Set(notices.map(\.key))
-        waiting = waiting.filter { $0.value > now || keys.contains($0.key) }
-        for notice in notices { waiting[notice.key] = .distantFuture }
+        let applicable = candidates(policy: policy, clock: clock) { [posted] key in posted[key] == nil }
+        let keys = Set(applicable.map(\.key))
+        attempts = attempts.filter { $0.value.until == .distantFuture || keys.contains($0.key) }
+        let notices = applicable.filter { attempts[$0.key].map { $0.until <= now } ?? true }
+        for notice in notices {
+            attempts[notice.key, default: Attempt(until: now)].until = .distantFuture
+            attempts[notice.key]?.handedOut = now
+        }
         return notices
+    }
+
+    /// How often the system refused the notice with `key` so far.
+    public func refusals(of key: String) -> Int {
+        attempts[key]?.refusals ?? 0
     }
 
     /// The notification centre took the notice with `key`: it is never handed out again.
     public mutating func delivered(_ key: String, at date: Date) {
-        waiting[key] = nil
+        attempts[key] = nil
         posted[key] = date
     }
 
-    /// The system refused the notice with `key`: it is handed out again after `NoticeTiming.retryAfter`.
+    /// The system refused the notice with `key`: it is handed out again after `NoticeTiming.retryAfter`,
+    /// doubled for every earlier refusal, at most `NoticeTiming.retryLimit`.
     public mutating func refused(_ key: String, at date: Date) {
-        waiting[key] = date.addingTimeInterval(NoticeTiming.retryAfter)
+        let refusals = (attempts[key]?.refusals ?? 0) + 1
+        let wait = min(NoticeTiming.retryAfter * pow(2, Double(min(refusals - 1, 16))), NoticeTiming.retryLimit)
+        attempts[key] = Attempt(until: date.addingTimeInterval(wait), refusals: refusals)
+    }
+
+    /// The notification permission changed: every refused notice that still applies is handed out again at
+    /// the next `due`.
+    public mutating func permissionChanged(at date: Date) {
+        for (key, a) in attempts where a.until != .distantFuture { attempts[key]?.until = min(a.until, date) }
     }
 
     /// The notices the moment calls for whose key passes `wanted` (the costlier ones are worked out only then).
-    func candidates(configuration: Configuration, policy: EffectivePolicy, clock: WeekClock,
-                    wanted: (String) -> Bool = { _ in true }) -> [Notice] {
+    func candidates(policy: EffectivePolicy, clock: WeekClock, wanted: (String) -> Bool = { _ in true }) -> [Notice] {
         let now = policy.at
         let active = [UUID: ActiveBlock](policy.active.map { ($0.block.id, $0) }, uniquingKeysWith: { a, _ in a })
         var out: [Notice] = []
-        for block in configuration.blocks where block.enabled {
+        for block in policy.configuration.blocks where block.enabled {
             let id = block.id.uuidString
             if block.mode == .scheduled {
                 if let a = active[block.id] {

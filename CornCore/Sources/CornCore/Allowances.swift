@@ -154,8 +154,10 @@ extension Block {
 
 extension Block {
     /// The allowance minutes of `period` if this block was in it at some moment between `start` and `now`
-    /// (both ends included). Schedules change only on whole minutes, so the moments checked are the ends
-    /// and the minute boundaries between them (at most a dozen).
+    /// (both ends included): the largest the period had at those moments, so a lower limit before a boundary
+    /// inside a shared day or week period doesn't cut use counted under the higher one after it. Schedules
+    /// change only on whole minutes, so the moments checked are the ends and the minute boundaries between
+    /// them (at most a dozen).
     func allowanceMinutes(of period: AllowancePeriod, from start: Date, to now: Date, clock: WeekClock) -> Int? {
         let first = Swift.max(period.start, start)
         guard period.blockID == id, first <= now else { return nil }
@@ -165,10 +167,9 @@ extension Block {
             moments.append(Date(timeIntervalSinceReferenceDate: minute))
             minute += 60
         }
-        for moment in moments {
-            if let (p, minutes) = allowancePeriod(at: moment, clock: clock), p == period { return minutes }
-        }
-        return nil
+        return moments.compactMap { moment in
+            allowancePeriod(at: moment, clock: clock).flatMap { $0.period == period ? $0.minutes : nil }
+        }.max()
     }
 }
 

@@ -20,6 +20,8 @@ public struct ActiveBlock: Hashable, Sendable {
 
 /// What the agent and daemon enforce at one moment.
 public struct EffectivePolicy: Sendable {
+    /// The configuration this policy was worked out from, so a reader never pairs it with another one.
+    public let configuration: Configuration
     public var at: Date
     public var active: [ActiveBlock]
 
@@ -27,6 +29,7 @@ public struct EffectivePolicy: Sendable {
     /// sends no usage reports).
     public init(configuration: Configuration, at date: Date, usage: UsageLedger = [:], allowancesSuspended: Bool = false,
                 clock: WeekClock = WeekClock()) {
+        self.configuration = configuration
         at = date
         active = configuration.blocks.compactMap { block in
             guard block.activation(at: date, clock: clock) != nil else { return nil }
