@@ -200,6 +200,19 @@ public enum PFAnchor {
 }
 
 extension PFAnchor {
+    /// The main ruleset to load so it references `anchor` too: the active one rebuilt from `pfctl -s rules`
+    /// and `pfctl -s nat` (normalization, then translation, then filtering, as pf wants them), or
+    /// `pfConf` when no rules are loaded.
+    public static func mainRuleset(rules: String, nat: String, pfConf: String, appending anchor: String) -> String {
+        let ruleLines = rules.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty }
+        let line = "anchor \"\(anchor)\"\n"
+        guard !ruleLines.isEmpty else { return pfConf + (pfConf.hasSuffix("\n") || pfConf.isEmpty ? "" : "\n") + line }
+        let scrub = ruleLines.filter { $0.hasPrefix("scrub") }
+        let filter = ruleLines.filter { !$0.hasPrefix("scrub") }
+        let translation = nat.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty }
+        return (scrub + translation + filter).map { $0 + "\n" }.joined() + line
+    }
+
     /// Whether the main ruleset (`pfctl -s rules` output) references exactly this anchor.
     public static func isReferenced(_ anchor: String, in rules: String) -> Bool {
         rules.split(whereSeparator: \.isNewline).contains { $0 == "anchor \"\(anchor)\"" || $0.hasPrefix("anchor \"\(anchor)\" ") }
@@ -280,5 +293,16 @@ public enum DnscryptReleaseCheck {
     /// The `file:` field of a minisign trusted comment (`timestamp:…<TAB>file:NAME<TAB>hashed`).
     public static func signedFile(_ trustedComment: String) -> String? {
         trustedComment.split(separator: "\t").first { $0.hasPrefix("file:") }.map { String($0.dropFirst(5)) }
+    }
+}
+
+/// Reading `launchctl print-disabled` output.
+public enum LaunchdOverrides {
+    /// Whether the job carries a "disabled" override (`"label" => disabled`, or `=> true` on older systems).
+    public static func isDisabled(_ label: String, in output: String) -> Bool {
+        output.split(whereSeparator: \.isNewline).contains { line in
+            let t = line.trimmingCharacters(in: .whitespaces)
+            return t == "\"\(label)\" => disabled" || t == "\"\(label)\" => true"
+        }
     }
 }

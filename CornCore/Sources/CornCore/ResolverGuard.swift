@@ -14,8 +14,11 @@ public protocol ResolverSystem: AnyObject {
     func serviceLoaded(_ label: String) -> Bool
     func loadService(_ label: String, plist: URL) throws
     func restartService(_ label: String) throws
+    /// Makes the running service read its list files again (SIGHUP), without a restart.
+    func reloadService(_ label: String) throws
     func unloadService(_ label: String) throws
-    /// Whether the resolver on 127.0.0.1:53 answers a query.
+    /// Whether the resolver on 127.0.0.1:53 answers a query at all (a blocked answer counts; see
+    /// `DNSProbe.answered`).
     func resolverAnswers() -> Bool
     /// Points every network service's DNS at 127.0.0.1; returns whether anything changed.
     @discardableResult func pinDNS() throws -> Bool
@@ -31,8 +34,9 @@ public protocol ResolverSystem: AnyObject {
 
 /// Keeps the daemon's resolver in step with the enforced resolver settings: writes the config, the pf
 /// rules and the launchd plist; with a system (root), also installs the binary, runs the service, points
-/// the system's DNS at it and loads pf once it answers, restarts it when a file it reads changes, and keeps
-/// the files immutable. Without a system (dev mode) it only writes the files.
+/// the system's DNS at it and loads pf once it answers, makes it reread its list files when they change
+/// (SIGHUP; a restart if that fails), restarts it when its config changes, and keeps the files immutable.
+/// A reload or restart that fails stays due until one succeeds. Without a system (dev mode) it only writes the files.
 ///
 /// pf and the DNS settings are removed only when no enforced filter carries resolver settings any more,
 /// which the lock rules and the cooldown decide. While `corn-control-macos.sh`'s resolver is installed
@@ -52,8 +56,9 @@ public final class ResolverGuard {
         state = system == nil ? .filesOnly : .starting
     }
 
-    /// One pass. `restart` asks for a restart of a running service (a file it reads changed).
-    public func reconcile(settings: ResolverSettings?, restart: Bool = false, at now: Date) {
+    /// One pass. `reload` says a list file the service reads changed.
+    public func reconcile(settings: ResolverSettings?, reload: Bool = false, at now: Date) {
+        if reload { reloadPending = true }
         if let system, let why = system.scriptInstall() {
             state = .scriptInstall(why)
             return
@@ -79,7 +84,8 @@ public final class ResolverGuard {
             return
         }
         do {
-            try run(system, changed: changed, restart: restart, at: now)
+            if changed { restartPending = true }
+            try run(system, at: now)
         } catch {
             state = .failed("\(error)")
         }
@@ -99,8 +105,12 @@ public final class ResolverGuard {
 
     /// Set when the pf rules changed and are not loaded yet.
     private var anchorChanged = false
+    /// The config changed (or a restart failed) and the running service hasn't been restarted with it.
+    public private(set) var restartPending = false
+    /// A list file changed and the running service hasn't reread it.
+    public private(set) var reloadPending = false
 
-    private func run(_ system: any ResolverSystem, changed: Bool, restart: Bool, at now: Date) throws {
+    private func run(_ system: any ResolverSystem, at now: Date) throws {
         if system.binaryVersion(paths.binary) == nil {
             if let last = lastInstallAttempt, now.timeIntervalSince(last) < installRetry, let installError {
                 state = .failed(installError)
@@ -120,14 +130,31 @@ public final class ResolverGuard {
         for f in paths.lockedFiles { try system.flags.setImmutable(f, true) }
         let label = paths.names.label
         let loaded = system.serviceLoaded(label)
-        if !loaded || changed { try system.checkConfig(binary: paths.binary, config: paths.config) }
+        if !loaded || restartPending { try system.checkConfig(binary: paths.binary, config: paths.config) }
         if !loaded {
             try system.loadService(label, plist: paths.plist)
-        } else if changed || restart {
+            restartPending = false
+            reloadPending = false
+        } else if restartPending {
             try system.restartService(label)
+            restartPending = false
+            reloadPending = false
             // It answers again in a moment; the next pass checks.
             if state != .running { state = .starting }
             return
+        } else if reloadPending {
+            do {
+                try system.reloadService(label)
+            } catch {
+                say("can't make dnscrypt-proxy reread its lists (\(error)); restarting it")
+                restartPending = true
+                try system.restartService(label)
+                restartPending = false
+                reloadPending = false
+                if state != .running { state = .starting }
+                return
+            }
+            reloadPending = false
         }
         guard system.resolverAnswers() else {
             if state != .running { state = .starting }
@@ -164,4 +191,16 @@ public final class ResolverGuard {
     /// Log sink (the daemon sets it).
     public var log: (String) -> Void = { _ in }
     private func say(_ s: String) { log(s) }
+}
+
+/// Reading `dig` output.
+public enum DNSProbe {
+    /// Whether `dig` (without `+short`) got a usable answer from the resolver: a reply with status NOERROR
+    /// or NXDOMAIN, which a blocked name gets too. No reply, or SERVFAIL (no upstream reachable), is not.
+    public static func answered(_ digOutput: String) -> Bool {
+        guard let header = digOutput.split(whereSeparator: \.isNewline).first(where: { $0.contains("->>HEADER<<-") }) else {
+            return false
+        }
+        return header.contains("status: NOERROR") || header.contains("status: NXDOMAIN")
+    }
 }

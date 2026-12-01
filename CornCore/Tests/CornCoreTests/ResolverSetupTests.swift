@@ -43,6 +43,31 @@ private let settings = ResolverSettings(upstream: "filtering-upstream", bootstra
         #expect(PFAnchor.isReferenced("corn_controld", in: rules + "anchor \"corn_controld\" all\n"))
     }
 
+    @Test func theAnchorReferenceIsAddedToTheActiveRulesetKeepingWhatOthersAdded() {
+        let rules = "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\nanchor \"someone_else\" all\n"
+        let nat = "nat-anchor \"com.apple/*\" all\nrdr-anchor \"com.apple/*\" all\n"
+        #expect(PFAnchor.mainRuleset(rules: rules, nat: nat, pfConf: "ignored\n", appending: "corn_controld") == """
+            scrub-anchor "com.apple/*" all fragment reassemble
+            nat-anchor "com.apple/*" all
+            rdr-anchor "com.apple/*" all
+            anchor "com.apple/*" all
+            anchor "someone_else" all
+            anchor "corn_controld"
+
+            """)
+        // With nothing loaded, the system's pf.conf is the base.
+        #expect(PFAnchor.mainRuleset(rules: "", nat: "", pfConf: "anchor \"com.apple/*\"", appending: "x")
+            == "anchor \"com.apple/*\"\nanchor \"x\"\n")
+    }
+
+    @Test func onlyAnExplicitlyDisabledJobIsEnabled() {
+        let out = "disabled services = {\n\t\"com.example.a\" => disabled\n\t\"pl.mateusz.corncontrol.dnscrypt-proxy\" => enabled\n\t\"com.example.old\" => true\n}\n"
+        #expect(LaunchdOverrides.isDisabled("com.example.a", in: out))
+        #expect(LaunchdOverrides.isDisabled("com.example.old", in: out))
+        #expect(!LaunchdOverrides.isDisabled("pl.mateusz.corncontrol.dnscrypt-proxy", in: out))
+        #expect(!LaunchdOverrides.isDisabled("pl.mateusz.corncontrol.dnscrypt-proxy.test", in: out))
+    }
+
     @Test func plistRunsTheBinaryWithTheConfig() throws {
         let data = Data(ResolverJob.plist(paths: ResolverPaths(store: store, names: .test)).utf8)
         let plist = try #require(try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
@@ -259,7 +284,16 @@ final class FakeResolverSystem: ResolverSystem, @unchecked Sendable {
     }
     func serviceLoaded(_ label: String) -> Bool { loaded }
     func loadService(_ label: String, plist: URL) throws { calls.append("load \(label)"); loaded = true }
-    func restartService(_ label: String) throws { calls.append("restart") }
+    var restartFails = false
+    var reloadFails = false
+    func restartService(_ label: String) throws {
+        calls.append("restart")
+        if restartFails { throw Minisign.Failure(description: "kickstart failed") }
+    }
+    func reloadService(_ label: String) throws {
+        calls.append("reload")
+        if reloadFails { throw Minisign.Failure(description: "kill failed") }
+    }
     func unloadService(_ label: String) throws { calls.append("unload"); loaded = false }
     func resolverAnswers() -> Bool { answers }
     func pinDNS() throws -> Bool {
@@ -336,7 +370,7 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         for f in g.paths.lockedFiles { #expect(system.fakeFlags.immutable.contains(f.path), "\(f.lastPathComponent)") }
     }
 
-    @Test func aChangedFileTheServiceReadsRestartsIt() {
+    @Test func aChangedListFileIsRereadWithoutARestartAndAChangedConfigRestarts() {
         let dir = temporaryStore()
         defer { try? FileManager.default.removeItem(at: dir) }
         let system = FakeResolverSystem()
@@ -344,8 +378,8 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
         g.reconcile(settings: settings, at: Date())
         system.calls = []
-        g.reconcile(settings: settings, restart: true, at: Date())
-        #expect(system.calls == ["restart"])
+        g.reconcile(settings: settings, reload: true, at: Date())
+        #expect(system.calls == ["reload"])
         #expect(g.state == .running)
         // New bootstrap addresses rewrite the config and the rules: restart, then the rules are reloaded.
         var moved = settings
@@ -361,6 +395,68 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         g.reconcile(settings: moved, at: Date())
         #expect(system.calls == ["check"])
         #expect(g.state == .failed("bad config"))
+        // It stays due: the next pass checks again, and restarts once the config passes.
+        system.calls = []
+        g.reconcile(settings: moved, at: Date())
+        #expect(system.calls == ["check"])
+        system.configRejected = false
+        g.reconcile(settings: moved, at: Date())
+        #expect(system.calls == ["check", "check", "restart"])
+    }
+
+    @Test func aFailedRestartOrReloadStaysDueUntilItWorks() {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.answers = true
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        g.reconcile(settings: settings, at: Date())
+        // A failed restart is tried again by a later pass with nothing new to report.
+        var moved = settings
+        moved.bootstrap = ["192.0.2.99"]
+        system.restartFails = true
+        system.calls = []
+        g.reconcile(settings: moved, at: Date())
+        #expect(g.state == .failed("kickstart failed"))
+        #expect(g.restartPending)
+        system.restartFails = false
+        g.reconcile(settings: moved, at: Date())
+        #expect(system.calls == ["check", "restart", "check", "restart"])
+        #expect(!g.restartPending)
+        // A reload that can't be signalled falls back to a restart; if that fails too, the restart stays due.
+        system.reloadFails = true
+        system.restartFails = true
+        system.calls = []
+        g.reconcile(settings: moved, reload: true, at: Date())
+        #expect(system.calls == ["reload", "restart"])
+        #expect(g.restartPending)
+        system.restartFails = false
+        g.reconcile(settings: moved, at: Date())
+        #expect(system.calls == ["reload", "restart", "check", "restart"])
+        #expect(!g.restartPending && !g.reloadPending)
+        // Nor does a failed reload get forgotten when the restart works at once.
+        system.calls = []
+        g.reconcile(settings: moved, reload: true, at: Date())
+        #expect(system.calls == ["reload", "restart"])
+        #expect(!g.restartPending && !g.reloadPending)
+    }
+
+    @Test func aBlockedProbeAnswerCountsAsAResolverThatAnswers() {
+        let blocked = """
+            ; <<>> DiG 9.10.6 <<>> +time=2 +tries=1 @127.0.0.1 apple.com A
+            ;; global options: +cmd
+            ;; Got answer:
+            ;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 4242
+            ;; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0
+
+            ;; ANSWER SECTION:
+            apple.com.		10	IN	HINFO	"This query has been locally blocked" "by dnscrypt-proxy"
+            """
+        #expect(DNSProbe.answered(blocked))
+        #expect(DNSProbe.answered(blocked.replacingOccurrences(of: "NOERROR", with: "NXDOMAIN")))
+        #expect(!DNSProbe.answered(blocked.replacingOccurrences(of: "NOERROR", with: "SERVFAIL")))
+        #expect(!DNSProbe.answered(";; connection timed out; no servers could be reached\n"))
+        #expect(!DNSProbe.answered(";; communications error to 127.0.0.1#53: connection refused\n"))
     }
 
     @Test func pfAndTheServiceGoOnlyWhenNoEnforcedFilterHasResolverSettings() {

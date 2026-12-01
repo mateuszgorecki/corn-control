@@ -106,7 +106,7 @@ final class ResolverService: @unchecked Sendable {
         for s in dropped { entries[s] = nil }
 
         if let r = rendered, r.filters == filters, r.blockDomains == blockDomains {
-            if lastGuardPass.map({ now.timeIntervalSince($0) >= Self.guardInterval }) ?? true { pass(filters, restart: false) }
+            if lastGuardPass.map({ now.timeIntervalSince($0) >= Self.guardInterval }) ?? true { pass(filters, reload: false) }
             return
         }
         render(filters: filters, blockDomains: blockDomains)
@@ -123,7 +123,7 @@ final class ResolverService: @unchecked Sendable {
             let written = try writer.write(files)
             if !written.isEmpty { say("resolver files written: \(written.joined(separator: ", "))") }
             rendered = (filters, blockDomains)
-            pass(filters, restart: written.contains(where: ResolverFiles.servedFiles.contains))
+            pass(filters, reload: written.contains(where: ResolverFiles.servedFiles.contains))
         } catch {
             say("can't write the resolver files in \(writer.directory.path): \(error)")
             rendered = nil
@@ -132,20 +132,20 @@ final class ResolverService: @unchecked Sendable {
 
     /// Hands the enforced resolver settings to the guard. A pass asked for while one runs is folded into
     /// one that runs after it. Call on `queue`.
-    private func pass(_ filters: [Filter], restart: Bool) {
-        pass(settings: filters.first { $0.enabled && $0.resolver != nil }?.resolver, restart: restart)
+    private func pass(_ filters: [Filter], reload: Bool) {
+        pass(settings: filters.first { $0.enabled && $0.resolver != nil }?.resolver, reload: reload)
     }
 
-    private func pass(settings: ResolverSettings?, restart: Bool) {
+    private func pass(settings: ResolverSettings?, reload: Bool) {
         lastGuardPass = Date()
         if guardBusy {
-            queuedPass = (settings, restart || (queuedPass?.restart ?? false))
+            queuedPass = (settings, reload || (queuedPass?.reload ?? false))
             return
         }
         guardBusy = true
         guardQueue.async { [self] in
             let before = resolverGuard.state
-            resolverGuard.reconcile(settings: settings, restart: restart, at: Date())
+            resolverGuard.reconcile(settings: settings, reload: reload, at: Date())
             let state = resolverGuard.state
             if state != before { say("resolver: \(ResolverStatus(state: state).summary)") }
             queue.async { [self] in
@@ -153,14 +153,14 @@ final class ResolverService: @unchecked Sendable {
                 guardBusy = false
                 if let next = queuedPass {
                     queuedPass = nil
-                    pass(settings: next.settings, restart: next.restart)
+                    pass(settings: next.settings, reload: next.reload)
                 }
             }
         }
     }
 
     private var guardBusy = false
-    private var queuedPass: (settings: ResolverSettings?, restart: Bool)?
+    private var queuedPass: (settings: ResolverSettings?, reload: Bool)?
 
     private static func loadCooldown(_ url: URL) -> ResolverCooldown {
         guard let data = try? Data(contentsOf: url) else { return ResolverCooldown() }

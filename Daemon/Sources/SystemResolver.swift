@@ -32,7 +32,10 @@ final class SystemResolver: ResolverSystem, @unchecked Sendable {
     }
 
     func loadService(_ label: String, plist: URL) throws {
-        _ = run("/bin/launchctl", "enable", "system/\(label)")
+        // Only an explicitly disabled job needs enabling; otherwise no override is recorded in launchd.
+        if LaunchdOverrides.isDisabled(label, in: run("/bin/launchctl", "print-disabled", "system").output) {
+            _ = run("/bin/launchctl", "enable", "system/\(label)")
+        }
         // A bootout of an earlier copy finishes asynchronously, so try for a few seconds.
         for _ in 0 ..< 10 {
             if run("/bin/launchctl", "bootstrap", "system", plist.path).status == 0 { return }
@@ -46,14 +49,19 @@ final class SystemResolver: ResolverSystem, @unchecked Sendable {
         guard r.status == 0 else { throw SystemError("launchctl kickstart \(label): \(r.output)") }
     }
 
+    func reloadService(_ label: String) throws {
+        let r = run("/bin/launchctl", "kill", "SIGHUP", "system/\(label)")
+        guard r.status == 0 else { throw SystemError("launchctl kill SIGHUP \(label): \(r.output)") }
+    }
+
     func unloadService(_ label: String) throws {
         let r = run("/bin/launchctl", "bootout", "system/\(label)")
         guard r.status == 0 || !serviceLoaded(label) else { throw SystemError("launchctl bootout \(label): \(r.output)") }
     }
 
     func resolverAnswers() -> Bool {
-        let r = run("/usr/bin/dig", "+short", "+time=2", "+tries=1", "@127.0.0.1", "apple.com", "A")
-        return r.status == 0 && r.output.split(whereSeparator: \.isNewline).contains { IPAddress.family(String($0)) == .v4 }
+        // Any real reply counts, a blocked one too: the probe name may well be blocked by a filter or a block.
+        DNSProbe.answered(run("/usr/bin/dig", "+time=2", "+tries=1", "@127.0.0.1", "apple.com", "A").output)
     }
 
     func pinDNS() throws -> Bool {
@@ -87,12 +95,15 @@ final class SystemResolver: ResolverSystem, @unchecked Sendable {
     func loadAnchor(_ anchor: String, rules: URL) throws {
         let check = run("/sbin/pfctl", "-q", "-n", "-a", anchor, "-f", rules.path)
         guard check.status == 0 else { throw SystemError("pf rejected \(rules.path): \(check.output)") }
-        let main = run("/sbin/pfctl", "-s", "rules").output
+        let main = run("/sbin/pfctl", "-s", "rules", errors: false).output
         if !PFAnchor.isReferenced(anchor, in: main) {
-            // The main ruleset is reloaded from the unchanged /etc/pf.conf with our anchor appended.
-            let conf = (try? String(contentsOfFile: "/etc/pf.conf", encoding: .utf8)) ?? ""
-            let r = run("/sbin/pfctl", "-q", "-f", "-", input: conf + "\nanchor \"\(anchor)\"\n")
-            guard r.status == 0 else { throw SystemError("pf rejected /etc/pf.conf with our anchor: \(r.output)") }
+            // The active main ruleset (or /etc/pf.conf when none is loaded) with our anchor appended, so
+            // anchors others added at runtime stay referenced.
+            let ruleset = PFAnchor.mainRuleset(rules: main, nat: run("/sbin/pfctl", "-s", "nat", errors: false).output,
+                                               pfConf: (try? String(contentsOfFile: "/etc/pf.conf", encoding: .utf8)) ?? "",
+                                               appending: anchor)
+            let r = run("/sbin/pfctl", "-q", "-f", "-", input: ruleset)
+            guard r.status == 0 else { throw SystemError("pf rejected the main ruleset with our anchor: \(r.output)") }
         }
         let r = run("/sbin/pfctl", "-q", "-a", anchor, "-f", rules.path)
         guard r.status == 0 else { throw SystemError("could not load the pf anchor \(anchor): \(r.output)") }
@@ -137,15 +148,16 @@ struct SystemError: Error, CustomStringConvertible {
     init(_ d: String) { description = d }
 }
 
-/// Runs a program to completion; returns its exit status and its output (stdout and stderr together).
+/// Runs a program to completion; returns its exit status and its output (stdout, and stderr unless
+/// `errors` is false).
 @discardableResult
-func run(_ path: String, _ args: String..., input: String? = nil) -> (status: Int32, output: String) {
+func run(_ path: String, _ args: String..., input: String? = nil, errors: Bool = true) -> (status: Int32, output: String) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = args
     let pipe = Pipe()
     p.standardOutput = pipe
-    p.standardError = pipe
+    p.standardError = errors ? pipe : FileHandle.nullDevice
     let stdin = Pipe()
     p.standardInput = input == nil ? FileHandle.nullDevice : stdin
     do { try p.run() } catch { return (-1, "\(error)") }

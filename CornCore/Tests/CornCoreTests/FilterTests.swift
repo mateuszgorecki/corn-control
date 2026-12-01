@@ -435,7 +435,7 @@ import Testing
             == ["filter ID \(block.id.uuidString) is used more than once"])
 
         let json = """
-            {"version": 1, "blocks": [], "filters": [{"id": "F17E0000-0000-4000-8000-0000000000AA", "name": "Fixture",
+            {"version": 1, "blocks": [], "filters": [{"id": "5E5E0000-0000-4000-8000-0000000000AA", "name": "Fixture",
              "sources": [{"url": "http://127.0.0.1:8000/hosts.txt", "format": "hosts"}]}]}
             """
         let config = try JSONDecoder().decode(Configuration.self, from: Data(json.utf8))
