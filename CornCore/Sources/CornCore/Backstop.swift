@@ -140,23 +140,27 @@ extension EffectivePolicy {
 /// Browsers as blocked apps while the agent is silent: no one reads their tabs then, so a block with a path
 /// rule or an exception (which DNS can't enforce) would be lifted by stopping the agent. A browser is an app
 /// whose bundle the agent last reported as one, or that embeds a browser engine
-/// (`BrowserClassifier.engine`), never one of `BrowserClassifier.nonBrowsers`.
+/// (`BrowserClassifier.engine`), never one of `BrowserClassifier.nonBrowsers` or the user's not-a-browser list.
 public struct BrowserBackstop: Hashable, Sendable {
     /// The block browsers are closed for.
     public var block: Block
     /// Bundle IDs of the browsers the agent last reported.
     public var reportedIDs: Set<String>
+    /// Bundle IDs the user marked as not a browser (`Configuration.notBrowsers`), lowercased.
+    public var notBrowsers: Set<String>
 
     /// In force only while the agent is silent and a blocking block of `policy` needs to see paths or exceptions.
-    public init?(agentSilent: Bool, policy: EffectivePolicy, reportedIDs: Set<String>) {
+    public init?(agentSilent: Bool, policy: EffectivePolicy, reportedIDs: Set<String>, notBrowsers: [String] = []) {
         guard agentSilent, let block = policy.urlVisibilityBlock else { return nil }
         self.block = block
         self.reportedIDs = reportedIDs
+        self.notBrowsers = Set(notBrowsers.map { $0.lowercased() })
     }
 
     /// Whether a bundle with `bundleID` that embeds `engine` is a browser.
     public func isBrowser(bundleID: String?, engine: BrowserEngine?) -> Bool {
-        if let id = bundleID?.lowercased(), BrowserClassifier.nonBrowsers.contains(where: { $0.lowercased() == id }) {
+        if let id = bundleID?.lowercased(),
+           notBrowsers.contains(id) || BrowserClassifier.nonBrowsers.contains(where: { $0.lowercased() == id }) {
             return false
         }
         if engine != nil { return true }

@@ -26,6 +26,9 @@ extension Configuration {
                 problems.append("\(b.name) has overlapping segments")
             }
         }
+        if notBrowsers.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            problems.append("the not-a-browser list has an empty bundle ID")
+        }
         return problems
     }
 }

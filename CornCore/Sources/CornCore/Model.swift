@@ -170,20 +170,36 @@ public struct Configuration: Codable, Hashable, Sendable {
     public var version: Int
     public var blocks: [Block]
     public var filters: [Filter]
+    /// Bundle IDs the user marked as not a browser, on top of `BrowserClassifier.nonBrowsers`.
+    public var notBrowsers: [String]
 
-    public init(version: Int = 1, blocks: [Block] = [], filters: [Filter] = []) {
+    public init(version: Int = 1, blocks: [Block] = [], filters: [Filter] = [], notBrowsers: [String] = []) {
         self.version = version
         self.blocks = blocks
         self.filters = filters
+        self.notBrowsers = notBrowsers
     }
 
-    enum CodingKeys: String, CodingKey { case version, blocks, filters }
+    enum CodingKeys: String, CodingKey { case version, blocks, filters, notBrowsers }
 
-    /// A configuration written before filters existed has none.
+    /// A configuration written before filters or the not-a-browser list existed has none.
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decode(Int.self, forKey: .version)
         blocks = try c.decode([Block].self, forKey: .blocks)
         filters = try c.decodeIfPresent([Filter].self, forKey: .filters) ?? []
+        notBrowsers = try c.decodeIfPresent([String].self, forKey: .notBrowsers) ?? []
     }
+
+    /// An empty not-a-browser list is left out, so a configuration without one is written as before.
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(version, forKey: .version)
+        try c.encode(blocks, forKey: .blocks)
+        try c.encode(filters, forKey: .filters)
+        if !notBrowsers.isEmpty { try c.encode(notBrowsers, forKey: .notBrowsers) }
+    }
+
+    /// The not-a-browser list, lowercased for matching.
+    var notBrowserIDs: Set<String> { Set(notBrowsers.map { $0.lowercased() }) }
 }
