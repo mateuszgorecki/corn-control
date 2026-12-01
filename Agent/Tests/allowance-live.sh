@@ -10,23 +10,35 @@
 #      If notifications are not allowed for CornControlAgent (System Settings > Notifications), the check
 #      notes it and checks instead that the refused notice is not counted as posted: a restarted agent
 #      tries it again. REQUIRE_NOTIFICATIONS=1 fails the check when notifications are not allowed.
-# Step 2 accepts the close from the agent or from the daemon's process backstop, whichever is first.
+# Step 2 accepts the close from the agent or from the daemon's process backstop, whichever is first, and
+# prints which one it was. BACKSTOP=off starts the daemon with its dev test switch `--no-backstop`, so only
+# the agent can close Calculator: the check then requires the agent's own close at the end of the allowance.
 # The agent runs with the dev test switch `--assume-active`, so no input events are needed. The
 # allowances reset per week, so the check doesn't depend on midnight (Monday 00:00 still resets them).
 # Needs the same grants as dev-live.sh (Automation and Accessibility for CornControlAgent, Accessibility
 # for the process running the check). Takes about 3 minutes. Every tab it opens is closed again.
 #
-#   [AGENT_LOG=path] [REQUIRE_NOTIFICATIONS=1] Agent/Tests/allowance-live.sh
+#   [PRODUCTS=dir] [CORNCTL=path] [BACKSTOP=off] [AGENT_LOG=path] [REQUIRE_NOTIFICATIONS=1] Agent/Tests/allowance-live.sh
 #
+# PRODUCTS is a folder holding the built CornControl.app (default: the xcodebuild Debug products in
+# .build/xcode); the daemon is PRODUCTS/corn-controld when there is one, else the one inside the app, and
+# the agent is the one inside the app. It must be a Debug build: `--assume-active` is ignored in Release.
+# CORNCTL defaults to `swift build`'s cornctl in CornCore (the dev daemon accepts any local client).
 # AGENT_LOG keeps a copy of the agent's log (e.g. to see which tier read Safari when Automation for the
 # agent is denied: the site must run out the same way).
 # Run checks.sh (or xcodebuild) and `swift build --product cornctl` in CornCore first.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-products="$root/.build/xcode/Build/Products/Debug"
+products="${PRODUCTS:-$root/.build/xcode/Build/Products/Debug}"
 daemon="$products/corn-controld"
+[[ -x "$daemon" ]] || daemon="$products/CornControl.app/Contents/MacOS/corn-controld"
 agent="$products/CornControl.app/Contents/Library/LoginItems/CornControlAgent.app"
-cornctl="$root/CornCore/.build/debug/cornctl"
+cornctl="${CORNCTL:-$root/CornCore/.build/debug/cornctl}"
+backstop="${BACKSTOP:-on}"
+[[ "$backstop" == on || "$backstop" == off ]] || { echo "FAIL: BACKSTOP is on or off, not '$backstop'" >&2; exit 1; }
+for f in "$daemon" "$agent/Contents/MacOS/CornControlAgent" "$cornctl"; do
+  [[ -x "$f" ]] || { echo "FAIL: missing $f" >&2; exit 1; }
+done
 work="$(mktemp -d -t corn-control-allowance)"
 store="$work/store"
 pid=""
@@ -56,10 +68,21 @@ swiftc -O -o "$work/safari-front" "$root/Agent/Tests/safari-front.swift"
 open -a Safari
 front url >/dev/null || fail "can't read Safari through Accessibility from this process"
 
-"$daemon" --dev "$store" >"$work/daemon.out" 2>&1 &
+echo "daemon: $daemon"
+echo "agent: $agent"
+codesign -dv "$agent" 2>&1 | grep -E "^(Identifier|TeamIdentifier|Signature)=" || true
+switches=()
+[[ "$backstop" == on ]] || switches=(--no-backstop)
+"$daemon" --dev "$store" ${switches[@]+"${switches[@]}"} >"$work/daemon.out" 2>&1 &
 pid=$!
 for _ in $(seq 50); do ctl status >/dev/null 2>&1 && break; sleep 0.2; done
 ctl import --from "$root/Agent/Tests/allowances.json"
+if [[ "$backstop" == off ]]; then
+  grep -q "test switch: process backstop off" "$store/daemon.log" || fail "the daemon did not take --no-backstop"
+  echo "daemon: process backstop off, only the agent closes apps"
+else
+  echo "daemon: $(grep -oE "backstop: (dev|team-signed) build" "$store/daemon.log" | head -1)"
+fi
 
 open -n "$agent" --args --dev "$store" --assume-active
 for _ in $(seq 50); do grep -q "policy source updated" "$store/agent.log" 2>/dev/null && break; sleep 0.2; done
@@ -117,6 +140,10 @@ for _ in $(seq 30); do
 done
 [[ -n "$closer" ]] || fail "neither the agent nor the daemon logged closing Calculator"
 echo "app: closed by the $closer"
+if [[ "$backstop" == off ]]; then
+  [[ "$closer" == agent ]] || fail "the backstop is off, but the $closer closed Calculator"
+  ! grep -qE "closing Calculator" "$store/daemon.log" || fail "the daemon closed Calculator with its backstop off"
+fi
 open -a Calculator
 for _ in $(seq 50); do alive Calculator && break; sleep 0.1; done
 for _ in $(seq 50); do alive Calculator || break; sleep 0.1; done
@@ -161,4 +188,4 @@ else
   ! grep -q "notice due:" "$store/agent.log" || fail "the restarted agent posted a notice again: $(grep "notice due:" "$store/agent.log")"
   echo "notifications: due once, delivered, not repeated after a restart"
 fi
-echo "allowance-live: ok"
+echo "allowance-live: ok (backstop $backstop; Calculator closed by the $closer)"

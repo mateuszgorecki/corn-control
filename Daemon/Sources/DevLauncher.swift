@@ -1,13 +1,14 @@
 import CornXPC
 import Foundation
 
-/// `corn-controld --dev DIR`: runs the daemon as the current user with its store in DIR.
+/// `corn-controld --dev DIR [--no-backstop]`: runs the daemon as the current user with its store in DIR.
 ///
 /// A Mach service can only be looked up when launchd owns it, so this process writes a
 /// LaunchAgent plist into DIR, bootstraps it into the user's session (no root, nothing in
 /// `~/Library`), follows the daemon's log and removes the job again on Ctrl-C or SIGTERM.
 enum DevLauncher {
-    static func run(directory: URL) throws -> Never {
+    /// `backstop` false passes the test switch `--no-backstop` on to the daemon.
+    static func run(directory: URL, backstop: Bool = true) throws -> Never {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let endpoint = DaemonEndpoint.dev(directory: directory)
         let label = endpoint.serviceName
@@ -18,7 +19,7 @@ enum DevLauncher {
 
         let plist: [String: Any] = [
             "Label": label,
-            "ProgramArguments": [executable, "--dev-serve", dir],
+            "ProgramArguments": [executable, "--dev-serve", dir] + (backstop ? [] : ["--no-backstop"]),
             "MachServices": [label: true],
             "RunAtLoad": true,
             "StandardOutPath": logPath,
