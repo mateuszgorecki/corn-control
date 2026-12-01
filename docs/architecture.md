@@ -45,6 +45,8 @@ There is no hard-coded list. A **browser** is an app that:
 1. is registered in LaunchServices to open `https`, `http` **and** `public.html` (`NSWorkspace.urlsForApplications(toOpen:)` for each). This drops apps that only grab links (ChatGPT, Downie, cmux);
 2. is not on a small built-in list of known non-browsers (terminals such as iTerm, which also claim HTML), and not marked "not a browser" by the user (`notBrowsers` in the configuration).
 
+The agent caches each bundle's verdict (`BrowserCatalog` in CornCore) and drops the cache when the handlers or the user's list change, so an app the user lists stops being read, metered and reported as a browser within a second. The user edits the list in the app (**Not Browsers…** in the toolbar) or with `cornctl not-browsers add|remove BUNDLE_ID`; an entry spares the app from every block, so the daemon refuses an addition while any block is locked, and allows a removal always.
+
 A running process is also treated as a browser if its bundle embeds a browser engine, even when it is not registered as a handler (portable or test builds): Gecko is `Contents/MacOS/XUL`; Chromium is a framework in `Contents/Frameworks` that carries its own `… Helper (Renderer).app` in `Helpers`. Electron and embedded-Chromium apps keep their helpers next to the framework, so they don't count.
 
 Checked on the dev Mac:
