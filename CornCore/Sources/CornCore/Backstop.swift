@@ -52,12 +52,13 @@ public struct ProcessEntry: Hashable, Sendable {
 }
 
 /// What the daemon's backstop never closes, whatever the rules say. Our own processes are recognized by
-/// what the user can't fake: exact executable paths inside the daemon's own install, and (in the daemon)
-/// a code signature of our team; never by a bundle ID read from an `Info.plist`.
+/// what the user can't fake: in a team-signed build only by our team's code signature (`ProcessBackstop`),
+/// in a dev build by exact executable paths of the build; never by a bundle ID read from an `Info.plist`.
 public struct ProtectedProcesses: Hashable, Sendable {
     /// The daemon's own pid.
     public var ownPID: Int32
-    /// Executables of our own: the daemon, the app, the agent and `cornctl` where they are installed.
+    /// Executables of our own by path: the daemon, the app, the agent and `cornctl` of a dev build. Empty in a
+    /// team-signed build, where whoever can write to the install could put anything at these paths.
     public var ownPaths: Set<String>
     /// When set, only this user's processes may be closed (the dev daemon runs unprivileged).
     public var onlyUID: UInt32?
@@ -69,23 +70,29 @@ public struct ProtectedProcesses: Hashable, Sendable {
     }
 
     /// Our executables when the daemon's executable is `daemon`: inside `CornControl.app/Contents/MacOS`
-    /// the app around it, otherwise (a dev build) the `CornControl.app` next to it.
+    /// the app around it, otherwise (a dev build) the `CornControl.app` next to it, and for an xcodebuild
+    /// product in the checkout's `.build/xcode` the `swift build` products of `cornctl` in `CornCore/.build`.
     public static func ownPaths(daemon: String) -> Set<String> {
         let dir = (daemon as NSString).deletingLastPathComponent
         let app: String
+        var dev: [String] = []
         if dir.hasSuffix(".app/Contents/MacOS") {
             app = ((dir as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
         } else {
             app = dir + "/CornControl.app"
+            if let products = dir.range(of: "/.build/xcode/Build/Products/") {
+                let checkout = String(dir[..<products.lowerBound])
+                dev = ["debug", "release"].map { checkout + "/CornCore/.build/\($0)/cornctl" }
+            }
         }
-        return [
+        return Set(dev).union([
             daemon,
             app + "/Contents/MacOS/CornControl",
             app + "/Contents/MacOS/corn-controld",
             app + "/Contents/MacOS/cornctl",
             app + "/Contents/Helpers/cornctl",
             app + "/Contents/Library/LoginItems/CornControlAgent.app/Contents/MacOS/CornControlAgent",
-        ]
+        ])
     }
 
     /// The user ID `nobody` (-2).
@@ -112,7 +119,8 @@ public struct ProtectedProcesses: Hashable, Sendable {
         return systemRoots.contains { path.hasPrefix($0) }
     }
 
-    /// Whether the backstop must leave the process alone, before any signature is checked.
+    /// Whether the backstop must leave the process alone, before any signature is checked: the daemon itself,
+    /// system processes, other users' (dev) and our executables by path (dev).
     public func protects(_ p: ProcessEntry) -> Bool {
         if p.pid == ownPID || Self.isSystem(p) { return true }
         if let only = onlyUID, p.uid != only { return true }
@@ -149,8 +157,8 @@ public struct ProcessBackstop: Sendable {
 
     public var protected: ProtectedProcesses
     public var grace: TimeInterval
-    /// Whether the process is code signed by our team (checked in the daemon, last and only for processes a
-    /// rule catches); tests pass a table.
+    /// Whether the running process is code signed by our team (checked in the daemon, last and only for
+    /// processes a rule catches); tests pass a table.
     public var signedByUs: @Sendable (ProcessEntry) -> Bool
     /// Processes already sent a signal, and when.
     private var signalled: [ProcessEntry.Generation: Date] = [:]
@@ -160,6 +168,17 @@ public struct ProcessBackstop: Sendable {
         self.protected = protected
         self.grace = grace
         self.signedByUs = signedByUs
+    }
+
+    /// The backstop of the daemon running `daemon` as `pid`. In a team-signed build (`signedByUs` is our
+    /// team's signature check) our own processes are spared only for that signature, apart from the daemon's
+    /// own pid: a path inside the install proves nothing. A dev build (`signedByUs` is `nil`, ad-hoc signed)
+    /// spares its own executables by exact path (`ProtectedProcesses.ownPaths(daemon:)`).
+    public static func forDaemon(_ daemon: String, pid: Int32, onlyUID: UInt32? = nil, grace: TimeInterval = 3,
+                                 signedByUs: (@Sendable (ProcessEntry) -> Bool)?) -> ProcessBackstop {
+        let ownPaths = signedByUs == nil ? ProtectedProcesses.ownPaths(daemon: daemon) : []
+        return ProcessBackstop(protected: ProtectedProcesses(ownPID: pid, ownPaths: ownPaths, onlyUID: onlyUID),
+                               grace: grace, signedByUs: signedByUs ?? { _ in false })
     }
 
     /// The blocking block that catches the process, unless it is protected.
