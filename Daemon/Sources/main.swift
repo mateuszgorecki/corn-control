@@ -11,7 +11,8 @@ let usage = "usage: corn-controld [--dev DIR]"
 setvbuf(stdout, nil, _IOLBF, 0)
 
 /// Serves `endpoint` from `store` until killed.
-func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck) -> Never {
+/// `onlyUID` limits the process backstop to one user's processes (the unprivileged dev daemon).
+func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID: UInt32? = nil) -> Never {
     let service: DaemonService
     do {
         service = try DaemonService(store: store, clients: clients)
@@ -24,8 +25,10 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck) -> Neve
     listener.resume()
     let ticker = Ticker(queue: service.queue) { reason in service.tick(reason: reason) }
     ticker.start()
+    let watch = ProcessWatch(queue: service.queue, backstop: .current(onlyUID: onlyUID)) { service.policy() }
+    watch.start()
     say("corn-controld serving \(endpoint.serviceName), store \(store.directory.path)")
-    withExtendedLifetime((listener, ticker)) { dispatchMain() }
+    withExtendedLifetime((listener, ticker, watch)) { dispatchMain() }
 }
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -44,7 +47,7 @@ case "--dev" where args.count == 2:
 case "--dev-serve" where args.count == 2:
     // Started by launchd from the plist DevLauncher wrote.
     let dir = URL(fileURLWithPath: args[1], isDirectory: true)
-    serve(store: Store(directory: dir), endpoint: .dev(directory: dir), clients: .anyone)
+    serve(store: Store(directory: dir), endpoint: .dev(directory: dir), clients: .anyone, onlyUID: getuid())
 default:
     FileHandle.standardError.write(Data("\(usage)\n".utf8))
     exit(2)

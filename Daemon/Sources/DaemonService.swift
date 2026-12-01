@@ -86,6 +86,16 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         controller.engine.clock = clock
     }
 
+    /// The policy the daemon enforces now: its own ledger, allowances suspended while the agent is silent.
+    /// Call on `queue`.
+    func policy() -> EffectivePolicy {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let now = Date()
+        // Log the agent going silent when it happens, not only at the next minute tick.
+        if controller.usageReportsMissing(at: now) && !reportsMissing { report() }
+        return controller.policy(at: now)
+    }
+
     // MARK: Schedule
 
     /// Advances locks and recomputes which blocks are active. Call on `queue`.

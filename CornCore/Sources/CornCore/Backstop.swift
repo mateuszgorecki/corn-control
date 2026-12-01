@@ -1,0 +1,262 @@
+import Foundation
+
+/// One running process as the daemon lists it (libproc): no AppKit, no session needed.
+public struct ProcessEntry: Hashable, Sendable {
+    public var pid: Int32
+    /// Real user ID.
+    public var uid: UInt32
+    /// Effective user ID (differs from `uid` for setuid executables).
+    public var euid: UInt32
+    /// Start time in microseconds since 1970: with `pid`, tells one process from a later one with the same pid.
+    public var started: UInt64
+    /// Absolute path of the executable.
+    public var path: String
+
+    public init(pid: Int32, uid: UInt32, euid: UInt32? = nil, started: UInt64 = 0, path: String) {
+        self.pid = pid
+        self.uid = uid
+        self.euid = euid ?? uid
+        self.started = started
+        self.path = path
+    }
+
+    /// One process for its whole life: a reused pid or an `exec` of another executable is another one.
+    public struct Generation: Hashable, Sendable {
+        public var pid: Int32
+        public var started: UInt64
+        public var path: String
+    }
+
+    public var generation: Generation { Generation(pid: pid, started: started, path: path) }
+
+    /// The `.app` bundles enclosing the executable, outermost first
+    /// (`/A.app/Contents/Helpers/B.app/Contents/MacOS/b` → `/A.app`, `/A.app/Contents/Helpers/B.app`).
+    public var bundlePaths: [String] {
+        var out: [String] = []
+        var prefix = ""
+        for part in path.split(separator: "/", omittingEmptySubsequences: true).dropLast() {
+            prefix += "/" + part
+            if part.lowercased().hasSuffix(".app") { out.append(prefix) }
+        }
+        return out
+    }
+
+    /// Who the process is for app rules: one identity per enclosing bundle (outermost first, so a rule for
+    /// an app also catches its helpers), or the bare executable when there is no bundle.
+    /// `bundleID` reads a bundle's identifier (`BundleIDReader` in the daemon, a table in tests).
+    public func identities(bundleID: (String) -> String?) -> [AppIdentity] {
+        let bundles = bundlePaths
+        if bundles.isEmpty { return [AppIdentity(bundleID: nil, path: path, executablePath: path)] }
+        return bundles.map { AppIdentity(bundleID: bundleID($0), path: $0, executablePath: path) }
+    }
+}
+
+/// What the daemon's backstop never closes, whatever the rules say. Our own processes are recognized by
+/// what the user can't fake: exact executable paths inside the daemon's own install, and (in the daemon)
+/// a code signature of our team; never by a bundle ID read from an `Info.plist`.
+public struct ProtectedProcesses: Hashable, Sendable {
+    /// The daemon's own pid.
+    public var ownPID: Int32
+    /// Executables of our own: the daemon, the app, the agent and `cornctl` where they are installed.
+    public var ownPaths: Set<String>
+    /// When set, only this user's processes may be closed (the dev daemon runs unprivileged).
+    public var onlyUID: UInt32?
+
+    public init(ownPID: Int32, ownPaths: Set<String>, onlyUID: UInt32? = nil) {
+        self.ownPID = ownPID
+        self.ownPaths = Set(ownPaths.map(Self.standardized))
+        self.onlyUID = onlyUID
+    }
+
+    /// Our executables when the daemon's executable is `daemon`: inside `CornControl.app/Contents/MacOS`
+    /// the app around it, otherwise (a dev build) the `CornControl.app` next to it.
+    public static func ownPaths(daemon: String) -> Set<String> {
+        let dir = (daemon as NSString).deletingLastPathComponent
+        let app: String
+        if dir.hasSuffix(".app/Contents/MacOS") {
+            app = ((dir as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+        } else {
+            app = dir + "/CornControl.app"
+        }
+        return [
+            daemon,
+            app + "/Contents/MacOS/CornControl",
+            app + "/Contents/MacOS/corn-controld",
+            app + "/Contents/MacOS/cornctl",
+            app + "/Contents/Helpers/cornctl",
+            app + "/Contents/Library/LoginItems/CornControlAgent.app/Contents/MacOS/CornControlAgent",
+        ]
+    }
+
+    /// The user ID `nobody` (-2).
+    static let nobody = UInt32(bitPattern: -2)
+
+    /// Folders only the system can write to (the sealed system volume and its cryptexes). Matched from
+    /// the start of the path, so a `System/Library` folder in a home folder is not one of them.
+    static let systemRoots = [
+        "/System/Library/", "/System/iOSSupport/", "/System/Cryptexes/OS/", "/System/Volumes/Preboot/Cryptexes/OS/",
+        "/System/Cryptexes/App/System/Library/", "/System/Volumes/Preboot/Cryptexes/App/System/Library/",
+        "/usr/", "/bin/", "/sbin/", "/Library/Apple/",
+    ]
+
+    /// Whether an account is the system's: below 500 (root and the `_` service accounts) or `nobody`.
+    static func isSystemAccount(_ uid: UInt32) -> Bool { uid < 500 || uid == nobody }
+
+    /// Whether the process belongs to the system: the kernel and launchd, a system account as real or
+    /// effective user, and executables in the system's own folders. Apps the system ships in
+    /// `/System/Applications` are not system processes; they can be blocked like any other app.
+    public static func isSystem(_ p: ProcessEntry) -> Bool {
+        if p.pid <= 1 || isSystemAccount(p.uid) || isSystemAccount(p.euid) { return true }
+        let path = standardized(p.path)
+        if path.hasPrefix("/usr/local/") { return false }
+        return systemRoots.contains { path.hasPrefix($0) }
+    }
+
+    /// Whether the backstop must leave the process alone, before any signature is checked.
+    public func protects(_ p: ProcessEntry) -> Bool {
+        if p.pid == ownPID || Self.isSystem(p) { return true }
+        if let only = onlyUID, p.uid != only { return true }
+        return ownPaths.contains(Self.standardized(p.path))
+    }
+
+    static func standardized(_ p: String) -> String { (p as NSString).standardizingPath }
+}
+
+extension EffectivePolicy {
+    /// Whether any blocking block has app rules, so running processes need to be listed at all.
+    public var hasBlockingAppRules: Bool {
+        active.contains { $0.isBlocking && !$0.block.apps.isEmpty }
+    }
+}
+
+/// The daemon's process backstop: closes processes the policy's blocking app rules catch, so a blocked
+/// app is closed even when the agent is not running. SIGTERM first, SIGKILL after `grace` seconds if the
+/// same process is still there and still blocked. Pure: the daemon lists processes and sends the signals.
+public struct ProcessBackstop: Sendable {
+    /// A signal to send, and why. The daemon `confirm`s it against a fresh read of the pid right before.
+    public enum Action: Hashable, Sendable {
+        /// Ask the process to quit (SIGTERM).
+        case terminate(ProcessEntry, block: String)
+        /// It did not quit within the grace period (SIGKILL).
+        case kill(ProcessEntry, block: String)
+
+        public var process: ProcessEntry {
+            switch self {
+            case let .terminate(p, _), let .kill(p, _): p
+            }
+        }
+    }
+
+    public var protected: ProtectedProcesses
+    public var grace: TimeInterval
+    /// Whether the process is code signed by our team (checked in the daemon, last and only for processes a
+    /// rule catches); tests pass a table.
+    public var signedByUs: @Sendable (ProcessEntry) -> Bool
+    /// Processes already sent a signal, and when.
+    private var signalled: [ProcessEntry.Generation: Date] = [:]
+
+    public init(protected: ProtectedProcesses, grace: TimeInterval = 3,
+                signedByUs: @escaping @Sendable (ProcessEntry) -> Bool = { _ in false }) {
+        self.protected = protected
+        self.grace = grace
+        self.signedByUs = signedByUs
+    }
+
+    /// The blocking block that catches the process, unless it is protected.
+    public func block(for p: ProcessEntry, policy: EffectivePolicy, bundleID: (String) -> String?) -> Block? {
+        if protected.protects(p) { return nil }
+        for identity in p.identities(bundleID: bundleID) {
+            if let block = policy.blockingBlock(for: identity) { return signedByUs(p) ? nil : block }
+        }
+        return nil
+    }
+
+    /// The signals to send now for `processes` under `policy` (the daemon's own, allowances suspended while
+    /// the agent is silent). A process is sent SIGTERM once, then SIGKILL every `grace` seconds while it
+    /// stays; one that quit or is no longer blocked is forgotten.
+    public mutating func step(processes: [ProcessEntry], policy: EffectivePolicy,
+                              bundleID: (String) -> String?, at now: Date) -> [Action] {
+        guard policy.hasBlockingAppRules else {
+            signalled = [:]
+            return []
+        }
+        var actions: [Action] = []
+        var still: [ProcessEntry.Generation: Date] = [:]
+        for p in processes {
+            guard let block = block(for: p, policy: policy, bundleID: bundleID) else { continue }
+            if let earlier = signalled[p.generation] {
+                // A clock that went back must not postpone the SIGKILL.
+                let waited = now.timeIntervalSince(earlier)
+                if waited >= grace || waited < 0 {
+                    actions.append(.kill(p, block: block.name))
+                    still[p.generation] = now
+                } else {
+                    still[p.generation] = earlier
+                }
+            } else {
+                actions.append(.terminate(p, block: block.name))
+                still[p.generation] = now
+            }
+        }
+        signalled = still
+        return actions
+    }
+
+    /// Whether `action` may still be sent: `current` (the pid read again just before the signal) is the
+    /// same process generation, and is still blocked and unprotected under `policy`.
+    public func confirm(_ action: Action, current: ProcessEntry?, policy: EffectivePolicy,
+                        bundleID: (String) -> String?) -> Bool {
+        guard let current, current.generation == action.process.generation else { return false }
+        return block(for: current, policy: policy, bundleID: bundleID) != nil
+    }
+}
+
+/// Reads bundle IDs from `Contents/Info.plist` for the backstop, as root from user-writable bundles: no
+/// symlinks, regular files only, at most `maxSize` bytes, and a cached ID only while the file's identity
+/// (device, inode, size, modification time) is unchanged, so a replaced bundle is read again.
+public struct BundleIDReader {
+    /// Real `Info.plist` files are far below this; a bigger one gives no ID.
+    public static let maxSize = 1 << 20
+
+    struct Stamp: Hashable {
+        var device: Int64, inode: UInt64, size: Int64, modified: Int64, modifiedNanos: Int64
+    }
+
+    private var cache: [String: (stamp: Stamp, id: String?)] = [:]
+
+    public init() {}
+
+    /// The bundle's `CFBundleIdentifier`, `nil` when the file is missing, not a regular file, too big or
+    /// not a property list with one.
+    public mutating func bundleID(of bundlePath: String) -> String? {
+        let fd = open(bundlePath + "/Contents/Info.plist", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            cache[bundlePath] = nil
+            return nil
+        }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        let stamp = Stamp(device: Int64(st.st_dev), inode: UInt64(st.st_ino), size: Int64(st.st_size),
+                          modified: Int64(st.st_mtimespec.tv_sec), modifiedNanos: Int64(st.st_mtimespec.tv_nsec))
+        if let known = cache[bundlePath], known.stamp == stamp { return known.id }
+        let id = st.st_size <= Int64(Self.maxSize) ? Self.read(fd, size: Int(st.st_size)) : nil
+        if cache.count > 2000 { cache = [:] }
+        cache[bundlePath] = (stamp, id)
+        return id
+    }
+
+    private static func read(_ fd: Int32, size: Int) -> String? {
+        var data = Data(count: size)
+        var done = 0
+        while done < size {
+            let n = data.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress! + done, size - done) }
+            if n <= 0 { break }
+            done += n
+        }
+        guard done == size,
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        else { return nil }
+        return plist["CFBundleIdentifier"] as? String
+    }
+}

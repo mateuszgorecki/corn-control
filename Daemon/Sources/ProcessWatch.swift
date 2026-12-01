@@ -1,0 +1,133 @@
+import CornCore
+import Darwin
+import Foundation
+import Security
+
+/// Running processes through libproc: works in a root daemon without a GUI session.
+enum ProcessList {
+    /// `PROC_PIDPATHINFO_MAXSIZE` (the C macro is not imported into Swift).
+    private static let pathSize = 4 * Int(MAXPATHLEN)
+
+    /// Every process whose executable path and credentials can be read.
+    static func all() -> [ProcessEntry] {
+        let capacity = proc_listallpids(nil, 0)
+        guard capacity > 0 else { return [] }
+        // Room for processes started between the two calls.
+        var pids = [pid_t](repeating: 0, count: Int(capacity) + 64)
+        let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+        guard count > 0 else { return [] }
+        return pids.prefix(Int(count)).compactMap(entry)
+    }
+
+    /// One process as it is now, `nil` when it is gone or can't be read.
+    static func entry(_ pid: pid_t) -> ProcessEntry? {
+        guard pid > 0 else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        var path = [CChar](repeating: 0, count: pathSize)
+        guard proc_pidpath(pid, &path, UInt32(pathSize)) > 0 else { return nil }
+        // Read again after the path: an `exec` in between changes neither, but a pid reused in between does.
+        var again = proc_bsdinfo()
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &again, size) == size,
+              again.pbi_start_tvsec == info.pbi_start_tvsec, again.pbi_start_tvusec == info.pbi_start_tvusec
+        else { return nil }
+        return ProcessEntry(pid: pid, uid: info.pbi_ruid, euid: info.pbi_uid,
+                            started: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+                            path: String(cString: path))
+    }
+}
+
+/// Code-signature check of a running process against our team's requirement.
+enum TeamSignature {
+    /// `nil` when the daemon has no team (dev, ad-hoc): then nothing counts as signed by us.
+    static func checker(team: String?) -> @Sendable (ProcessEntry) -> Bool {
+        guard let team, ClientCheck.isTeamID(team) else { return { _ in false } }
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString(ClientCheck.clientRequirement(team: team) as CFString, [], &requirement) == errSecSuccess,
+              let requirement
+        else { return { _ in false } }
+        let box = RequirementBox(requirement)
+        return { p in
+            var code: SecCode?
+            let attributes = [kSecGuestAttributePid: NSNumber(value: p.pid)] as CFDictionary
+            guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess, let code else { return false }
+            return SecCodeCheckValidity(code, [], box.requirement) == errSecSuccess
+        }
+    }
+
+    private final class RequirementBox: @unchecked Sendable {
+        let requirement: SecRequirement
+        init(_ r: SecRequirement) { requirement = r }
+    }
+}
+
+/// The daemon's process backstop: every `interval` seconds, on the service queue, lists processes and
+/// signals the ones the daemon's own policy blocks, so a blocked app is closed without the agent.
+final class ProcessWatch: @unchecked Sendable {
+    private let queue: DispatchQueue
+    private let interval: TimeInterval
+    private let policy: () -> EffectivePolicy
+    private var backstop: ProcessBackstop
+    private var timer: DispatchSourceTimer?
+    private var bundleIDs = BundleIDReader()
+
+    init(queue: DispatchQueue, backstop: ProcessBackstop, interval: TimeInterval = 2,
+         policy: @escaping () -> EffectivePolicy) {
+        self.queue = queue
+        self.interval = interval
+        self.policy = policy
+        self.backstop = backstop
+    }
+
+    func start() {
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(250))
+        t.setEventHandler { [weak self] in self?.check() }
+        t.resume()
+        timer = t
+    }
+
+    /// One pass. On `queue`.
+    private func check() {
+        let policy = policy()
+        // Nothing to list while no blocking block has app rules.
+        let processes = policy.hasBlockingAppRules ? ProcessList.all() : []
+        let actions = backstop.step(processes: processes, policy: policy, bundleID: { bundleIDs.bundleID(of: $0) }, at: Date())
+        for action in actions {
+            let p = action.process
+            // The pid read again right before the signal: same process, still blocked, not protected.
+            guard backstop.confirm(action, current: ProcessList.entry(p.pid), policy: policy,
+                                   bundleID: { bundleIDs.bundleID(of: $0) })
+            else { continue }
+            switch action {
+            case let .terminate(p, block):
+                send(SIGTERM, to: p.pid, "closing \(Self.name(p.path)) (pid \(p.pid), \(p.path)): blocked by \(block)")
+            case let .kill(p, block):
+                send(SIGKILL, to: p.pid, "force-killing \(Self.name(p.path)) (pid \(p.pid)): still running, blocked by \(block)")
+            }
+        }
+    }
+
+    private func send(_ signal: Int32, to pid: Int32, _ message: String) {
+        say(message)
+        if kill(pid, signal) != 0, errno != ESRCH {
+            say("signal \(signal) to pid \(pid) failed: \(String(cString: strerror(errno)))")
+        }
+    }
+
+    /// The executable's file name, for log lines.
+    static func name(_ path: String) -> String { (path as NSString).lastPathComponent }
+}
+
+extension ProcessBackstop {
+    /// The backstop of this daemon: its pid and install, our team's signature, and `onlyUID` to limit the
+    /// dev daemon to its user's processes.
+    static func current(onlyUID: UInt32?) -> ProcessBackstop {
+        let daemon = Bundle.main.executablePath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+            ?? CommandLine.arguments[0]
+        let protected = ProtectedProcesses(ownPID: getpid(), ownPaths: ProtectedProcesses.ownPaths(daemon: daemon),
+                                           onlyUID: onlyUID)
+        return ProcessBackstop(protected: protected, signedByUs: TeamSignature.checker(team: CodeSigning.ownTeamID()))
+    }
+}
