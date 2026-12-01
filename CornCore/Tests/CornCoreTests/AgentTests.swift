@@ -525,6 +525,9 @@ import Testing
         let snapshot = WindowSnapshot(window: 1, title: "New Tab", webArea: found.webArea, addressBar: .init(focused: true, text: ""))
         #expect(r.read(snapshot) == .present("chrome://new-tab-page/"))
         #expect(!WindowSearch<String>.isBrowserUI("chrome://settings/") && WindowSearch<String>.isBrowserUI("chrome://omnibox-popup.top-chrome/"))
+        // Gecko's tab-modal dialogs and welcome overlays are browser UI too.
+        #expect(WindowSearch<String>.isBrowserUI("chrome://global/content/commonDialog.xhtml"))
+        #expect(WindowSearch<String>.isBrowserUI("chrome://browser/content/spotlight.html"))
     }
 
     /// A window whose tree was read to the end and has no page: a settings window.

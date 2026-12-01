@@ -58,12 +58,13 @@ public struct WindowSearch<Node> {
     }
 
     /// A web area of the browser's own interface laid over the page, not a page: Chromium's overlays
-    /// such as the address bar popup (`chrome://omnibox-popup.top-chrome/`). It can sit above the page in
-    /// the tree, so it never counts as the page URL. Internal pages shown in a tab
-    /// (`chrome://new-tab-page/`, `chrome://settings/`) stay readable as the page.
+    /// such as the address bar popup (`chrome://omnibox-popup.top-chrome/`) and Gecko's dialogs
+    /// (`chrome://global/content/commonDialog.xhtml`, `chrome://browser/content/…`). It can sit above
+    /// the page in the tree, so it never counts as the page URL. Internal pages shown in a tab
+    /// (`chrome://new-tab-page/`, `chrome://settings/`; Gecko's are `about:`) stay readable as the page.
     public static func isBrowserUI(_ url: String) -> Bool {
         guard let u = URL(string: url), u.scheme?.lowercased() == "chrome", let host = u.host?.lowercased() else { return false }
-        return host.hasSuffix(".top-chrome")
+        return host.hasSuffix(".top-chrome") || (["global", "browser"].contains(host) && u.path.hasPrefix("/content/"))
     }
 
     /// What the walk says about the page content, for `WindowSnapshot.webArea`.

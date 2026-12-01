@@ -46,12 +46,17 @@ func walk(_ app: AXUIElement, _ visit: (AXUIElement, String?, _ inToolbar: Bool)
     }
 }
 
+func isOverlay(_ url: String) -> Bool {
+    guard let u = URL(string: url), u.scheme == "chrome", let host = u.host else { return false }
+    return host.hasSuffix(".top-chrome") || (["global", "browser"].contains(host) && u.path.hasPrefix("/content/"))
+}
+
 func frontURL(_ app: AXUIElement) -> String {
     var page = ""
     walk(app) { e, role, _ in
-        // Chromium's overlays (chrome://*.top-chrome/, e.g. the address bar popup) are no page.
-        guard role == "AXWebArea", let u = urlString(value(e, kAXURLAttribute)),
-              !(URL(string: u)?.host?.hasSuffix(".top-chrome") ?? false) else { return false }
+        // Browser overlays (Chromium's chrome://*.top-chrome/, Gecko's chrome://global|browser/content/)
+        // are no page, as in WindowSearch.isBrowserUI.
+        guard role == "AXWebArea", let u = urlString(value(e, kAXURLAttribute)), !isOverlay(u) else { return false }
         page = u
         return true
     }
