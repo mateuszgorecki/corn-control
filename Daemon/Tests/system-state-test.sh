@@ -14,13 +14,14 @@ export FAKE="$fake"
 
 # A pfctl that keeps pf in files: $FAKE/<anchor>.<what> (anchor "main" for the main ruleset; what: rules,
 # nat, dummynet, Tables), $FAKE/table.<anchor>.<name>, $FAKE/anchors, $FAKE/timeouts, $FAKE/memory,
-# $FAKE/on, $FAKE/loginterface and $FAKE/tokens (enable references). It understands -s, -a, -t/-T show, -F rules|Tables,
-# -R|-N -f FILE, -E, -X and -d. A file $FAKE/fail-<what> makes that call fail (what: a -s modifier,
+# $FAKE/on, $FAKE/loginterface and $FAKE/tokens (enable references). It understands -s, -a, -v, -t/-T show,
+# -F rules|Tables, -R|-N -f FILE, -E, -X and -d. Rule files may hold counter lines ("  [ Evaluations: …"),
+# shown only with -v. A file $FAKE/fail-<what> makes that call fail (what: a -s modifier,
 # load, or release).
 cat >"$bin/pfctl" <<'EOF'
 #!/usr/bin/env bash
 echo "pfctl $*" >>"$FAKE/calls"
-anchor=main show="" file="" part="" table="" flush="" release=""
+anchor=main show="" file="" part="" table="" flush="" release="" verbose=""
 while (( $# )); do
   case "$1" in
     -a) anchor=$2; shift ;;
@@ -28,6 +29,7 @@ while (( $# )); do
     -f) file=$2; shift ;;
     -t) table=$2; shift ;;
     -T) shift ;;
+    -v) verbose=1 ;;
     -F) flush=$2; shift ;;
     -X) release=$2; shift ;;
     -R) part=rules ;;
@@ -58,7 +60,8 @@ elif [[ -n "$show" ]]; then
     timeouts|memory) cat "$FAKE/$show" ;;
     Interfaces) printf 'lo0 (skip)\nen0\n' ;;
     Tables) cat "$FAKE/$anchor.Tables" 2>/dev/null || true ;;
-    *) cat "$FAKE/$anchor.$show" 2>/dev/null || true ;;
+    *) if [[ -n "$verbose" ]]; then cat "$FAKE/$anchor.$show" 2>/dev/null || true
+       else grep -v '^  \[' "$FAKE/$anchor.$show" 2>/dev/null || true; fi ;;
   esac
 elif [[ -n "$flush" ]]; then
   : >"$FAKE/$anchor.$flush"
@@ -206,6 +209,41 @@ daemon_runs
 touch "$fake/fail-release"
 check "a reference that can't be released fails the restore" \
   '! pf_restore "$tmp/saved" "$anchor" "$tokens" 2>"$tmp/err" && grep -q "releasing the pf enable reference 4242 failed" "$tmp/err" && grep -q "pf.s enabled differ" "$tmp/err"'
+
+# The DNS rules' counters, as macOS's pfctl -vsr shows the daemon's anchor: one rule per protocol and
+# port, ports by name where /etc/services has one, the DoH block rule on 853 too.
+counters() { printf '  [ Evaluations: 900       Packets: %-8s  Bytes: 0           States: 0     ]\n  [ Inserted: uid 0 pid 4321 ]\n' "$1"; }
+reset
+{
+  echo 'pass out quick proto tcp from any to <dns_ok> port = domain flags S/SA keep state'; counters 1
+  echo 'pass out quick proto tcp from any to <dns_ok> port = domain-s flags S/SA keep state'; counters 2
+  echo 'pass out quick proto udp from any to <dns_ok> port = domain keep state'; counters 3
+  echo 'pass out quick proto udp from any to <dns_ok> port = 853 keep state'; counters 4
+  echo 'block return out quick on ! lo0 proto tcp from any to any port = domain'; counters 5
+  echo 'block return out quick on ! lo0 proto tcp from any to any port = domain-s'; counters 6
+  echo 'block return out quick on ! lo0 proto udp from any to any port = domain'; counters 7
+  echo 'block return out quick on ! lo0 proto udp from any to any port = 853'; counters 8
+  echo 'block return out quick proto tcp from any to <doh> port = https'; counters 90
+  echo 'block return out quick proto tcp from any to <doh> port = domain-s'; counters 91
+  echo 'block return out quick proto udp from any to <doh> port = 853'; counters 92
+} >"$fake/$anchor.rules"
+check "the block rule's packets for plain DNS over UDP" '[[ "$(pf_dns_packets "$anchor" block udp 53)" == 7 ]]'
+check "the block rule's packets for plain DNS over TCP" '[[ "$(pf_dns_packets "$anchor" block tcp 53)" == 5 ]]'
+check "the block rule's packets for DoT, not the DoH rule's" '[[ "$(pf_dns_packets "$anchor" block tcp 853)" == 6 ]]'
+check "a port pfctl shows by number" '[[ "$(pf_dns_packets "$anchor" block udp 853)" == 8 ]]'
+check "the pass rule's packets to the bootstrap addresses" '[[ "$(pf_dns_packets "$anchor" pass udp 53)" == 3 ]]'
+check "a rule shown with the port's number is matched too" \
+  'sed -i "" "s/to any port = domain\$/to any port = 53/" "$fake/$anchor.rules" && [[ "$(pf_dns_packets "$anchor" block udp 53)" == 7 ]]'
+check "a missing rule is an error, not zero" \
+  'grep -v "^block return out quick on ! lo0 proto udp" "$fake/$anchor.rules" >"$tmp/r" && mv "$tmp/r" "$fake/$anchor.rules" \
+   && ! pf_dns_packets "$anchor" block udp 53'
+touch "$fake/fail-rules"
+check "unreadable counters are an error" '! pf_dns_packets "$anchor" block tcp 53'
+reset
+check "an empty anchor is an error" '! pf_dns_packets "$anchor" block tcp 53'
+check "the snapshot never holds counters" \
+  'daemon_runs; counters 5 >>"$fake/$anchor.rules"; pf_save "$tmp/saved" && grep -q "dns_ok" "$tmp/saved/pf-anchors.txt" \
+   && ! grep -q Evaluations "$tmp/saved/pf-anchors.txt"'
 
 # launchd: a disabled test job is disabled again; one without an override is left without one.
 reset
