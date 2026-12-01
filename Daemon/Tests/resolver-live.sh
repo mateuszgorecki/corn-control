@@ -15,6 +15,12 @@
 #   5. switching a filter off waits out the cooldown: its domain stays blocked, `cornctl status` shows the
 #      waiting change, and it resolves once the cooldown is over;
 #   6. with the daemon killed, the resolver and pf keep blocking.
+# Step 4 also checks that a changed list reaches dnscrypt-proxy by SIGHUP: same PID, "Received SIGHUP" in
+# its log. Before anything changes it saves pf (filter, NAT and dummynet rules, every anchor, tables with
+# their addresses, options, on/off) and the test job's launchd override, and refuses to run when it
+# can't. Afterwards it undoes what the daemon does (its anchor, its reference in the filter rules, its pf
+# enable reference) and compares everything with what it saved. A restore that doesn't match fails the
+# run and keeps the saved state in its work directory.
 # Needs internet access (GitHub, the filtering upstream). Takes about 2 minutes.
 #
 #   sudo [PRODUCTS=dir] Daemon/Tests/resolver-live.sh [CORN_CONTROLD] [CORNCTL]
@@ -24,6 +30,8 @@ set -euo pipefail
 [[ $EUID -eq 0 ]] || { echo "FAIL: run with sudo (this test changes pf and the DNS settings, then restores them)" >&2; exit 1; }
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 root="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=system-state.sh
+source "$root/Daemon/Tests/system-state.sh"
 products="${PRODUCTS:-$root/.build/xcode/Build/Products/Debug}"
 daemon="$products/corn-controld"
 [[ -x "$daemon" ]] || daemon="$products/CornControl.app/Contents/MacOS/corn-controld"
@@ -44,6 +52,8 @@ resolver="$store/resolver"
 pid=""
 # Until the pre-flight checks pass nothing on the system has been touched, so only the work dir goes.
 trap 'rm -rf "$work"' EXIT
+# An interrupt goes through exit too, so the EXIT trap (this one, later cleanup) always runs.
+trap 'exit 130' INT TERM HUP
 
 services() { networksetup -listallnetworkservices | tail -n +2 | sed 's/^\*//'; }
 dns_of() { networksetup -getdnsservers "$1" 2>/dev/null | grep -v '^(' | grep -v "There aren't any" || true; }
@@ -53,11 +63,11 @@ cleanup() {
   set +e
   stop
   launchctl bootout "system/$label" 2>/dev/null
-  pfctl -q -a "$anchor" -F all 2>/dev/null
-  # The main ruleset as it was active before the test (not /etc/pf.conf, which may lack what others
-  # added at run time).
-  pfctl -q -f "$pf_saved" 2>/dev/null
-  (( pf_was_on )) || pfctl -q -d 2>/dev/null
+  local restored=1
+  # Our anchor emptied, the filter rules as they were (without our reference), the daemon's pf enable
+  # reference released; then everything compared with the snapshot.
+  pf_restore "$pf_saved" "$anchor" "$resolver/pf-enable-tokens.txt" || restored=0
+  launchd_restore "$label" "$label_was" || restored=0
   while IFS=$'\t' read -r svc servers; do
     [[ -n "$svc" ]] || continue
     # shellcheck disable=SC2086 # one argument per saved server
@@ -65,8 +75,12 @@ cleanup() {
   done <"$dns_saved"
   dscacheutil -flushcache; killall -HUP mDNSResponder 2>/dev/null
   chflags -R nouchg "$work" 2>/dev/null
-  rm -rf "$work"
-  # The daemon enables the job only when launchd has it disabled, so no override is left to remove.
+  if (( restored )); then
+    rm -rf "$work"
+  else
+    echo "RESTORE FAILED: the state saved before the test stays in $pf_saved; put it back by hand" >&2
+    exit 1
+  fi
 }
 fail() {
   echo "FAIL: $*" >&2
@@ -88,27 +102,34 @@ is_blocked() {
 # Waits up to $2 seconds for NAME $1 to be blocked / to resolve at 127.0.0.1.
 becomes_blocked() { for _ in $(seq "$2"); do is_blocked "$1" && return 0; sleep 1; done; return 1; }
 becomes_resolvable() { for _ in $(seq "$2"); do resolves "$1" && return 0; sleep 1; done; return 1; }
+resolver_pid() { launchctl print "system/$label" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }'; }
+# How many SIGHUP reloads dnscrypt-proxy has logged.
+sighups() { local n; n="$(grep -c 'Received SIGHUP signal' "$resolver/dnscrypt-proxy.log" 2>/dev/null)" || true; echo "${n:-0}"; }
 
-for f in /Library/LaunchDaemons/local.corn-control.dnscrypt-proxy.plist /usr/local/corn-control/etc/dnscrypt-proxy.toml; do
+# The same signs of corn-control-macos.sh's resolver the daemon checks (ScriptInstall).
+script_label=local.corn-control.dnscrypt-proxy
+launchctl print "system/$script_label" >/dev/null 2>&1 \
+  && fail "corn-control-macos.sh's resolver is installed ($script_label is loaded); run this on a machine without it"
+for f in /Library/LaunchDaemons/local.corn-control.dnscrypt-proxy.plist /usr/local/corn-control/bin/dnscrypt-proxy \
+  /usr/local/corn-control/etc/dnscrypt-proxy.toml; do
   [[ -e "$f" ]] && fail "corn-control-macos.sh's resolver is installed ($f); run this on a machine without it"
 done
 if lsof -nP -iUDP:53 2>/dev/null | awk 'NR>1 && $9 ~ /:53$/' | grep -q .; then fail "something already listens on port 53"; fi
 [[ -n "$(dq 8.8.8.8 apple.com)" ]] || fail "plain DNS to 8.8.8.8 does not work before the test, so pf can't be checked"
 
-# From here on the system changes; cleanup puts back each network service's DNS servers, the active main
-# ruleset and whether pf was on.
+# From here on the system changes; cleanup puts back each network service's DNS servers, pf's filter and
+# NAT rules, whether pf was on, and the test job's launchd override. Nothing starts unless all of it was
+# saved.
+pf_saved="$work/pf-before"
+mkdir -p "$pf_saved"
+pf_save "$pf_saved" || fail "can't read all of pf's state (rules, anchors, tables, options, on/off), so the test couldn't put it back"
+label_was="$(launchd_state "$label")" || fail "can't read launchd's overrides, so the test couldn't put $label's back"
 dns_saved="$work/dns-before.txt"
 : >"$dns_saved"
 while IFS= read -r svc; do
   [[ -n "$svc" ]] || continue
   printf '%s\t%s\n' "$svc" "$(dns_of "$svc" | tr '\n' ' ')" >>"$dns_saved"
 done < <(services)
-pf_was_on=0
-pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' && pf_was_on=1
-# pf wants scrub rules before translation (nat/rdr) before filter rules.
-pf_saved="$work/pf-before.conf"
-rules="$(pfctl -s rules 2>/dev/null || true)"
-{ grep -E '^scrub' <<<"$rules" || true; pfctl -s nat 2>/dev/null || true; grep -vE '^scrub' <<<"$rules" || true; } >"$pf_saved"
 trap cleanup EXIT
 
 cat >"$work/config.json" <<'EOF'
@@ -160,16 +181,28 @@ while IFS= read -r svc; do
 done < <(services)
 resolves apple.com || fail "apple.com does not resolve through 127.0.0.1"
 pfctl -a "$anchor" -s rules | grep -q "dns_ok" || fail "the anchor $anchor holds no DNS rules"
+if [[ "$(cat "$pf_saved/pf-enabled.txt")" == 0 ]]; then
+  [[ -s "$resolver/pf-enable-tokens.txt" ]] || fail "pf was off before the test, yet the daemon kept no enable reference to release"
+else
+  [[ ! -s "$resolver/pf-enable-tokens.txt" ]] || fail "pf was already on, yet the daemon took an enable reference"
+fi
 [[ -z "$(dq 8.8.8.8 apple.com)" ]] || fail "plain DNS to 8.8.8.8 still works"
 [[ -n "$(dq "$bootstrap" apple.com)" ]] || fail "the bootstrap address $bootstrap does not answer"
 is_blocked "$filter_domain" || fail "$filter_domain (filter Loosen) does not get the block answer"
 
-echo "4. a block's domain follows the block within seconds"
+echo "4. a block's domain follows the block within seconds, reread by SIGHUP"
 resolves "$block_domain" || fail "$block_domain does not resolve before its block starts"
+pid_before="$(resolver_pid)"
+[[ -n "$pid_before" ]] || fail "launchd shows no PID for $label"
+hups_before="$(sighups)"
 ctl enable Live
 start=$SECONDS
 becomes_blocked "$block_domain" 10 || fail "$block_domain still resolves 10 s after the block started"
 echo "   blocked after $((SECONDS - start)) s"
+[[ "$(resolver_pid)" == "$pid_before" ]] \
+  || fail "dnscrypt-proxy has a new PID ($pid_before -> $(resolver_pid)) after a list change: it was restarted, not reloaded"
+(( $(sighups) > hups_before )) || fail "dnscrypt-proxy's log shows no SIGHUP reload for the list change"
+echo "   same PID $pid_before, reloaded by SIGHUP"
 ctl disable Live
 start=$SECONDS
 becomes_resolvable "$block_domain" 10 || fail "$block_domain is still blocked 10 s after the block ended"

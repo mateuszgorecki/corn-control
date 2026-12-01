@@ -164,15 +164,18 @@ public protocol FileFlags: Sendable {
 /// Writes a file only when its contents change, atomically; with `flags`, the file is kept immutable and
 /// the flag is lifted only for the write.
 public enum GuardedFile {
-    /// Returns whether the file was written.
+    /// Returns whether the file was written. `written` runs as soon as the new contents are on disk, before
+    /// the flag goes back on, so a caller learns of the change even when that last step throws.
     @discardableResult
-    public static func write(_ data: Data, to url: URL, mode: Int = 0o644, flags: (any FileFlags)?) throws -> Bool {
+    public static func write(_ data: Data, to url: URL, mode: Int = 0o644, flags: (any FileFlags)?,
+                             written: () -> Void = {}) throws -> Bool {
         if (try? Data(contentsOf: url)) == data {
             try flags?.setImmutable(url, true)
             return false
         }
         try flags?.setImmutable(url, false)
         try AtomicFile.write(data, to: url, mode: mode)
+        written()
         try flags?.setImmutable(url, true)
         return true
     }

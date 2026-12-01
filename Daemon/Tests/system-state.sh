@@ -1,0 +1,120 @@
+# Saving and restoring what resolver-live.sh changes in pf and launchd. Sourced, not run. pfctl and
+# launchctl come from PATH, so Daemon/Tests/system-state-test.sh can check this against fakes without root.
+#
+# The daemon touches only the main ruleset's filter rules (adding its anchor reference with pfctl -m -R),
+# its own anchor, and pf's enabled state through an enable reference whose token it keeps in a file. The
+# restore undoes exactly that: it empties the anchor, loads the saved filter rules back (-R) and releases
+# those tokens (-X). It never loads NAT, tables, options or pf.conf. The snapshot it then compares covers
+# everything a load could have touched: filter, NAT and dummynet rules, every anchor with its rules, NAT
+# rules and tables, table contents, options (timeouts, limits, skipped interfaces, debug level) and
+# whether pf is on.
+
+# pf_snapshot DIR: pf's state as pfctl shows it, into DIR/pf-*.txt. Fails when any of it can't be read.
+pf_snapshot() {
+  local dir=$1 info ifaces on anchors a
+  pfctl -s rules >"$dir/pf-rules.txt" 2>/dev/null || return 1
+  pfctl -s nat >"$dir/pf-nat.txt" 2>/dev/null || return 1
+  pfctl -s dummynet >"$dir/pf-dummynet.txt" 2>/dev/null || return 1
+  pf_tables "" >"$dir/pf-tables.txt" || return 1
+  anchors="$(pfctl -s Anchors -v 2>/dev/null)" || return 1
+  : >"$dir/pf-anchors.txt"
+  while IFS= read -r a; do
+    a="$(sed 's/^[[:space:]]*//; s/[[:space:]]*$//' <<<"$a")"
+    [[ -n "$a" ]] || continue
+    {
+      echo "== anchor $a"
+      pfctl -a "$a" -s rules 2>/dev/null || return 1
+      pfctl -a "$a" -s nat 2>/dev/null || return 1
+      pf_tables "$a" || return 1
+    } >>"$dir/pf-anchors.txt" || return 1
+  done <<<"$anchors"
+  info="$(pfctl -s info 2>/dev/null)" || return 1
+  ifaces="$(pfctl -s Interfaces -v 2>/dev/null)" || return 1
+  {
+    pfctl -s timeouts 2>/dev/null || return 1
+    pfctl -s memory 2>/dev/null || return 1
+    # Only the skip flags: interfaces coming and going (VPNs, bridges) are not pf's state.
+    grep 'skip' <<<"$ifaces" || true
+    grep -o 'Debug: [A-Za-z]*' <<<"$info" || true
+  } >"$dir/pf-options.txt" || return 1
+  if grep -q 'Status: Enabled' <<<"$info"; then on=1
+  elif grep -q 'Status: Disabled' <<<"$info"; then on=0
+  else return 1
+  fi
+  echo "$on" >"$dir/pf-enabled.txt"
+}
+
+# pf_tables ANCHOR: the tables of an anchor ("" for the main ruleset) with their flags and addresses.
+pf_tables() {
+  local opt=() names t
+  [[ -n "$1" ]] && opt=(-a "$1")
+  names="$(pfctl ${opt[@]+"${opt[@]}"} -s Tables 2>/dev/null)" || return 1
+  pfctl ${opt[@]+"${opt[@]}"} -s Tables -v 2>/dev/null || return 1
+  while IFS= read -r t; do
+    t="$(sed 's/^[[:space:]]*//; s/[[:space:]]*$//' <<<"$t")"
+    [[ -n "$t" ]] || continue
+    echo "-- table $t"
+    pfctl ${opt[@]+"${opt[@]}"} -t "$t" -T show 2>/dev/null || return 1
+  done <<<"$names"
+}
+
+# pf_save DIR: a snapshot plus the filter rules to load back (normalization first, as pf wants it).
+# Fails when pf can't be read; the caller must not change pf then.
+pf_save() {
+  local dir=$1
+  pf_snapshot "$dir" || return 1
+  { grep -E '^scrub' "$dir/pf-rules.txt" || true; grep -vE '^scrub' "$dir/pf-rules.txt" || true; } >"$dir/pf-rules.conf"
+}
+
+# pf_restore DIR ANCHOR TOKENS: empties ANCHOR (its rules and tables, nothing global), loads the saved
+# filter rules back, releases the enable references listed in the file TOKENS (if it exists), then
+# compares pf with the saved snapshot. Prints every problem and fails if there is one.
+pf_restore() {
+  local dir=$1 anchor=$2 tokens=$3 problems="" after token part
+  pfctl -q -a "$anchor" -F rules 2>/dev/null || problems+="emptying the anchor $anchor's rules failed"$'\n'
+  pfctl -q -a "$anchor" -F Tables 2>/dev/null || problems+="emptying the anchor $anchor's tables failed"$'\n'
+  pfctl -q -m -R -f "$dir/pf-rules.conf" 2>/dev/null || problems+="loading the saved filter rules failed"$'\n'
+  if [[ -f "$tokens" ]]; then
+    while IFS= read -r token; do
+      [[ -n "$token" ]] || continue
+      pfctl -X "$token" >/dev/null 2>&1 || problems+="releasing the pf enable reference $token failed"$'\n'
+    done <"$tokens"
+  fi
+  after="$dir/after"
+  mkdir -p "$after"
+  if pf_snapshot "$after"; then
+    for part in rules nat dummynet tables anchors options enabled; do
+      cmp -s "$dir/pf-$part.txt" "$after/pf-$part.txt" \
+        || problems+="pf's $part differ from before the test ($dir/pf-$part.txt, $after/pf-$part.txt)"$'\n'
+    done
+  else
+    problems+="pf can't be read after the restore"$'\n'
+  fi
+  [[ -z "$problems" ]] && return 0
+  printf 'RESTORE FAILED: %s' "$problems" | sed '2,$s/^/RESTORE FAILED: /' >&2
+  return 1
+}
+
+# launchd_state LABEL: "disabled", "enabled" or "none" (no override) for a system job. Fails when launchd
+# can't be asked.
+launchd_state() {
+  local out
+  out="$(launchctl print-disabled system 2>/dev/null)" || return 1
+  out="$(sed 's/^[[:space:]]*//' <<<"$out")"
+  if grep -qxF -e "\"$1\" => disabled" -e "\"$1\" => true" <<<"$out"; then echo disabled
+  elif grep -qxF -e "\"$1\" => enabled" -e "\"$1\" => false" <<<"$out"; then echo enabled
+  else echo none
+  fi
+}
+
+# launchd_restore LABEL STATE: puts a job that was disabled back to disabled (the daemon enables a
+# disabled job before loading it), then checks the override is what it was. Prints a problem and fails
+# otherwise.
+launchd_restore() {
+  local now
+  if [[ "$2" == disabled ]]; then
+    launchctl disable "system/$1" 2>/dev/null || { echo "RESTORE FAILED: launchctl disable system/$1" >&2; return 1; }
+  fi
+  now="$(launchd_state "$1")" || { echo "RESTORE FAILED: can't read launchd's overrides for $1" >&2; return 1; }
+  [[ "$now" == "$2" ]] || { echo "RESTORE FAILED: launchd has $1 $now, before the test it was $2" >&2; return 1; }
+}
