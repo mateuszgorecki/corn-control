@@ -262,6 +262,10 @@ public struct DaemonController: Sendable {
             return requestUninstall(at: now)
         case .cancelUninstall:
             return cancelUninstall()
+        case let .addNotBrowser(id):
+            return addNotBrowser(id, at: now)
+        case let .removeNotBrowser(id):
+            return removeNotBrowser(id, at: now)
         }
     }
 
@@ -421,16 +425,45 @@ public struct DaemonController: Sendable {
         }
         // A new not-a-browser entry spares an app from every block, so it loosens each locked one.
         if !new.notBrowserIDs.isSubset(of: state.configuration.notBrowserIDs) {
-            for old in state.configuration.blocks
-            where engine.isLocked(old, state: state.lockState(old.id), at: now) && !blocked.contains(old.name) {
-                blocked.append(old.name)
-            }
+            for name in lockedBlockNames(at: now) where !blocked.contains(name) { blocked.append(name) }
         }
         guard blocked.isEmpty else {
             return .refused("the import loosens locked blocks or filters: \(blocked.joined(separator: ", ")); unlock them first")
         }
         if let problem = install(new, at: now) { return .failed(problem) }
         return .done("imported \(new.blocks.count) block\(new.blocks.count == 1 ? "" : "s")")
+    }
+
+    /// Names of the blocks whose lock is closed at `now`.
+    func lockedBlockNames(at now: Date) -> [String] {
+        state.configuration.blocks.filter { engine.isLocked($0, state: state.lockState($0.id), at: now) }.map(\.name)
+    }
+
+    /// Adds `id` to the not-a-browser list unless a block is locked (the entry spares the app from every block).
+    mutating func addNotBrowser(_ id: String, at now: Date) -> DaemonReply {
+        let id = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return .failed("empty bundle ID") }
+        if state.configuration.notBrowserIDs.contains(id.lowercased()) { return .done("\(id) is already marked as not a browser") }
+        let locked = lockedBlockNames(at: now)
+        guard locked.isEmpty else {
+            return .refused("marking an app as not a browser loosens locked blocks: \(locked.joined(separator: ", ")); unlock them first")
+        }
+        var configuration = state.configuration
+        configuration.notBrowsers.append(id)
+        if let problem = install(configuration, at: now) { return .failed(problem) }
+        return .done("marked \(id) as not a browser")
+    }
+
+    /// Takes every entry equal to `id` (case-insensitive) off the not-a-browser list.
+    mutating func removeNotBrowser(_ id: String, at now: Date) -> DaemonReply {
+        let id = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        var configuration = state.configuration
+        configuration.notBrowsers.removeAll { $0.lowercased() == id.lowercased() }
+        guard configuration.notBrowsers.count < state.configuration.notBrowsers.count else {
+            return .failed("\(id) is not on the not-a-browser list")
+        }
+        if let problem = install(configuration, at: now) { return .failed(problem) }
+        return .done("\(id) counts as a browser again")
     }
 
     /// Makes an authorized configuration current. Refuses an invalid one (returns why); drops lock state
