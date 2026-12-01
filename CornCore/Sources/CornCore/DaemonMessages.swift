@@ -1,0 +1,86 @@
+import Foundation
+
+/// A request from a client (`cornctl`, the app) to `corn-controld`. Blocks are named by name or UUID.
+public enum DaemonRequest: Codable, Hashable, Sendable {
+    case status
+    /// Configuration, lock state and ledger, for `list` and `policy`.
+    case snapshot
+    case addSite(block: String, rule: String)
+    case removeSite(block: String, rule: String)
+    case setEnabled(block: String, enabled: Bool)
+    /// Starts an unlock, or answers a random-text challenge when `text` is given.
+    case unlock(block: String, text: String?)
+    /// Replaces the whole configuration; every changed or removed block goes through the lock rules.
+    case importConfiguration(Configuration)
+}
+
+/// The daemon's answer.
+public enum DaemonReply: Codable, Hashable, Sendable {
+    case done(String)
+    /// A lock forbids the change.
+    case refused(String)
+    /// The request itself is wrong (unknown block, bad rule…).
+    case failed(String)
+    /// Text the user has to type back with `unlock --text`.
+    case challenge(block: String, text: String)
+    case status(StatusReport)
+    case snapshot(DaemonState)
+}
+
+/// Which blocks are in force now and how locked each one is.
+public struct StatusReport: Codable, Hashable, Sendable {
+    public var at: Date
+    public var blocks: [BlockStatus]
+
+    public init(at: Date, blocks: [BlockStatus]) {
+        self.at = at
+        self.blocks = blocks
+    }
+}
+
+public struct BlockStatus: Codable, Hashable, Sendable {
+    public enum Activity: Codable, Hashable, Sendable {
+        case disabled
+        /// Enabled, but outside its schedule.
+        case inactive
+        case blocking
+        case metering(remaining: TimeInterval)
+    }
+
+    public enum LockStatus: Codable, Hashable, Sendable {
+        /// No lock and no lock window.
+        case none
+        case locked
+        /// Loosening is allowed; `until` is `nil` when a lock window alone allows it right now.
+        case unlocked(until: Date?)
+        /// A delay unlock is counting down.
+        case waiting(until: Date)
+        /// A random-text challenge is waiting for an answer.
+        case challenge
+    }
+
+    public var id: UUID
+    public var name: String
+    public var activity: Activity
+    public var lock: LockStatus
+
+    public init(id: UUID, name: String, activity: Activity, lock: LockStatus) {
+        self.id = id
+        self.name = name
+        self.activity = activity
+        self.lock = lock
+    }
+
+    public var isActive: Bool {
+        switch activity {
+        case .blocking, .metering: true
+        case .disabled, .inactive: false
+        }
+    }
+}
+
+/// JSON encoding of requests and replies on the XPC wire.
+public enum DaemonWire {
+    public static func encode<T: Encodable>(_ value: T) throws -> Data { try JSONEncoder().encode(value) }
+    public static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T { try JSONDecoder().decode(type, from: data) }
+}

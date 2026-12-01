@@ -121,7 +121,9 @@ flowchart LR
 - **Unlock**: a sheet with random text (paste disabled, optionally hidden, cleared on error) or a delay countdown.
 
 ### 4. `cornctl`: CLI
-`status`, `list`, `start <block>`, `stop <block>`, `policy`. For scripts and for testing without the UI.
+`status`, `list`, `policy`, `add-site`, `remove-site`, `enable`, `disable`, `unlock`, `import --from FILE`, all over XPC to the daemon; `policy --config FILE` also works offline. For scripts and for testing without the UI.
+
+**Dev mode.** `corn-controld --dev DIR` runs the daemon as the current user with its store in `DIR`: it writes a LaunchAgent plist into `DIR`, bootstraps it into the user's launchd session (a Mach service needs launchd), follows the log and removes the job on Ctrl-C. Any local client may connect; no root or signing is needed. `cornctl --dev DIR …` reaches it. `Daemon/Tests/dev-smoke.sh` runs the whole flow end to end.
 
 ### 5. `CornCore`: shared library (Swift package)
 Pure logic, no system access, fully covered by `swift test`:

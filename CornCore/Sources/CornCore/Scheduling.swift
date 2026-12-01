@@ -10,6 +10,15 @@ public struct WeekClock: Sendable {
         self.calendar = c
     }
 
+    /// A clock in the system's current time zone, read afresh (the system zone is cached per process
+    /// until reset). The daemon takes a new one on every tick, so a time zone change applies at once.
+    public static func system() -> WeekClock {
+        NSTimeZone.resetSystemTimeZone()
+        var calendar = Calendar.current
+        calendar.timeZone = TimeZone.current
+        return WeekClock(calendar: calendar)
+    }
+
     /// Minutes since Monday 00:00 local time, in `0..<minutesPerWeek`.
     public func minuteOfWeek(_ date: Date) -> Int {
         let c = calendar.dateComponents([.weekday, .hour, .minute], from: date)
