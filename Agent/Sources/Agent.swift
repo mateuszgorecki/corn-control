@@ -47,6 +47,8 @@ final class Agent {
     /// Which block notices are due; its posted keys are saved to `noticeFile` so a restart repeats none.
     private var notices: NoticePlanner
     private let noticeFile: URL
+    /// Keys handed out before and not posted yet, so a retry is logged as one.
+    private var refusedNotices: Set<String> = []
 
     /// Tier 1: front tab about once a second, every tab every `fullScanInterval` seconds.
     /// Tier 2: the focused window every `tier2Interval` seconds (no background tabs), so a blocked page
@@ -251,15 +253,23 @@ final class Agent {
 
     // MARK: Notifications
 
-    /// Posts the block notices due under `policy` (the daemon's state plus unreported use), each once.
+    /// Posts the block notices due under `policy` (the daemon's state plus unreported use). A notice counts
+    /// as posted (and is saved) only once the notification centre took it; a refused one is retried later.
     private func postNotices(_ policy: EffectivePolicy) {
         guard let configuration = feed.configuration() else { return }
-        let due = notices.due(configuration: configuration, policy: policy, clock: WeekClock.system())
-        guard !due.isEmpty else { return }
-        savePosted()
-        for notice in due {
-            AgentLog.say("notice due: \(notice.title) (\(notice.key))")
-            post(notice.title, notice.body, identifier: notice.key)
+        for notice in notices.due(configuration: configuration, policy: policy, clock: WeekClock.system()) {
+            let retry = !refusedNotices.insert(notice.key).inserted
+            AgentLog.say("notice \(retry ? "retried" : "due"): \(notice.title) (\(notice.key))")
+            post(notice.title, notice.body, identifier: notice.key) { [weak self] posted in
+                guard let self else { return }
+                if posted {
+                    refusedNotices.remove(notice.key)
+                    notices.delivered(notice.key, at: Date())
+                    savePosted()
+                } else {
+                    notices.refused(notice.key, at: Date())
+                }
+            }
         }
     }
 
@@ -267,12 +277,14 @@ final class Agent {
         post("CornControl", message, identifier: UUID().uuidString)
     }
 
-    /// Posts a notification and logs it once the notification centre lists it as delivered.
-    private func post(_ title: String, _ body: String, identifier: String) {
+    /// Posts a notification, logs it once the notification centre lists it as delivered, and tells `done`
+    /// on the main actor whether the notification centre took it.
+    private func post(_ title: String, _ body: String, identifier: String, done: (@MainActor @Sendable (Bool) -> Void)? = nil) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil)) { error in
+            DispatchQueue.main.async { MainActor.assumeIsolated { done?(error == nil) } }
             if let error {
                 AgentLog.say("notification \(identifier) not posted: \(error.localizedDescription)")
                 return

@@ -3,13 +3,88 @@ import Testing
 @testable import CornCore
 
 @Suite struct NoticeTests {
-    /// Runs a planner over `times` (one evaluation each) and returns the titles posted at each.
-    func run(_ planner: inout NoticePlanner, _ blocks: [Block], usage: UsageLedger = [:], at times: [Date]) -> [[String]] {
+    /// Runs a planner over `times` (one evaluation each) and returns the titles due at each; the notification
+    /// centre takes every one unless `refuse` is set.
+    func run(_ planner: inout NoticePlanner, _ blocks: [Block], usage: UsageLedger = [:], at times: [Date],
+             refuse: Bool = false) -> [[String]] {
         let configuration = Configuration(blocks: blocks)
         return times.map { t in
             let policy = EffectivePolicy(configuration: configuration, at: t, usage: usage, clock: warsaw)
-            return planner.due(configuration: configuration, policy: policy, clock: warsaw).map(\.title)
+            let due = planner.due(configuration: configuration, policy: policy, clock: warsaw)
+            for n in due { if refuse { planner.refused(n.key, at: t) } else { planner.delivered(n.key, at: t) } }
+            return due.map(\.title)
         }
+    }
+
+    /// The start notice's body at `at`.
+    func startBody(_ block: Block, at: Date) -> String? {
+        var p = NoticePlanner()
+        let configuration = Configuration(blocks: [block])
+        return p.due(configuration: configuration, policy: EffectivePolicy(configuration: configuration, at: at, clock: warsaw), clock: warsaw)
+            .first { $0.title.hasSuffix(" started") }?.body
+    }
+
+    /// A notice is posted only once the notification centre takes it: while in flight it isn't handed out
+    /// again, a refused one comes back after the retry delay while it still applies (e.g. once notifications
+    /// are allowed), and only delivered keys survive a restart.
+    @Test func refusedNoticesAreRetriedAndOnlyDeliveredOnesCountAsPosted() throws {
+        let video = Block(name: "Video", web: ["video.example"], continuousBreak: .allowance(minutes: 30, reset: .day))
+        let t = local(2026, 12, 1, 18, 0)
+        let period = try #require(video.allowancePeriod(at: t, clock: warsaw)).period
+        let used: UsageLedger = [period: 1800]
+        let configuration = Configuration(blocks: [video])
+        func due(_ p: inout NoticePlanner, _ at: Date) -> [Notice] {
+            p.due(configuration: configuration, policy: EffectivePolicy(configuration: configuration, at: at, usage: used, clock: warsaw), clock: warsaw)
+        }
+        var p = NoticePlanner()
+        let first = due(&p, t)
+        #expect(first.map(\.title) == ["Video: allowance used up"])
+        #expect(due(&p, t + 1).isEmpty)  // in flight
+        #expect(p.posted.isEmpty)
+        p.refused(first[0].key, at: t + 1)
+        #expect(due(&p, t + 30).isEmpty)
+        #expect(NoticePlanner(posted: p.posted).posted.isEmpty)  // a restart now would try it again
+        let retry = due(&p, t + 61)
+        #expect(retry.map(\.key) == first.map(\.key))
+        p.delivered(retry[0].key, at: t + 62)
+        #expect(due(&p, t + 200).isEmpty)
+        var restarted = NoticePlanner(posted: p.posted)
+        #expect(due(&restarted, t + 300).isEmpty)
+        // A refused start notice is retried only while it is fresh.
+        var q = NoticePlanner()
+        #expect(run(&q, [focus], at: [local(2026, 12, 1, 17, 0)], refuse: true) == [["Focus started"]])
+        #expect(run(&q, [focus], at: [local(2026, 12, 1, 17, 1) + 5]) == [["Focus started"]])
+        var r = NoticePlanner()
+        _ = run(&r, [focus], at: [local(2026, 12, 1, 17, 0)], refuse: true)
+        #expect(run(&r, [focus], at: [local(2026, 12, 1, 17, 3)]) == [[]])
+    }
+
+    /// End times across DST in Europe/Warsaw: Sunday 01:00–04:00 ends at 04:00 local on the spring day
+    /// (29 March 2026, two hours after it starts) and on the autumn day (25 October 2026, four hours after).
+    @Test func endTimesFollowTheCalendarAcrossDST() throws {
+        let night = Block(name: "Night", mode: .scheduled, web: ["n.example"],
+                          segments: [Segment(day: 6, startMinute: 60, endMinute: 4 * 60)])
+        let spring = local(2026, 3, 29, 1, 0), autumn = local(2026, 10, 25, 1, 0)
+        #expect(startBody(night, at: spring) == "Blocking until 04:00.")
+        #expect(night.runEnd(at: spring, clock: warsaw) == spring + 2 * 3600)
+        #expect(startBody(night, at: autumn) == "Blocking until 04:00.")
+        #expect(night.runEnd(at: autumn, clock: warsaw) == autumn + 4 * 3600)
+        var p = NoticePlanner()
+        #expect(run(&p, [night], at: [autumn + 4 * 3600 - 60, autumn + 4 * 3600]) == [[], ["Night ended"]])
+    }
+
+    /// Sunday 02:00–02:30 on 25 October 2026 in Europe/Warsaw runs twice: 02:00 CEST and, after the clocks go
+    /// back, 02:00 CET. Each run gets its warning, start and end.
+    @Test func aRepeatedHourGivesEachRunItsNotices() {
+        let block = Block(name: "Twice", mode: .scheduled, web: ["t.example"],
+                          segments: [Segment(day: 6, startMinute: 2 * 60, endMinute: 2 * 60 + 30)])
+        let midnight = local(2026, 10, 25, 0, 0)  // 00:00 CEST
+        func at(_ hours: Double) -> Date { midnight + hours * 3600 }
+        var p = NoticePlanner(leadMinutes: 5)
+        let times = [at(2) - 300, at(2), at(2.5), at(3) - 300, at(3), at(3.5)]
+        #expect(run(&p, [block], at: times) == [["Twice starts in 5 min"], ["Twice started"], ["Twice ended"],
+                                                 ["Twice starts in 5 min"], ["Twice started"], ["Twice ended"]])
+        #expect(warsaw.hourMinute(at(3)) == "02:00")
     }
 
     /// Tuesday 17:00–19:00 blocking, 19:00–20:00 blocking too (one stretch of activity).

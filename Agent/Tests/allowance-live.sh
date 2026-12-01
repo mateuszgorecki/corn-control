@@ -8,7 +8,8 @@
 #   4. the agent posts an "allowance used up" notification for each block, once; the notification centre
 #      lists it as delivered (the agent reads it back and logs it); a restarted agent doesn't post it again.
 #      If notifications are not allowed for CornControlAgent (System Settings > Notifications), the check
-#      notes it and accepts the agent's refused post attempt instead, unless REQUIRE_NOTIFICATIONS=1.
+#      notes it and checks instead that the refused notice is not counted as posted: a restarted agent
+#      tries it again. REQUIRE_NOTIFICATIONS=1 fails the check when notifications are not allowed.
 # The agent runs with the dev test switch `--assume-active`, so no input events are needed. The
 # allowances reset per week, so the check doesn't depend on midnight (Monday 00:00 still resets them).
 # Needs the same grants as dev-live.sh (Automation and Accessibility for CornControlAgent, Accessibility
@@ -140,7 +141,14 @@ open -n "$agent" --args --dev "$store" --assume-active
 for _ in $(seq 50); do grep -q "policy source updated" "$store/agent.log" 2>/dev/null && break; sleep 0.2; done
 grep -q "policy source updated" "$store/agent.log" || fail "the restarted agent didn't reach the daemon"
 sleep 4
-! grep -q "notice due:" "$store/agent.log" || fail "the restarted agent posted a notice again: $(grep "notice due:" "$store/agent.log")"
-if [[ -n "$denied" ]]; then result="refused by the system (not allowed)"; else result="delivered"; fi
-echo "notifications: due once, $result, not repeated after a restart"
+if [[ -n "$denied" ]]; then
+  # Nothing was posted, so nothing counts as posted: the restarted agent tries each notice again.
+  for name in "Example site" Calculator; do
+    grep -q "notice due: $name: allowance used up" "$store/agent.log" || fail "the restarted agent didn't try $name's refused notice again"
+  done
+  echo "notifications: due once, refused by the system (not allowed), tried again after a restart"
+else
+  ! grep -q "notice due:" "$store/agent.log" || fail "the restarted agent posted a notice again: $(grep "notice due:" "$store/agent.log")"
+  echo "notifications: due once, delivered, not repeated after a restart"
+fi
 echo "allowance-live: ok"

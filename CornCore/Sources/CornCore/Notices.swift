@@ -20,36 +20,56 @@ public enum NoticeTiming {
     public static let defaultLeadMinutes = 5
     /// A start or end older than this isn't announced any more (the agent wasn't running when it happened).
     public static let staleAfter: TimeInterval = 120
+    /// A notice the system refused is tried again after this long while it still applies.
+    public static let retryAfter: TimeInterval = 60
 }
 
 /// Decides which notices are due at a moment, from the configuration and the effective policy (the daemon's
-/// state plus the agent's unreported use). Every event has a stable key and is posted once; `posted` is kept
-/// across agent restarts, so a restart never repeats a notice.
+/// state plus the agent's unreported use). Every event has a stable key. A key counts as posted only once the
+/// notification centre took it (`delivered`); `posted` is kept across agent restarts, so a restart never
+/// repeats a notice. A notice being submitted isn't handed out again, and one the system refused (e.g. while
+/// notifications aren't allowed) is handed out again after `NoticeTiming.retryAfter` while it still applies.
 public struct NoticePlanner: Sendable {
     /// How long before a block starts it is announced, and how much allowance left counts as "a few minutes".
     public var lead: TimeInterval
-    /// Keys already posted, with when they were.
+    /// Keys the notification centre took, with when.
     public private(set) var posted: [String: Date]
+    /// Keys handed out and not posted yet: when they may be handed out again (`distantFuture` while in flight).
+    private var waiting: [String: Date] = [:]
 
     public init(leadMinutes: Int = NoticeTiming.defaultLeadMinutes, posted: [String: Date] = [:]) {
         lead = TimeInterval(max(leadMinutes, 1) * 60)
         self.posted = posted
     }
 
-    /// The notices due at `policy.at` that weren't posted before; they count as posted from now on.
+    /// The notices due at `policy.at` that aren't posted, in flight or waiting for a retry; they count as in
+    /// flight until `delivered` or `refused`.
     public mutating func due(configuration: Configuration, policy: EffectivePolicy, clock: WeekClock) -> [Notice] {
         let now = policy.at
         posted = posted.filter { now.timeIntervalSince($0.value) <= Metering.retention }
-        var out: [Notice] = []
-        for notice in candidates(configuration: configuration, policy: policy, clock: clock) where posted[notice.key] == nil {
-            posted[notice.key] = now
-            out.append(notice)
+        let notices = candidates(configuration: configuration, policy: policy, clock: clock) { [posted, waiting] key in
+            posted[key] == nil && (waiting[key].map { $0 <= now } ?? true)
         }
-        return out
+        let keys = Set(notices.map(\.key))
+        waiting = waiting.filter { $0.value > now || keys.contains($0.key) }
+        for notice in notices { waiting[notice.key] = .distantFuture }
+        return notices
     }
 
-    /// Every notice the moment calls for, posted before or not.
-    func candidates(configuration: Configuration, policy: EffectivePolicy, clock: WeekClock) -> [Notice] {
+    /// The notification centre took the notice with `key`: it is never handed out again.
+    public mutating func delivered(_ key: String, at date: Date) {
+        waiting[key] = nil
+        posted[key] = date
+    }
+
+    /// The system refused the notice with `key`: it is handed out again after `NoticeTiming.retryAfter`.
+    public mutating func refused(_ key: String, at date: Date) {
+        waiting[key] = date.addingTimeInterval(NoticeTiming.retryAfter)
+    }
+
+    /// The notices the moment calls for whose key passes `wanted` (the costlier ones are worked out only then).
+    func candidates(configuration: Configuration, policy: EffectivePolicy, clock: WeekClock,
+                    wanted: (String) -> Bool = { _ in true }) -> [Notice] {
         let now = policy.at
         let active = [UUID: ActiveBlock](policy.active.map { ($0.block.id, $0) }, uniquingKeysWith: { a, _ in a })
         var out: [Notice] = []
@@ -57,11 +77,13 @@ public struct NoticePlanner: Sendable {
             let id = block.id.uuidString
             if block.mode == .scheduled {
                 if let a = active[block.id] {
-                    let start = block.runStart(at: now, clock: clock)
-                    if now.timeIntervalSince(start) <= NoticeTiming.staleAfter {
-                        let until = block.runEnd(at: now, clock: clock).map { " until \(clock.hourMinute($0))" } ?? ""
-                        out.append(Notice(key: "start/\(id)/\(Int(start.timeIntervalSince1970))", title: "\(block.name) started",
-                                          body: a.isBlocking ? "Blocking\(until)." : "Counting its allowance\(until)."))
+                    if let start = block.runStart(at: now, clock: clock) {
+                        let key = "start/\(id)/\(Int(start.timeIntervalSince1970))"
+                        if wanted(key) {
+                            let until = block.runEnd(at: now, clock: clock).map { " until \(clock.hourMinute($0))" } ?? ""
+                            out.append(Notice(key: key, title: "\(block.name) started",
+                                              body: a.isBlocking ? "Blocking\(until)." : "Counting its allowance\(until)."))
+                        }
                     }
                 } else {
                     if let end = block.runEnd(before: now, clock: clock) {
@@ -89,7 +111,7 @@ public struct NoticePlanner: Sendable {
                 }
             }
         }
-        return out
+        return out.filter { wanted($0.key) }
     }
 }
 
@@ -101,50 +123,64 @@ extension WeekClock {
     }
 }
 
+/// Schedules change only on whole minutes of local time. Time zones are whole minutes off UTC, so every
+/// change falls on a whole minute of absolute time too: the notice helpers below walk absolute minutes and
+/// ask the schedule at each, so a skipped or repeated hour at a DST change is seen as it is enforced.
 extension Block {
-    /// Start of the stretch of activity containing `now` (adjacent segments joined), looking back at most a week.
-    func runStart(at now: Date, clock: WeekClock) -> Date {
-        var start = now
-        for _ in 0...segments.count {
-            guard let a = activation(at: start, clock: clock), let s = a.segmentStart else { return start }
-            start = s
-            guard activation(at: s.addingTimeInterval(-1), clock: clock) != nil, now.timeIntervalSince(s) < 7 * 86400 else { return s }
-            start = s.addingTimeInterval(-1)
-        }
-        return start
+    /// Whether a scheduled block's segments cover `date` (as `activation(at:)`, cheaper).
+    func isScheduled(at date: Date, clock: WeekClock) -> Bool {
+        let m = clock.minuteOfWeek(date)
+        return segments.contains { $0.contains(minuteOfWeek: m) }
     }
 
-    /// End of the stretch of activity containing `now`, `nil` when it doesn't end within a week.
-    func runEnd(at now: Date, clock: WeekClock) -> Date? {
-        var t = now
-        for _ in 0...segments.count {
-            guard let a = activation(at: t, clock: clock), let i = a.segmentIndex, let s = a.segmentStart else { return t }
-            t = s.addingTimeInterval(TimeInterval(segments[i].duration * 60))
-            if now.distance(to: t) > 7 * 86400 { return nil }
-        }
-        return activation(at: t, clock: clock) == nil ? t : nil
+    /// Whole minutes of absolute time: the one at or before `date`.
+    static func minuteFloor(_ date: Date) -> Date {
+        Date(timeIntervalSinceReferenceDate: (date.timeIntervalSinceReferenceDate / 60).rounded(.down) * 60)
     }
 
-    /// The moment in the last `NoticeTiming.staleAfter` seconds (up to `now`) at which a stretch of activity
-    /// ended, if any. Schedules change only on whole minutes, so only minute boundaries are checked.
-    func runEnd(before now: Date, clock: WeekClock) -> Date? {
-        var t = Date(timeIntervalSinceReferenceDate: (now.timeIntervalSinceReferenceDate / 60).rounded(.down) * 60)
+    /// The moment in the last `NoticeTiming.staleAfter` seconds (up to `now`) at which the block went from
+    /// inactive to active, if any. A repeated local hour gives a second, distinct start.
+    func runStart(at now: Date, clock: WeekClock) -> Date? {
+        var t = Self.minuteFloor(now)
         while now.timeIntervalSince(t) <= NoticeTiming.staleAfter {
-            if activation(at: t, clock: clock) == nil, activation(at: t.addingTimeInterval(-1), clock: clock) != nil { return t }
+            if isScheduled(at: t, clock: clock), !isScheduled(at: t.addingTimeInterval(-60), clock: clock) { return t }
             t = t.addingTimeInterval(-60)
         }
         return nil
     }
 
-    /// The first start of a stretch of activity after `now` and at most `lead` seconds away.
-    func nextRunStart(after now: Date, within lead: TimeInterval, clock: WeekClock) -> Date? {
-        let thisWeek = clock.startOfWeek(now)
-        guard let nextWeek = clock.calendar.date(byAdding: .day, value: 7, to: thisWeek) else { return nil }
-        var starts: [Date] = []
-        for s in segments where s.isInWeek {
-            for week in [thisWeek, nextWeek] { starts.append(clock.atMinuteOfWeek(s.start, weekStart: week)) }
+    /// The moment the stretch of activity containing `now` ends, `nil` when not within 8 days.
+    func runEnd(at now: Date, clock: WeekClock) -> Date? {
+        var t = Self.minuteFloor(now)
+        for _ in 0..<(8 * minutesPerDay) {
+            t = t.addingTimeInterval(60)
+            if !isScheduled(at: t, clock: clock) { return t }
         }
-        return starts.filter { $0 > now && $0.timeIntervalSince(now) <= lead && activation(at: $0.addingTimeInterval(-1), clock: clock) == nil }
-            .min()
+        return nil
+    }
+
+    /// The moment in the last `NoticeTiming.staleAfter` seconds (up to `now`) at which a stretch of activity
+    /// ended, if any.
+    func runEnd(before now: Date, clock: WeekClock) -> Date? {
+        var t = Self.minuteFloor(now)
+        while now.timeIntervalSince(t) <= NoticeTiming.staleAfter {
+            if !isScheduled(at: t, clock: clock), isScheduled(at: t.addingTimeInterval(-60), clock: clock) { return t }
+            t = t.addingTimeInterval(-60)
+        }
+        return nil
+    }
+
+    /// The first moment after `now` and at most `lead` seconds away at which the block goes from inactive
+    /// to active.
+    func nextRunStart(after now: Date, within lead: TimeInterval, clock: WeekClock) -> Date? {
+        var t = Self.minuteFloor(now)
+        var before = isScheduled(at: t, clock: clock)
+        while true {
+            t = t.addingTimeInterval(60)
+            guard t.timeIntervalSince(now) <= lead else { return nil }
+            let active = isScheduled(at: t, clock: clock)
+            if active, !before { return t }
+            before = active
+        }
     }
 }
