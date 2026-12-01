@@ -94,7 +94,7 @@ flowchart LR
   D -- blocklists + block domains --> DNS
   AGENT -- Apple Events / Accessibility --> B
   AGENT -- NSWorkspace: terminate --> APPS
-  D -- libproc + SIGKILL, backstop --> APPS
+  D -- libproc + SIGTERM/SIGKILL, backstop --> APPS
 ```
 
 ### 1. `corn-controld`: root daemon, the single source of truth
@@ -103,7 +103,7 @@ flowchart LR
 - **Schedule engine**: every minute, on wake and on clock changes, works out which blocks are active and builds the **effective policy**: active web rules with exceptions, apps, allowance state.
 - **Lock logic**: every config change goes through the daemon. Tightening changes (adding a site, extending a schedule) are always allowed. Loosening changes (turning off, removing an entry, shortening) need an unlock. The UI can't bypass this because it can't write the files.
 - **Allowance ledger**: takes usage reports from the agent and handles resets (segment, day, week). A report adds no more than the wall-clock time since the previous one; negative entries and reports from the future are ignored. If the agent sends no report for 60 s, every allowance counts as used up until reports resume (fail closed: killing the agent never buys time). An edit that changes the period in progress (a split segment, another reset kind) carries the used time over to the new period.
-- **Backstop app blocking**: every few seconds lists processes (`proc_listallpids` + `proc_pidpath`) and kills those matching active rules, even if the agent is dead.
+- **Backstop app blocking**: every 2 s, while a blocking block has app rules, lists processes (`proc_listallpids` + `proc_pidpath`) and closes those its own policy blocks, even if the agent is dead: allowances count as used up once the agent has been silent for 60 s. A process matches through its executable and every `.app` bundle around it, so a rule for an app also catches its helpers. SIGTERM first, SIGKILL after 3 s if the same process is still there; each close is logged. Never closed: the kernel and launchd, accounts below 500 (root, `_` service accounts) and `nobody`, executables in the system's own folders (`/System/Library`, `/usr` except `/usr/local`, `/bin`, `/sbin`, `/Library/Apple`), the daemon itself and anything inside a bundle under the app's bundle ID prefix (the app and the agent). Apps the system ships in `/System/Applications` can be blocked. The dev daemon runs unprivileged and closes only its user's processes.
 - **Filters**: manages dnscrypt-proxy, pf and the blocklists (moved over from `corn-control-macos.sh`).
 - **XPC** (Mach service): only accepts clients signed with our Team ID (`NSXPCConnection.setCodeSigningRequirement`).
 
