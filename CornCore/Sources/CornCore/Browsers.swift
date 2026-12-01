@@ -69,6 +69,28 @@ public enum BrowserClassifier {
         return nil
     }
 
+    /// The bundle folders whose entries fingerprint an engine.
+    public static let engineFolders = ["Contents/MacOS", "Contents/Frameworks"]
+
+    /// Bundle-relative entries of `Contents/MacOS`, `Contents/Frameworks` and each framework's `Helpers`
+    /// (at most `limit` per folder), for `engine(contents:)`.
+    public static func contents(ofBundle bundlePath: String, limit: Int = 1000) -> [String] {
+        let fm = FileManager.default
+        func names(_ path: String) -> [String] { Array(((try? fm.contentsOfDirectory(atPath: path)) ?? []).prefix(limit)) }
+        var out: [String] = []
+        for sub in engineFolders {
+            let dir = bundlePath + "/" + sub
+            for name in names(dir) {
+                out.append("\(sub)/\(name)")
+                guard name.hasSuffix(".framework") else { continue }
+                for helpers in ["Helpers", "Versions/Current/Helpers"] {
+                    for h in names(dir + "/" + name + "/" + helpers) { out.append("\(sub)/\(name)/\(helpers)/\(h)") }
+                }
+            }
+        }
+        return out
+    }
+
     /// An app is a browser when it opens `https`, `http` and `public.html`, or embeds a browser engine,
     /// and neither the built-in list nor the user says it isn't one.
     public static func isBrowser(_ facts: AppBundleFacts, notBrowsers userList: Set<String> = []) -> Bool {

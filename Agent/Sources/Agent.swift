@@ -188,6 +188,7 @@ final class Agent {
             processes.append(RunningProcess(pid: pid, name: app.localizedName ?? url.lastPathComponent, identity: identity, browser: state))
         }
         browsers = browsers.filter { alive.contains($0.key) }
+        feed.setBrowsers(finder.browserIDs())
         for order in ClosePlanner.orders(for: processes, policy: policy, ownBundleID: ownBundleID) where terminator.close(pid: order.pid) {
             switch order.reason {
             case let .blockedApp(block): AgentLog.say("closing \(order.name) (pid \(order.pid)): blocked by \(block)")

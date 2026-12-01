@@ -43,7 +43,14 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
     let ticker = Ticker(queue: service.queue, now: time.now) { reason in service.tick(reason: reason) }
     ticker.start()
     resolver.start()
-    let watch = ProcessWatch(queue: service.queue, backstop: .current(onlyUID: onlyUID), now: time.now) { service.policy() }
+    let watch = ProcessWatch(queue: service.queue, backstop: .current(onlyUID: onlyUID), now: time.now) {
+        service.backstopInputs()
+    }
+    // The heartbeat tells the next start how long the daemon was not running.
+    let heartbeat = DispatchSource.makeTimerSource(queue: service.queue)
+    heartbeat.schedule(deadline: .now() + Heartbeat.interval, repeating: Heartbeat.interval, leeway: .seconds(1))
+    heartbeat.setEventHandler { service.beat() }
+    heartbeat.resume()
     if backstop {
         watch.start()
     } else {
@@ -51,7 +58,7 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
     }
     if cooldown != ResolverCooldown.standard { say("test switch: loosening filter changes wait \(Int(cooldown)) s") }
     say("corn-controld serving \(endpoint.serviceName), store \(store.directory.path)")
-    withExtendedLifetime((listener, ticker, watch, resolver)) { dispatchMain() }
+    withExtendedLifetime((listener, ticker, watch, resolver, heartbeat)) { dispatchMain() }
 }
 
 #if DEBUG

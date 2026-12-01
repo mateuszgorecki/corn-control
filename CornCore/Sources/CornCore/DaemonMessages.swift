@@ -53,15 +53,55 @@ public struct StatusReport: Codable, Hashable, Sendable {
     public var resolver: ResolverStatus?
     /// Set while the daemon ignores the system clock (`at` is then the time it trusts instead).
     public var clock: ClockTamper?
+    /// Since when the agent has been silent, while `usageReportsMissing`.
+    public var agentSilentSince: Date?
+    /// The daemon closes browsers: the agent is silent and a blocking block has paths or exceptions.
+    public var browsersClosed: Bool
+    /// The latest spans when the daemon was not running, oldest first.
+    public var outages: [DaemonOutage]
 
     public init(at: Date, blocks: [BlockStatus], usageReportsMissing: Bool = false, filters: [FilterStatus] = [],
-                resolver: ResolverStatus? = nil, clock: ClockTamper? = nil) {
+                resolver: ResolverStatus? = nil, clock: ClockTamper? = nil, agentSilentSince: Date? = nil,
+                browsersClosed: Bool = false, outages: [DaemonOutage] = []) {
         self.at = at
         self.blocks = blocks
         self.usageReportsMissing = usageReportsMissing
         self.filters = filters
         self.resolver = resolver
         self.clock = clock
+        self.agentSilentSince = agentSilentSince
+        self.browsersClosed = browsersClosed
+        self.outages = outages
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case at, blocks, usageReportsMissing, filters, resolver, clock, agentSilentSince, browsersClosed, outages
+    }
+
+    /// A daemon that doesn't report the agent's silence or outages sends none.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        at = try c.decode(Date.self, forKey: .at)
+        blocks = try c.decode([BlockStatus].self, forKey: .blocks)
+        usageReportsMissing = try c.decode(Bool.self, forKey: .usageReportsMissing)
+        filters = try c.decode([FilterStatus].self, forKey: .filters)
+        resolver = try c.decodeIfPresent(ResolverStatus.self, forKey: .resolver)
+        clock = try c.decodeIfPresent(ClockTamper.self, forKey: .clock)
+        agentSilentSince = try c.decodeIfPresent(Date.self, forKey: .agentSilentSince)
+        browsersClosed = try c.decodeIfPresent(Bool.self, forKey: .browsersClosed) ?? false
+        outages = try c.decodeIfPresent([DaemonOutage].self, forKey: .outages) ?? []
+    }
+
+    /// The lines about the agent's silence and the daemon's outages, for `cornctl status` and the app.
+    public var silenceLines: [String] {
+        var lines: [String] = []
+        if let since = agentSilentSince {
+            var line = "the agent has been silent since \(since.formatted(date: .abbreviated, time: .shortened))"
+            if browsersClosed { line += ": browsers are closed while a block with paths or exceptions is active" }
+            lines.append(line)
+        }
+        lines += outages.map(\.summary)
+        return lines
     }
 
     /// The least allowance left among the active blocks counting one, `nil` when none counts.

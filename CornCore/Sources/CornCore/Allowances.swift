@@ -6,10 +6,14 @@ public struct UsageReport: Codable, Hashable, Sendable {
     public var seconds: [AllowancePeriod: TimeInterval]
     /// The agent's clock when it made the report.
     public var at: Date
+    /// Bundle IDs of the apps the agent counts as browsers, for the daemon's backstop while the agent is
+    /// silent; `nil` from an agent that doesn't say.
+    public var browsers: [String]?
 
-    public init(seconds: [AllowancePeriod: TimeInterval], at: Date) {
+    public init(seconds: [AllowancePeriod: TimeInterval], at: Date, browsers: [String]? = nil) {
         self.seconds = seconds
         self.at = at
+        self.browsers = browsers
     }
 }
 

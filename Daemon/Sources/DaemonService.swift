@@ -21,6 +21,8 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     private var lastActive: [UUID: String] = [:]
     /// Whether the last status saw the agent silent, so the change is logged once.
     private var reportsMissing = false
+    /// Whether the backstop closed browsers at its last pass, so the change is logged once.
+    private var closingBrowsers = false
     /// Writes the resolver's files; told about every change.
     var resolver: ResolverService?
     /// The only time the daemon decides with.
@@ -34,8 +36,14 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         self.time = time
         // The agent gets `Metering.silenceLimit` from now to send its first usage report.
         let start = time.instant()
+        // A gap since the last heartbeat is an outage; written at once, so a crash loop still records it.
+        let beat = Heartbeat.started(at: start.date, saved: store.loadHeartbeat())
+        if let gap = beat.outages.last, gap.to == start.date { say(gap.summary) }
         controller = DaemonController(state: try store.load(), engine: LockEngine(clock: .system(), observed: start.observed),
-                                      lastUsageReport: start.date)
+                                      lastUsageReport: start.date, heartbeat: beat)
+        do { try store.saveHeartbeat(beat) } catch {
+            log.error("can't save the heartbeat: \(String(describing: error), privacy: .public)")
+        }
         let missing = presets ? Filter.missingPresets(in: controller.state.configuration) : []
         if !missing.isEmpty {
             // One state change saved at once, so an interrupted start adds all of them or none, and the next
@@ -131,14 +139,29 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         controller.engine.clock = clock
     }
 
-    /// The policy the daemon enforces now: its own ledger, allowances suspended while the agent is silent.
-    /// Call on `queue`.
-    func policy() -> EffectivePolicy {
+    /// What the process backstop enforces now: the policy with its own ledger (allowances suspended while
+    /// the agent is silent) and the browsers it closes while the agent is silent. Call on `queue`.
+    func backstopInputs() -> (policy: EffectivePolicy, browsers: BrowserBackstop?) {
         dispatchPrecondition(condition: .onQueue(queue))
         let now = now()
         // Log the agent going silent when it happens, not only at the next minute tick.
         if controller.usageReportsMissing(at: now) && !reportsMissing { report() }
-        return controller.policy(at: now)
+        let browsers = controller.browserBackstop(at: now)
+        if (browsers != nil) != closingBrowsers {
+            closingBrowsers = browsers != nil
+            say(closingBrowsers
+                ? "the agent is silent and \(browsers!.block.name) has paths or exceptions: closing browsers"
+                : "no longer closing browsers")
+        }
+        return (controller.policy(at: now), browsers)
+    }
+
+    /// Writes the heartbeat: when the daemon last ran, the agent's last report and its browsers. Call on `queue`.
+    func beat() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        do { try store.saveHeartbeat(controller.heartbeat(at: now())) } catch {
+            log.error("can't save the heartbeat: \(String(describing: error), privacy: .public)")
+        }
     }
 
     // MARK: Schedule

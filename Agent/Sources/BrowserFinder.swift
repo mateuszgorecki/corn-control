@@ -23,16 +23,30 @@ final class BrowserFinder {
         if let v = verdicts[path] { return v }
         let facts = AppBundleFacts(bundleID: bundleID, path: path,
                                    opensHTTPS: handlers.https.contains(path), opensHTTP: handlers.http.contains(path),
-                                   opensHTML: handlers.html.contains(path), contents: Self.contents(of: url))
+                                   opensHTML: handlers.html.contains(path), contents: BrowserClassifier.contents(ofBundle: path))
         let isBrowser = BrowserClassifier.isBrowser(facts)
         let v = Verdict(isBrowser: isBrowser, tabs: isBrowser ? Self.tabDictionary(of: url) : nil)
         verdicts[path] = v
+        bundleIDs[path] = bundleID
         if isBrowser {
             let engine = BrowserClassifier.engine(contents: facts.contents).map { ", engine \($0.rawValue)" } ?? ""
             AgentLog.say("browser: \(bundleID ?? path)\(engine), tier 1: \(v.tabs?.access.rawValue ?? "none")")
         }
         return v
     }
+
+    /// Bundle IDs of the browsers known now: every app LaunchServices registers for `https`, `http` and
+    /// `public.html`, and every running app classified as a browser. The daemon closes them while the agent
+    /// is silent and a block needs to see paths.
+    func browserIDs() -> Set<String> {
+        refreshHandlers()
+        let classified = verdicts.compactMap { path, v in v.isBrowser ? bundleIDs[path] ?? nil : nil }
+        return handlerBrowserIDs.union(classified)
+    }
+
+    private var handlerBrowserIDs: Set<String> = []
+    /// The bundle ID each classified path had.
+    private var bundleIDs: [String: String?] = [:]
 
     private func refreshHandlers() {
         guard Date().timeIntervalSince(handlersAt) > 60 else { return }
@@ -42,28 +56,16 @@ final class BrowserFinder {
         let new = (https: paths(ws.urlsForApplications(toOpen: URL(string: "https://example.com/")!)),
                    http: paths(ws.urlsForApplications(toOpen: URL(string: "http://example.com/")!)),
                    html: paths(ws.urlsForApplications(toOpen: UTType.html)))
-        if new != handlers { verdicts = [:] }
-        handlers = new
-    }
-
-    /// Bundle-relative entries of `Contents/MacOS`, `Contents/Frameworks` and each framework's `Helpers`.
-    static func contents(of app: URL) -> [String] {
-        let fm = FileManager.default
-        var out: [String] = []
-        for sub in ["Contents/MacOS", "Contents/Frameworks"] {
-            let dir = app.appendingPathComponent(sub)
-            for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
-                out.append("\(sub)/\(name)")
-                guard name.hasSuffix(".framework") else { continue }
-                let fw = dir.appendingPathComponent(name)
-                for helpers in ["Helpers", "Versions/Current/Helpers"] {
-                    for h in (try? fm.contentsOfDirectory(atPath: fw.appendingPathComponent(helpers).path)) ?? [] {
-                        out.append("\(sub)/\(name)/\(helpers)/\(h)")
-                    }
-                }
-            }
+        if new != handlers {
+            verdicts = [:]
+            bundleIDs = [:]
         }
-        return out
+        handlers = new
+        handlerBrowserIDs = Set(new.https.intersection(new.http).intersection(new.html).compactMap { path in
+            let id = Bundle(path: path)?.bundleIdentifier
+            let facts = AppBundleFacts(bundleID: id, path: path, opensHTTPS: true, opensHTTP: true, opensHTML: true)
+            return BrowserClassifier.isBrowser(facts) ? id : nil
+        })
     }
 
     /// Tier-1 capability from the dictionary named by `OSAScriptingDefinition` in the app's Info.plist.
