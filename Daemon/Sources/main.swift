@@ -35,7 +35,7 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
     // The root test mode writes test preference domains no browser reads.
     let resolver = ResolverService(queue: service.queue, store: store.directory, names: names, system: system,
                                    policies: names == .test ? BrowserPolicies.test : BrowserPolicies.production,
-                                   cooldown: cooldown, now: time.now) { service.resolverInputs() }
+                                   cooldown: cooldown, instant: time.instant) { service.resolverInputs() }
     service.resolver = resolver
     let listener = NSXPCListener(machServiceName: endpoint.serviceName)
     listener.delegate = service

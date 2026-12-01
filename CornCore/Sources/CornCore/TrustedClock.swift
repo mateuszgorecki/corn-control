@@ -3,10 +3,11 @@ import Foundation
 /// The daemon's time: the wall clock checked against a monotonic clock that keeps running through sleep.
 ///
 /// Trusted time advances with the monotonic clock. It follows the wall clock only by a slew of at most
-/// `slewRate` of the elapsed time, forward only while the two agree within `tamperThreshold`, so setting
-/// the clock forward never makes trusted time run faster than real time, and setting it back only slows it
-/// down. Across a reboot (the monotonic clock restarts) the wall clock is taken to have kept the offset it
-/// had at the last save, and trusted time never goes below the saved trusted time.
+/// `slewRate` of the elapsed time, and only while the two agree within `tamperThreshold`: a clock set
+/// further away doesn't change its pace at all. Across a reboot (the monotonic clock restarts) the wall
+/// clock is taken to have kept the offset it had at the last save, and trusted time never goes below the
+/// saved trusted time. A change made while the machine is off can't be told from downtime, so waits count
+/// `observed` time instead, which leaves downtime out.
 public struct TrustedClock: Codable, Hashable, Sendable {
     /// One reading of the system clocks.
     public struct Reading: Hashable, Sendable {
@@ -39,6 +40,9 @@ public struct TrustedClock: Codable, Hashable, Sendable {
     public private(set) var wall: Date
     /// The monotonic clock at the last reading.
     public private(set) var monotonic: TimeInterval
+    /// Observed time: seconds of monotonic time the daemon has seen pass, summed over boots. Time the
+    /// machine was off never counts, so waits measured in it can't be shortened by a reboot.
+    public private(set) var observed: TimeInterval = 0
     public private(set) var boot: String?
     /// Trusted time when the wall clock last moved away beyond `tamperThreshold`; `nil` while it agrees.
     public private(set) var tamperedSince: Date?
@@ -73,10 +77,10 @@ public struct TrustedClock: Codable, Hashable, Sendable {
             let elapsed = reading.monotonic - monotonic
             let expected = trusted.addingTimeInterval(elapsed)
             let drift = reading.wall.timeIntervalSince(expected)
-            let step = Self.slewRate * elapsed
-            // Forward only while the clocks agree: a clock set ahead never speeds trusted time up.
-            let forward = abs(drift) <= Self.tamperThreshold ? step : 0
-            trusted = expected.addingTimeInterval(min(max(drift, -step), forward))
+            // Only while the clocks agree: a clock set away from trusted time never changes its pace.
+            let step = abs(drift) <= Self.tamperThreshold ? Self.slewRate * elapsed : 0
+            trusted = expected.addingTimeInterval(min(max(drift, -step), step))
+            observed += elapsed
         }
         wall = reading.wall
         monotonic = reading.monotonic

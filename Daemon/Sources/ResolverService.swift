@@ -36,17 +36,17 @@ final class ResolverService: @unchecked Sendable {
     /// The guard's state, read on `queue` for status replies.
     private var guardState: ResolverStatus.State
     private var lastGuardPass: Date?
-    /// The daemon's trusted time; safe to call from any queue.
-    private let now: @Sendable () -> Date
+    /// The daemon's trusted and observed time; safe to call from any queue.
+    private let instant: @Sendable () -> (date: Date, observed: TimeInterval)
 
     /// `system` nil: dev mode, only files are written and no browser policy. `policies`: the preference
     /// domains written while Protection is on. `cooldown`: how long a loosening change waits.
     init(queue: DispatchQueue, store: URL, names: ResolverNames = .production, system: (any ResolverSystem & PolicySystem)?,
          policies: [DomainPolicy] = BrowserPolicies.production, cooldown: TimeInterval = ResolverCooldown.standard,
-         now: @escaping @Sendable () -> Date,
+         instant: @escaping @Sendable () -> (date: Date, observed: TimeInterval),
          inputs: @escaping () -> (filters: [Filter], blockDomains: Set<String>)) {
         self.queue = queue
-        self.now = now
+        self.instant = instant
         self.inputs = inputs
         let dir = Directory(store: store)
         cache = ListCache(directory: dir.lists)
@@ -67,6 +67,8 @@ final class ResolverService: @unchecked Sendable {
         config.timeoutIntervalForResource = 300
         session = URLSession(configuration: config)
     }
+
+    private func now() -> Date { instant().date }
 
     /// Where the lists and the resolver files live under the daemon's store.
     struct Directory {
@@ -108,9 +110,9 @@ final class ResolverService: @unchecked Sendable {
     /// enforced filters, a list or the block domains changed. Call on `queue`.
     func sync(refreshAll: Bool = false) {
         dispatchPrecondition(condition: .onQueue(queue))
-        let now = now()
+        let (now, observed) = instant()
         let (desired, blockDomains) = inputs()
-        if cooldown.update(desired: desired, at: now, cooldown: cooldownLength) { saveCooldown() }
+        if cooldown.update(desired: desired, at: now, observed: observed, cooldown: cooldownLength) { saveCooldown() }
         let filters = cooldown.enforced ?? desired
         // Lists of filters still enforced (a switched-off filter's lists stay until its cooldown ends).
         let sources = Set(filters.filter(\.enabled).flatMap(\.sources))

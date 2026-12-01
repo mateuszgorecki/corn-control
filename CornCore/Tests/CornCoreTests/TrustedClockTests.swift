@@ -36,6 +36,27 @@ struct Machine {
     /// The largest amount trusted time may run ahead of real time after `elapsed` seconds.
     func slack(_ elapsed: TimeInterval) -> TimeInterval { TrustedClock.slewRate * elapsed + 0.001 }
 
+    /// Takes a reading and hands its observed time to the controller's lock engine, as the daemon does.
+    func now(_ clock: inout TrustedClock, _ m: Machine, _ c: inout DaemonController) -> Date {
+        let date = clock.observe(m.reading)
+        c.engine.observed = clock.observed
+        return date
+    }
+
+    func delayed() -> DaemonController {
+        DaemonController(state: DaemonState(configuration: Configuration(blocks: [
+            Block(name: "Social", web: ["social.example"], lock: .delay(minutes: 30)),
+        ])), engine: engine, lastUsageReport: t0)
+    }
+
+    /// Whether loosening Social is refused at the machine's current moment.
+    func refused(_ clock: inout TrustedClock, _ m: Machine, _ c: inout DaemonController) -> Bool {
+        let at = now(&clock, m, &c)
+        var probe = c
+        if case .refused = probe.handle(.setEnabled(block: "Social", enabled: false), at: at) { return true }
+        return false
+    }
+
     /// Tuesday 9:00–17:00.
     var work: Block {
         Block(name: "Work", mode: .scheduled, web: ["video.example"],
@@ -69,21 +90,77 @@ struct Machine {
     @Test func forwardJumpDuringTheDelayLockKeepsItWaiting() {
         var m = Machine(t0)
         var clock = TrustedClock(m.reading)
-        var c = DaemonController(state: DaemonState(configuration: Configuration(blocks: [
-            Block(name: "Social", web: ["social.example"], lock: .delay(minutes: 30)),
-        ])), engine: engine, lastUsageReport: t0)
-        guard case .done = c.handle(.unlock(block: "Social", text: nil), at: clock.observe(m.reading)) else {
+        var c = delayed()
+        guard case .done = c.handle(.unlock(block: "Social", text: nil), at: now(&clock, m, &c)) else {
             Issue.record("unlock request"); return
         }
         m.pass(60)
         m.skew = 3600
         m.pass(30 * 60 - 61)
-        let now = clock.observe(m.reading)
-        guard case .refused = c.handle(.setEnabled(block: "Social", enabled: false), at: now) else {
-            Issue.record("the delay still runs one second before it ends in real time"); return
-        }
+        #expect(refused(&clock, m, &c), "the delay still runs one second before it ends in real time")
         m.pass(2)
-        #expect(c.handle(.setEnabled(block: "Social", enabled: false), at: clock.observe(m.reading)) == .done("disabled Social"))
+        #expect(!refused(&clock, m, &c))
+    }
+
+    /// The machine is switched off right after the request and switched on with the clock 2 h ahead, which
+    /// can't be told from 2 h of downtime: the delay still needs 30 minutes the daemon saw pass.
+    @Test func anUnobservedForwardRebootDoesNotShortenTheDelay() throws {
+        var m = Machine(t0)
+        var clock = TrustedClock(m.reading)
+        var c = delayed()
+        _ = c.handle(.unlock(block: "Social", text: nil), at: now(&clock, m, &c))
+        m.pass(5)
+        _ = now(&clock, m, &c)
+        let saved = try #require(try reload(clock))
+
+        m.reboot(after: 60, "boot-2")
+        m.skew = 2 * 3600
+        clock = TrustedClock(m.reading, saved: saved)
+        #expect(!clock.isTampered)  // looks like downtime
+        #expect(clock.observed == saved.observed)
+        m.pass(30 * 60 - 6)
+        #expect(refused(&clock, m, &c))
+        m.pass(2)
+        #expect(!refused(&clock, m, &c))
+    }
+
+    /// A clock kept just under the threshold ahead slews trusted time forward, but a delay counts observed
+    /// time too, so it doesn't end even a fraction of a second early.
+    @Test func slewingDoesNotShortenTheDelay() {
+        var m = Machine(t0)
+        var clock = TrustedClock(m.reading)
+        var c = delayed()
+        _ = c.handle(.unlock(block: "Social", text: nil), at: now(&clock, m, &c))
+        m.skew = 59
+        for _ in 0..<29 {
+            m.pass(60)
+            _ = now(&clock, m, &c)
+        }
+        m.pass(59.8)  // 0.2 s before the real end; slewed trusted time is already past it
+        #expect(refused(&clock, m, &c))
+        #expect(clock.trusted >= t0.addingTimeInterval(30 * 60))
+        m.pass(0.3)
+        #expect(!refused(&clock, m, &c))
+    }
+
+    /// A clock just under the threshold behind slows trusted time, but the unlock window still ends when
+    /// its observed time runs out.
+    @Test func anUnlockWindowEndsAtTheEarlierDeadline() {
+        var m = Machine(t0)
+        var clock = TrustedClock(m.reading)
+        var c = delayed()
+        _ = c.handle(.unlock(block: "Social", text: nil), at: now(&clock, m, &c))
+        m.pass(30 * 60)
+        c.tick(at: now(&clock, m, &c))
+        #expect(!refused(&clock, m, &c))  // unlocked for 15 minutes from here
+        m.skew = -59
+        for _ in 0..<14 {
+            m.pass(60)
+            _ = now(&clock, m, &c)
+        }
+        m.pass(60.1)  // 0.1 s after the real end; slewed trusted time is still before it
+        #expect(refused(&clock, m, &c))
+        #expect(clock.trusted < t0.addingTimeInterval(45 * 60))
     }
 
     @Test func forwardJumpDuringTheResolverCooldownDoesNotEndIt() {
@@ -94,19 +171,48 @@ struct Machine {
         var m = Machine(t0)
         var clock = TrustedClock(m.reading)
         var c = ResolverCooldown()
-        c.update(desired: [adult], at: clock.observe(m.reading), cooldown: cooldown)
-        c.update(desired: [off], at: clock.observe(m.reading), cooldown: cooldown)
+        func update(_ filters: [Filter]) {
+            let date = clock.observe(m.reading)
+            c.update(desired: filters, at: date, observed: clock.observed, cooldown: cooldown)
+        }
+        update([adult])
+        update([off])
         #expect(c.enforced == [adult])
 
         m.pass(10)
         m.skew = cooldown + 3600
-        c.update(desired: [off], at: clock.observe(m.reading), cooldown: cooldown)
+        update([off])
         #expect(c.enforced == [adult])
         m.pass(cooldown - 11)
-        c.update(desired: [off], at: clock.observe(m.reading), cooldown: cooldown)
+        update([off])
         #expect(c.enforced == [adult])
         m.pass(2)
-        c.update(desired: [off], at: clock.observe(m.reading), cooldown: cooldown)
+        update([off])
+        #expect(c.enforced == [off])
+    }
+
+    @Test func anUnobservedForwardRebootDoesNotShortenTheResolverCooldown() throws {
+        let cooldown = ResolverCooldown.standard
+        let adult = Filter(name: "Adult", extraDomains: ["one.example"])
+        var off = adult
+        off.enabled = false
+        var m = Machine(t0)
+        var clock = TrustedClock(m.reading)
+        var c = ResolverCooldown()
+        c.update(desired: [adult], at: clock.observe(m.reading), observed: clock.observed, cooldown: cooldown)
+        c.update(desired: [off], at: clock.observe(m.reading), observed: clock.observed, cooldown: cooldown)
+        let saved = try #require(try reload(clock))
+
+        m.reboot(after: 60, "boot-2")
+        m.skew = cooldown + 3600
+        clock = TrustedClock(m.reading, saved: saved)
+        c.update(desired: [off], at: clock.trusted, observed: clock.observed, cooldown: cooldown)
+        #expect(c.enforced == [adult])
+        m.pass(cooldown - 1)
+        c.update(desired: [off], at: clock.observe(m.reading), observed: clock.observed, cooldown: cooldown)
+        #expect(c.enforced == [adult])
+        m.pass(2)
+        c.update(desired: [off], at: clock.observe(m.reading), observed: clock.observed, cooldown: cooldown)
         #expect(c.enforced == [off])
     }
 
@@ -148,7 +254,8 @@ struct Machine {
         #expect(c.status(at: now).blocks[0].activity == .allowanceUsedUp)
     }
 
-    @Test func backwardJumpOnlySlowsTrustedTime() {
+    /// While flagged, trusted time keeps real pace: a clock set back doesn't slow it down.
+    @Test func backwardJumpDoesNotSlowTrustedTime() {
         var m = Machine(t0)
         var clock = TrustedClock(m.reading)
         m.pass(1)
@@ -156,8 +263,7 @@ struct Machine {
         for _ in 0..<120 {
             m.pass(60)
             let now = clock.observe(m.reading)
-            #expect(now <= m.real)
-            #expect(m.real.timeIntervalSince(now) <= TrustedClock.slewRate * m.real.timeIntervalSince(t0) + 0.001)
+            #expect(abs(now.timeIntervalSince(m.real)) < 0.001)
         }
         #expect(clock.isTampered)
         // Setting the clock right again trusts it again.
@@ -189,6 +295,7 @@ struct Machine {
         let after = TrustedClock(m.reading, saved: saved)
         #expect(after.trusted <= m.real)
         #expect(abs(after.trusted.timeIntervalSince(m.real)) < 1)
+        #expect(after.observed == saved.observed)  // the 2 minutes off don't count
         #expect(after.isTampered)
         let c = DaemonController(state: DaemonState(configuration: Configuration(blocks: [work])), engine: engine,
                                  lastUsageReport: t0)
@@ -260,6 +367,25 @@ struct Machine {
         }
         #expect(abs(clock.offset) < 1)
         #expect(!clock.isTampered)
+    }
+
+    /// A report from ahead of the daemon's time is refused whole: the agent keeps the use and resends it.
+    @Test func aReportFromTheFutureIsRefusedNotAcknowledged() {
+        let video = Block(name: "Video", mode: .scheduled, web: ["video.example"],
+                          segments: [Segment(day: 1, startMinute: 0, endMinute: 24 * 60, breakRule: .allowance(minutes: 5, reset: .day))])
+        let today = AllowancePeriod(blockID: video.id, reset: .day, start: local(2026, 12, 1, 0, 0))
+        var c = DaemonController(state: DaemonState(configuration: Configuration(blocks: [video])), engine: engine,
+                                 lastUsageReport: t0)
+        guard case .failed = c.handle(.reportUsage(UsageReport(seconds: [today: 20], at: t0 + 33)), at: t0 + 30) else {
+            Issue.record("a report from the future must fail"); return
+        }
+        #expect(c.state.usage[today] == nil)
+        #expect(c.lastUsageReport == t0)
+        // Sent again with the daemon's time: recorded, capped from the last recorded report.
+        guard case .snapshot = c.handle(.reportUsage(UsageReport(seconds: [today: 20], at: t0 + 31)), at: t0 + 31) else {
+            Issue.record("the resent report is recorded"); return
+        }
+        #expect(c.state.usage[today] == 20)
     }
 
     @Test func tamperSummaryReadsWell() {

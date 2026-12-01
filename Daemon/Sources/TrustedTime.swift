@@ -19,12 +19,16 @@ final class TrustedTime: @unchecked Sendable {
         save()
     }
 
-    /// Trusted time now. Logs when the system clock starts or stops being ignored.
-    func now() -> Date {
-        let (date, before, after) = lock.withLock {
+    /// Trusted time now.
+    @Sendable func now() -> Date { instant().date }
+
+    /// Trusted time and observed time (`TrustedClock.observed`, what waits count) from one reading.
+    /// Logs when the system clock starts or stops being ignored.
+    @Sendable func instant() -> (date: Date, observed: TimeInterval) {
+        let (date, observed, before, after) = lock.withLock {
             let before = clock.tamper
             let date = clock.observe(Self.reading(boot: boot))
-            return (date, before, clock.tamper)
+            return (date, clock.observed, before, clock.tamper)
         }
         if before == nil, let after {
             say("clock tampering: \(after.summary)")
@@ -33,7 +37,7 @@ final class TrustedTime: @unchecked Sendable {
             say("the system clock agrees with trusted time again")
             save()
         }
-        return date
+        return (date, observed)
     }
 
     /// The tamper state for `status`; `nil` while the system clock is trusted.
