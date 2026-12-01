@@ -52,6 +52,12 @@ final class PolicyFeed: @unchecked Sendable {
         return lock.withLock { account.policy(at: date, clock: clock) }
     }
 
+    /// The system's schedule clock with the daemon's reboot holds from the last known state.
+    func clock() -> WeekClock {
+        let clock = WeekClock.system()
+        return lock.withLock { account.clock(clock) }
+    }
+
     /// The lock state per block from the last known daemon state (empty before the first answer).
     func lockStates() -> [UUID: LockState] {
         lock.withLock { account.state?.locks ?? [:] }

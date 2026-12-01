@@ -13,10 +13,18 @@ public struct UsageAccount: Sendable {
     public init() {}
 
     /// The policy at `date` from the last known daemon state plus unreported use; `nil` before the first answer.
+    /// The daemon's reboot holds go onto `clock`.
     public func policy(at date: Date, clock: WeekClock) -> EffectivePolicy? {
         guard let state else { return nil }
         let usage = state.usage.adding(meter.pending).adding(inFlight)
-        return EffectivePolicy(configuration: state.configuration, at: date, usage: usage, clock: clock)
+        return EffectivePolicy(configuration: state.configuration, at: date, usage: usage, clock: self.clock(clock))
+    }
+
+    /// `clock` with the daemon's reboot holds from the last state.
+    public func clock(_ clock: WeekClock) -> WeekClock {
+        var clock = clock
+        clock.holds = state?.holds ?? []
+        return clock
     }
 
     /// Counts one meter tick (see `UsageMeter.tick`); returns the blocks counted.

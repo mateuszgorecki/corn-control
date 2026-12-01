@@ -21,8 +21,10 @@ setvbuf(stdout, nil, _IOLBF, 0)
 /// set it up, so no list is fetched from the internet).
 /// `system` runs the resolver and writes the browser policies for real (production and the root test mode,
 /// which uses test names and test preference domains); without it only the resolver's files are written. `cooldown` is how long a loosening filter change waits.
+/// `networkTime` asks network time after a reboot (production only: the dev daemon keeps its reboot holds,
+/// the offline fallback, and fetches nothing).
 func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID: UInt32? = nil,
-           backstop: Bool = true, presets: Bool = false, system: SystemResolver? = nil,
+           backstop: Bool = true, presets: Bool = false, networkTime: Bool = false, system: SystemResolver? = nil,
            names: ResolverNames = .production, cooldown: TimeInterval = ResolverCooldown.standard) -> Never {
     let service: DaemonService
     let time = TrustedTime(store: store)
@@ -43,6 +45,8 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
     let ticker = Ticker(queue: service.queue, now: time.now) { reason in service.tick(reason: reason) }
     ticker.start()
     resolver.start()
+    let check = NetworkTimeCheck(queue: service.queue, time: time) { back in service.timeConfirmed(back: back) }
+    if networkTime { check.start() }
     let watch = ProcessWatch(queue: service.queue, backstop: .current(onlyUID: onlyUID), now: time.now) {
         service.backstopInputs()
     }
@@ -58,7 +62,7 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
     }
     if cooldown != ResolverCooldown.standard { say("test switch: loosening filter changes wait \(Int(cooldown)) s") }
     say("corn-controld serving \(endpoint.serviceName), store \(store.directory.path)")
-    withExtendedLifetime((listener, ticker, watch, resolver, heartbeat)) { dispatchMain() }
+    withExtendedLifetime((listener, ticker, watch, resolver, heartbeat, check)) { dispatchMain() }
 }
 
 #if DEBUG
@@ -85,7 +89,7 @@ case .production:
         say("no usable Team ID in my signature: every XPC client will be refused (use --dev DIR for development)")
     }
     serve(store: Store(directory: Store.productionDirectory), endpoint: .production, clients: clients, presets: true,
-          system: SystemResolver())
+          networkTime: true, system: SystemResolver())
 case let .devLauncher(directory):
     do { try DevLauncher.run(directory: URL(fileURLWithPath: directory), switches: options.switches) } catch {
         FileHandle.standardError.write(Data("corn-controld: \(error)\n".utf8))

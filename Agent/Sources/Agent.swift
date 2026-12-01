@@ -201,7 +201,7 @@ final class Agent {
     /// Closes System Settings while it shows the Date & Time or Login Items pane and a locked block is blocking
     /// (every `tier2Interval` seconds, so it closes within 2 s of opening).
     private func guardSettings(_ policy: EffectivePolicy) {
-        let engine = LockEngine(clock: WeekClock.system())
+        let engine = LockEngine(clock: feed.clock())
         let locks = feed.lockStates()
         guard SettingsGuard.guardingBlock(policy: policy, locks: locks, engine: engine) != nil else { return }
         let settings = NSRunningApplication.runningApplications(withBundleIdentifier: SettingsGuard.settingsBundleID)
@@ -299,7 +299,7 @@ final class Agent {
     /// it was worked out from). A notice counts as posted (and is saved) only once the notification centre took
     /// it; a refused one is retried later.
     private func postNotices(_ policy: EffectivePolicy) {
-        for notice in notices.due(policy: policy, clock: WeekClock.system()) {
+        for notice in notices.due(policy: policy, clock: feed.clock()) {
             let refusals = notices.refusals(of: notice.key)
             AgentLog.say("notice \(refusals > 0 ? "retried after \(refusals) refusal\(refusals == 1 ? "" : "s")" : "due"): \(notice.title) (\(notice.key))")
             post(notice.title, notice.body, identifier: notice.key) { [weak self] posted in

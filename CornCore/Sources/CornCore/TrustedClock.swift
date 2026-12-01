@@ -6,8 +6,9 @@ import Foundation
 /// `slewRate` of the elapsed time, and only while the two agree within `tamperThreshold`: a clock set
 /// further away doesn't change its pace at all. Across a reboot (the monotonic clock restarts) the wall
 /// clock is taken to have kept the offset it had at the last save, and trusted time never goes below the
-/// saved trusted time. A change made while the machine is off can't be told from downtime, so waits count
-/// `observed` time instead, which leaves downtime out.
+/// saved trusted time. A change made while the machine is off can't be told from downtime: waits count
+/// `observed` time instead, which leaves downtime out, and each reboot leaves a `RebootHold` that keeps
+/// what was in force at shutdown until network time confirms the downtime (`confirm`).
 public struct TrustedClock: Codable, Hashable, Sendable {
     /// One reading of the system clocks.
     public struct Reading: Hashable, Sendable {
@@ -46,6 +47,27 @@ public struct TrustedClock: Codable, Hashable, Sendable {
     public private(set) var boot: String?
     /// Trusted time when the wall clock last moved away beyond `tamperThreshold`; `nil` while it agrees.
     public private(set) var tamperedSince: Date?
+    /// Downtime of reboots since the last confirmation, oldest first; empty while time is confirmed.
+    public private(set) var holds: [RebootHold] = []
+
+    /// At most this many holds are kept (the oldest goes first).
+    public static let maxHolds = 16
+
+    enum CodingKeys: String, CodingKey {
+        case trusted, wall, monotonic, observed, boot, tamperedSince, holds
+    }
+
+    /// Reads a saved clock; one saved before holds existed has none.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        trusted = try c.decode(Date.self, forKey: .trusted)
+        wall = try c.decode(Date.self, forKey: .wall)
+        monotonic = try c.decode(TimeInterval.self, forKey: .monotonic)
+        observed = try c.decode(TimeInterval.self, forKey: .observed)
+        boot = try c.decodeIfPresent(String.self, forKey: .boot)
+        tamperedSince = try c.decodeIfPresent(Date.self, forKey: .tamperedSince)
+        holds = try c.decodeIfPresent([RebootHold].self, forKey: .holds) ?? []
+    }
 
     /// Starts from `reading`, or continues `saved` (the clock as the daemon last stored it).
     public init(_ reading: Reading, saved: TrustedClock? = nil) {
@@ -72,7 +94,15 @@ public struct TrustedClock: Codable, Hashable, Sendable {
         if reading.boot != boot || reading.monotonic < monotonic {
             // A new boot: the clock has kept its offset while the machine was off, at best. Never earlier
             // than the last trusted time.
+            let before = trusted
             trusted = max(reading.wall.addingTimeInterval(-offset), trusted)
+            // The downtime may be a clock set forward: hold what was in force until it is confirmed.
+            let gap = trusted.timeIntervalSince(before)
+            if gap > 0 {
+                for i in holds.indices { holds[i].skipped += gap }
+                holds.append(RebootHold(since: before, skipped: gap))
+                holds = Array(holds.suffix(Self.maxHolds))
+            }
         } else {
             let elapsed = reading.monotonic - monotonic
             let expected = trusted.addingTimeInterval(elapsed)
@@ -85,12 +115,35 @@ public struct TrustedClock: Codable, Hashable, Sendable {
         wall = reading.wall
         monotonic = reading.monotonic
         boot = reading.boot
+        holds.removeAll { trusted.timeIntervalSince($0.since) - $0.skipped > RebootHold.lifetime }
+        updateTamper()
+        return trusted
+    }
+
+    /// Checks trusted time against `network` (a trusted source's time at `reading`) while holds wait for it.
+    /// Network time within `tamperThreshold` of trusted time, or ahead of it, confirms the downtime. Network
+    /// time behind it means the clock was set forward while the machine was off: trusted time goes back to
+    /// it, but never below the last saved time plus the time seen since the boot. Either way the holds go.
+    /// Returns how far trusted time went back (0 when it didn't).
+    @discardableResult
+    public mutating func confirm(network: Date, at reading: Reading) -> TimeInterval {
+        observe(reading)
+        guard let last = holds.last else { return 0 }
+        let before = trusted
+        if network < trusted.addingTimeInterval(-Self.tamperThreshold) {
+            trusted = max(network, trusted.addingTimeInterval(-last.skipped))
+        }
+        holds = []
+        updateTamper()
+        return before.timeIntervalSince(trusted)
+    }
+
+    private mutating func updateTamper() {
         if abs(offset) > Self.tamperThreshold {
             if tamperedSince == nil { tamperedSince = trusted }
         } else {
             tamperedSince = nil
         }
-        return trusted
     }
 
     /// What `status` shows while the clock is ignored; `nil` while it is trusted.

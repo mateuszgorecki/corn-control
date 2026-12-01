@@ -172,7 +172,7 @@ extension Block {
             minute += 60
         }
         return moments.compactMap { moment in
-            allowancePeriod(at: moment, clock: clock).flatMap { $0.period == period ? $0.minutes : nil }
+            allowancePeriods(at: moment, clock: clock).first { $0.period == period }?.minutes
         }.max()
     }
 }

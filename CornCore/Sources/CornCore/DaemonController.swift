@@ -174,7 +174,17 @@ public struct DaemonController: Sendable {
     public var redactedState: DaemonState {
         var s = state
         for id in s.locks.keys { s.locks[id]?.challenge = nil }
+        s.holds = clock.holds.isEmpty ? nil : clock.holds
         return s
+    }
+
+    /// Trusted time went back to `now` (network time showed the clock was set forward while the machine
+    /// was off): the agent's stamps from ahead of it are brought back, so its next report counts from here
+    /// and its silence isn't put off.
+    public mutating func clockMovedBack(to now: Date) {
+        lastUsageReport = lastUsageReport.map { min($0, now) }
+        meteredUntil = meteredUntil.map { min($0, now) }
+        agentHeardAt = agentHeardAt.map { min($0, now) }
     }
 
     /// Applies one request. Locks are advanced to `now` first, so an elapsed delay counts at once.

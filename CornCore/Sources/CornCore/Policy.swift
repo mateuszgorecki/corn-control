@@ -33,8 +33,11 @@ public struct EffectivePolicy: Sendable {
         at = date
         active = configuration.blocks.compactMap { block in
             guard block.activation(at: date, clock: clock) != nil else { return nil }
-            if !allowancesSuspended, let (period, minutes) = block.allowancePeriod(at: date, clock: clock) {
-                let remaining = TimeInterval(minutes * 60) - (usage[period] ?? 0)
+            // With reboot holds a block may be in more than one period: the one with least left counts.
+            let periods = block.allowancePeriods(at: date, clock: clock).reversed().map { p in
+                (period: p.period, remaining: TimeInterval(p.minutes * 60) - (usage[p.period] ?? 0))
+            }
+            if !allowancesSuspended, let (period, remaining) = periods.min(by: { $0.remaining < $1.remaining }) {
                 // Less than the meter's one-second resolution left counts as used up.
                 if remaining >= 1 { return ActiveBlock(block: block, state: .metering(period: period, remaining: remaining)) }
             }
