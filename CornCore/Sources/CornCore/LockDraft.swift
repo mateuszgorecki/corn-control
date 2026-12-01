@@ -15,6 +15,9 @@ public struct LockDraft: Hashable, Sendable {
     public var delayMinutes: String
     public var hasLockWindow: Bool
     public var window: LockWindowDraft
+    /// The lock the draft was read from. Kept as it is while the fields still say the same, so a lock the
+    /// daemon accepted (e.g. a delay longer than the editor offers) never blocks an unrelated edit.
+    private let original: Lock
 
     public init(_ lock: Lock, window lockWindow: LockWindow?) {
         kind = .none
@@ -23,6 +26,7 @@ public struct LockDraft: Hashable, Sendable {
         hidden = false
         clearOnError = true
         delayMinutes = "15"
+        original = lock
         switch lock {
         case .none:
             break
@@ -40,10 +44,23 @@ public struct LockDraft: Hashable, Sendable {
         window = LockWindowDraft(lockWindow ?? LockWindow(kind: .lockedDuring, startMinute: 9 * 60, endMinute: 17 * 60))
     }
 
-    /// The lock and lock window; what can't be read is added to `problems`.
+    /// The lock as typed, `nil` when a number doesn't read; no range checks.
+    private var typed: Lock? {
+        func int(_ text: String) -> Int? { Int(text.trimmingCharacters(in: .whitespaces)) }
+        switch kind {
+        case .none: return Lock.none
+        case .randomText:
+            return int(textLength).map { .randomText(length: $0, kind: textKind, hidden: hidden, clearOnError: clearOnError) }
+        case .delay: return int(delayMinutes).map { .delay(minutes: $0) }
+        }
+    }
+
+    /// The lock and lock window; what can't be read is added to `problems`. The original lock is kept
+    /// unchecked while it is unchanged; a changed one must be in the editor's ranges.
     func build(_ problems: inout [String]) -> (Lock, LockWindow?) {
         let lock: Lock
         switch kind {
+        case _ where typed == original: lock = original
         case .none: lock = .none
         case .randomText:
             lock = .randomText(length: DraftField.number(textLength, "text length", 1...500, &problems), kind: textKind,

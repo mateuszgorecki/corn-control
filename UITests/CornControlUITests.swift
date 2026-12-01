@@ -271,6 +271,13 @@ final class CornControlUITests: XCTestCase {
         XCTAssertTrue(wait { (message.value as? String) == "Refused: Protection stays locked; this change loosens it" },
                       "\(message.value ?? "")")
         XCTAssertFalse(app.buttons["filters.unlock"].exists)
+        // Its editor says it is always locked and offers no Delete or Unlock.
+        press(app.buttons["filter.edit.Protection"])
+        reveal(app.staticTexts["editor.alwaysLocked"])
+        XCTAssertFalse(app.buttons["editor.delete"].exists)
+        XCTAssertFalse(app.radioGroups["lock.kind"].exists)
+        press(app.buttons["editor.cancel"])
+        XCTAssertTrue(wait { !self.app.buttons["editor.cancel"].exists })
         // Its list (on since the start) shows the fixture's entry count and when it was fetched.
         XCTAssertTrue(wait(timeout: 15) {
             (self.app.staticTexts["filter.list.Protection.0"].value as? String ?? "").contains("2 entries · refreshed")

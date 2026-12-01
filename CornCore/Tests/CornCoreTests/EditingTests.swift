@@ -269,6 +269,15 @@ import Testing
         #expect(d.problems == ["segment 1: the end day must be 0 to 7 days after the start"])
     }
 
+    @Test func aLongLockTheDaemonAcceptedIsKeptOnEdit() {
+        var d = BlockDraft(Block(name: "Long", web: ["a.example"], lock: .delay(minutes: 20_160)))
+        #expect(d.addRules("b.example").isEmpty)
+        #expect(d.block?.lock == .delay(minutes: 20_160))
+        d.lock.kind = .randomText
+        d.lock.textLength = "501"
+        #expect(d.problems == ["text length must be a number from 1 to 500"])
+    }
+
     @Test func formProblems() {
         var d = BlockDraft()
         d.mode = .scheduled

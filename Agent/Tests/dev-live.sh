@@ -27,6 +27,7 @@ agent="$products/CornControl.app/Contents/Library/LoginItems/CornControlAgent.ap
 cornctl="$root/CornCore/.build/debug/cornctl"
 work="$(mktemp -d -t corn-control-live)"
 out="${1:-$work}"
+mkdir -p "$out"
 store="$work/store"
 short="${SHORT_ID:-t3jNQlXaEz8}"
 pid=""

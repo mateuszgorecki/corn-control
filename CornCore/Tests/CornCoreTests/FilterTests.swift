@@ -486,6 +486,25 @@ import Testing
         #expect(f?.lockWindow == nil)
     }
 
+    @Test func aLockTheDaemonAcceptedNeverBlocksAnUnrelatedEdit() {
+        let long = Filter(name: "Long", sources: [ListSource(url: "https://lists.example/a.txt", format: .domains)],
+                          lock: .delay(minutes: 20_160))
+        var d = FilterDraft(long)
+        #expect(d.addDomains("more.example", toAllowlist: false).isEmpty)
+        #expect(d.problems.isEmpty)
+        #expect(d.filter?.lock == .delay(minutes: 20_160))
+        #expect(d.filter?.extraDomains == ["more.example"])
+        // Protection with such a lock (its lock controls are hidden) saves too.
+        var protection = Filter.protection
+        protection.lock = .randomText(length: 900, kind: .characters, hidden: false, clearOnError: true)
+        #expect(FilterDraft(protection).filter == protection)
+        // A changed lock is checked against the editor's ranges.
+        d.lock.delayMinutes = "20161"
+        #expect(d.problems == ["delay must be a number from 1 to 10080"])
+        d.lock.delayMinutes = "20160"
+        #expect(d.problems.isEmpty)
+    }
+
     @Test func formProblems() {
         var d = FilterDraft()
         d.lock.kind = .delay
