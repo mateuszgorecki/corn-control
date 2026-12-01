@@ -32,7 +32,8 @@ public struct EffectivePolicy: Sendable {
             guard block.activation(at: date, clock: clock) != nil else { return nil }
             if !allowancesSuspended, let (period, minutes) = block.allowancePeriod(at: date, clock: clock) {
                 let remaining = TimeInterval(minutes * 60) - (usage[period] ?? 0)
-                if remaining > 0 { return ActiveBlock(block: block, state: .metering(period: period, remaining: remaining)) }
+                // Less than the meter's one-second resolution left counts as used up.
+                if remaining >= 1 { return ActiveBlock(block: block, state: .metering(period: period, remaining: remaining)) }
             }
             return ActiveBlock(block: block, state: .blocking)
         }

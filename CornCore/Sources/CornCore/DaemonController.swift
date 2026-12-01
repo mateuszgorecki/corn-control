@@ -30,8 +30,8 @@ public struct DaemonController: Sendable {
                         allowancesSuspended: usageReportsMissing(at: now), clock: clock)
     }
 
-    /// Advances delay locks and expires unlocks; drops lock state of blocks that no longer exist and
-    /// ledger entries past `Metering.retention`. Returns whether the state changed.
+    /// Advances delay locks and expires unlocks; drops lock state of blocks that no longer exist.
+    /// Returns whether the state changed.
     @discardableResult
     public mutating func tick(at now: Date) -> Bool {
         let before = state.locks
@@ -42,8 +42,13 @@ public struct DaemonController: Sendable {
             if s != LockState() { locks[block.id] = s }
         }
         state.locks = locks
-        let pruned = state.usage.prune(keeping: state.configuration, at: now)
-        return locks != before || pruned
+        return locks != before
+    }
+
+    /// Drops ledger entries past `Metering.retention`; returns whether any were dropped.
+    @discardableResult
+    public mutating func pruneUsage(at now: Date) -> Bool {
+        state.usage.prune(at: now)
     }
 
     /// Adds the agent's report to the ledger (capped by the wall-clock time since the previous report)

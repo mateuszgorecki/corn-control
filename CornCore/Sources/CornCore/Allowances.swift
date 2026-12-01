@@ -54,10 +54,10 @@ extension UsageLedger {
         return out
     }
 
-    /// Drops entries of blocks that no longer exist and periods that started more than `Metering.retention` ago.
-    public mutating func prune(keeping configuration: Configuration, at now: Date) -> Bool {
-        let ids = Set(configuration.blocks.map(\.id))
-        let stale = keys.filter { !ids.contains($0.blockID) || now.timeIntervalSince($0.start) > Metering.retention }
+    /// Drops periods that started more than `Metering.retention` ago. Entries of a deleted block stay until
+    /// then, so a block deleted and imported again keeps what it used.
+    public mutating func prune(at now: Date) -> Bool {
+        let stale = keys.filter { now.timeIntervalSince($0.start) > Metering.retention }
         for key in stale { removeValue(forKey: key) }
         return !stale.isEmpty
     }

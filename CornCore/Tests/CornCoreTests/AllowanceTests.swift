@@ -52,6 +52,7 @@ import Testing
     @Test func ledgerStopsAtTheAllowanceAndTheBlockBlocks() {
         let video = evening()
         let period = AllowancePeriod(blockID: video.id, reset: .segment, start: local(2026, 12, 1, 17, 0))
+        #expect(controller([video], usage: [period: 299.5]).status(at: t0).blocks[0].activity == .allowanceUsedUp)
         var c = controller([video], usage: [period: 295])
         _ = c.handle(report([video.id: 10], at: t0 + 10), at: t0 + 10)
         #expect(c.state.usage[period] == 300)
@@ -117,15 +118,16 @@ import Testing
         #expect(remaining(night(.day), usage: [dayPeriod: 300], at: after) == 300)
     }
 
-    @Test func oldPeriodsAndRemovedBlocksArePruned() {
+    @Test func oldPeriodsArePruned() {
         let video = evening()
-        let gone = AllowancePeriod(blockID: UUID(), reset: .day, start: local(2026, 12, 1, 0, 0))
+        let other = AllowancePeriod(blockID: UUID(), reset: .day, start: local(2026, 12, 1, 0, 0))
         let old = AllowancePeriod(blockID: video.id, reset: .segment, start: local(2026, 11, 17, 17, 0))
         let recent = AllowancePeriod(blockID: video.id, reset: .segment, start: local(2026, 11, 24, 17, 0))
-        var c = controller([video], usage: [gone: 10, old: 20, recent: 30])
-        let pruned = c.tick(at: t0)
-        #expect(pruned && c.state.usage == [recent: 30])
-        let again = c.tick(at: t0)
+        var c = controller([video], usage: [other: 10, old: 20, recent: 30])
+        let pruned = c.pruneUsage(at: t0)
+        // A block not (or no longer) in the configuration keeps its recent use.
+        #expect(pruned && c.state.usage == [other: 10, recent: 30])
+        let again = c.pruneUsage(at: t0)
         #expect(!again)
     }
 

@@ -92,8 +92,10 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     func tick(reason: String) {
         dispatchPrecondition(condition: .onQueue(queue))
         refreshClock()
-        if controller.tick(at: Date()) {
-            say("lock state advanced (\(reason))")
+        let now = Date()
+        let advanced = controller.tick(at: now)
+        if advanced { say("lock state advanced (\(reason))") }
+        if controller.pruneUsage(at: now) || advanced {
             do { try store.save(controller.state) } catch {
                 log.error("save after tick failed: \(String(describing: error), privacy: .public)")
             }
