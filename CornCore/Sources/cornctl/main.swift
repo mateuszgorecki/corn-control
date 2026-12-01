@@ -22,6 +22,8 @@ let usage = """
                                    Switch a filter on (always allowed) or off (needs an unlock if it is locked).
       filters unlock FILTER [--text TEXT]
       filters refresh              Fetch the lists of the filters that are on now.
+      migrate                      Take over from corn-control-macos.sh (needs the root daemon, the script
+                                   unlocked, Protection and Adult on); waits until it is done.
 
     offline:
       policy --config FILE [--at …] [--url …]...   Same as policy, for a configuration file.
@@ -233,6 +235,36 @@ func importConfiguration(_ args: inout [String], _ client: DaemonClient) throws 
     printMessage(try send(.importConfiguration(config), client))
 }
 
+/// Starts the migration from the script and follows it in `status` until it ends (or 15 minutes pass).
+func migrate(_ client: DaemonClient) throws {
+    let reply = try send(.migrateFromScript, client)
+    guard case let .done(message) = reply else {
+        printMessage(reply)
+        exit(1)
+    }
+    print(message)
+    var last = ""
+    let deadline = Date().addingTimeInterval(15 * 60)
+    while Date() < deadline {
+        Thread.sleep(forTimeInterval: 1)
+        guard case let .status(report) = try send(.status, client), let state = report.resolver?.state else { continue }
+        switch state {
+        case let .migrating(step):
+            if step != last { print("  \(step)…") }
+            last = step
+        case .running:
+            print("done: the daemon's resolver runs, corn-control-macos.sh is gone")
+            return
+        case let .migrationFailed(why), let .failed(why):
+            throw Failure(description: "the migration failed: \(why)")
+        default:
+            // Before the migration's first step shows, a pass may still report the script.
+            continue
+        }
+    }
+    throw Failure(description: "the migration didn't finish within 15 minutes; see `cornctl status`")
+}
+
 var args = Array(CommandLine.arguments.dropFirst())
 do {
     let dev = try value(after: "--dev", in: &args)
@@ -267,6 +299,9 @@ do {
         try importConfiguration(&args, client)
     case "filters":
         try filters(&args, client)
+    case "migrate":
+        try noMoreArguments(args)
+        try migrate(client)
     case nil, "help", "-h", "--help":
         print(usage)
     default:

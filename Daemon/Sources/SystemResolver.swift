@@ -3,8 +3,42 @@ import Foundation
 
 /// The real system calls behind the resolver (root): launchctl, pfctl, networksetup, dig, chflags and the
 /// dnscrypt-proxy download. Every call blocks, so it runs on the resolver guard's own queue.
-final class SystemResolver: ResolverSystem, PolicySystem, @unchecked Sendable {
+final class SystemResolver: MigrationSystem, @unchecked Sendable {
     let flags: any FileFlags = SystemFileFlags()
+
+    var isRoot: Bool { getuid() == 0 }
+
+    func pause(_ seconds: TimeInterval) { Thread.sleep(forTimeInterval: seconds) }
+
+    func warmUp(binary: URL, config: URL, port: Int, timeout: TimeInterval) throws -> TimeInterval {
+        // Its output goes to a log beside the config, kept for a look when it fails.
+        let log = config.deletingPathExtension().appendingPathExtension("log")
+        guard FileManager.default.createFile(atPath: log.path, contents: nil) else { throw SystemError("can't create \(log.path)") }
+        let out = try FileHandle(forWritingTo: log)
+        defer { try? out.close() }
+        let p = Process()
+        p.executableURL = binary
+        p.arguments = ["-config", config.path]
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = out
+        p.standardError = out
+        try p.run()
+        defer {
+            if p.isRunning {
+                p.terminate()
+                p.waitUntilExit()
+            }
+        }
+        let tail = { String(((try? String(contentsOf: log, encoding: .utf8)) ?? "").suffix(400)) }
+        let start = ProcessInfo.processInfo.systemUptime
+        while ProcessInfo.processInfo.systemUptime - start < timeout {
+            guard p.isRunning else { throw SystemError("dnscrypt-proxy stopped: \(tail())") }
+            let dig = run("/usr/bin/dig", "+time=2", "+tries=1", "-p", "\(port)", "@127.0.0.1", "apple.com", "A").output
+            if DNSProbe.answered(dig) { return ProcessInfo.processInfo.systemUptime - start }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        throw SystemError("no answer within \(Int(timeout)) s: \(tail())")
+    }
 
     func reloadPreferences() {
         // cfprefsd caches preference files; once it's gone (launchd restarts it) the new policies are read.
@@ -13,7 +47,8 @@ final class SystemResolver: ResolverSystem, PolicySystem, @unchecked Sendable {
 
     func scriptInstall() -> String? {
         ScriptInstall.evidence(fileExists: { FileManager.default.fileExists(atPath: $0) },
-                               labelLoaded: { run("/bin/launchctl", "print", "system/\($0)").status == 0 })
+                               labelLoaded: { run("/bin/launchctl", "print", "system/\($0)").status == 0 },
+                               anchorPresent: { self.anchorPresent($0) })
     }
 
     func binaryVersion(_ binary: URL) -> String? {

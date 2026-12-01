@@ -90,6 +90,7 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     /// Runs one request; a change that can't be saved is rolled back.
     private func apply(_ request: DaemonRequest) -> DaemonReply {
         refreshClock()
+        if case .migrateFromScript = request { return migrateFromScript() }
         var rng = SystemRandomNumberGenerator()
         let (answer, changed) = controller.handle(request, at: now(), rng: &rng) { state in
             do { try store.save(state) } catch {
@@ -112,6 +113,39 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         if case .done = answer { say("change: \(request.summary)") }
         report()
         return answer
+    }
+
+    /// Refuses or starts the migration from `corn-control-macos.sh`: imports its names and pages (step 2
+    /// of `ScriptMigration`, through the lock rules), then hands the rest to the resolver's queue.
+    private func migrateFromScript() -> DaemonReply {
+        guard let resolver, resolver.canMigrate else {
+            return .refused("this daemon runs no resolver (dev mode), so it can't take over from corn-control-macos.sh")
+        }
+        if let why = resolver.migrationReadiness().refusal {
+            say("migration refused: \(why)")
+            return .refused(why)
+        }
+        let script = ScriptImport.read(resolver.scriptLayout)
+        var notes: [String] = []
+        var rng = SystemRandomNumberGenerator()
+        let persist: (DaemonState) throws -> Void = { [store] in try store.save($0) }
+        var config = script.applied(to: controller.state.configuration)
+        var (reply, _) = controller.handle(.importConfiguration(config), at: now(), rng: &rng, persist: persist)
+        if case .refused = reply, !script.allowedNames.isEmpty {
+            // A locked Adult filter can't take allowed names (they loosen it); it then blocks more than the
+            // script did, never less.
+            config = script.applied(to: controller.state.configuration, allowlist: false)
+            (reply, _) = controller.handle(.importConfiguration(config), at: now(), rng: &rng, persist: persist)
+            notes.append("the allowed names were not imported because the Adult filter is locked")
+        }
+        guard case .done = reply else { return .failed("can't import corn-control-macos.sh's lists: \(reply)") }
+        if !script.skipped.isEmpty { notes.append("left out lines that are not domains: \(script.skipped.joined(separator: ", "))") }
+        say("migration: imported \(script.extraDomains.count) extra and \(script.allowedNames.count) allowed name(s) "
+            + "and \(script.blockedPages.count) blocked page(s) from corn-control-macos.sh")
+        report()
+        resolver.sync()
+        resolver.migrate()
+        return .done((["migration from corn-control-macos.sh started; `cornctl status` follows it"] + notes).joined(separator: "; "))
     }
 
     /// Trusted time now; hands the observed time of the same reading to the lock engine, so waits and

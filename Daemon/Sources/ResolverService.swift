@@ -38,14 +38,25 @@ final class ResolverService: @unchecked Sendable {
     private var lastGuardPass: Date?
     /// The daemon's trusted and observed time; safe to call from any queue.
     private let instant: @Sendable () -> (date: Date, observed: TimeInterval)
+    /// The system calls; `nil` in dev mode.
+    private let system: (any MigrationSystem)?
+    /// Where `corn-control-macos.sh` put its files.
+    let scriptLayout: ScriptLayout
+    /// The step a running migration is at (shown instead of the guard's state), on `queue`.
+    private var migrationStep: String?
+    /// Why the last migration failed, shown while the script is still installed; on `queue`.
+    private var migrationFailure: String?
 
     /// `system` nil: dev mode, only files are written and no browser policy. `policies`: the preference
     /// domains written while Protection is on. `cooldown`: how long a loosening change waits.
-    init(queue: DispatchQueue, store: URL, names: ResolverNames = .production, system: (any ResolverSystem & PolicySystem)?,
+    init(queue: DispatchQueue, store: URL, names: ResolverNames = .production, system: (any MigrationSystem)?,
          policies: [DomainPolicy] = BrowserPolicies.production, cooldown: TimeInterval = ResolverCooldown.standard,
+         scriptLayout: ScriptLayout = .production,
          instant: @escaping @Sendable () -> (date: Date, observed: TimeInterval),
          inputs: @escaping () -> (filters: [Filter], blockDomains: Set<String>)) {
         self.queue = queue
+        self.system = system
+        self.scriptLayout = scriptLayout
         self.instant = instant
         self.inputs = inputs
         let dir = Directory(store: store)
@@ -103,7 +114,77 @@ final class ResolverService: @unchecked Sendable {
         let configured = Set(inputs().filters.flatMap(\.sources))
         let lists = cache.records.values.filter { configured.contains($0.source) }.map(ListStatus.init)
             .sorted { ($0.source.url, $0.source.format.rawValue) < ($1.source.url, $1.source.format.rawValue) }
-        return ResolverStatus(state: guardState, waiting: waiting, lists: lists)
+        return ResolverStatus(state: reportedState, waiting: waiting, lists: lists)
+    }
+
+    /// The guard's state, unless a migration runs or failed while the script is still there.
+    private var reportedState: ResolverStatus.State {
+        if let migrationStep { return .migrating(migrationStep) }
+        if let migrationFailure, case .scriptInstall = guardState { return .migrationFailed(migrationFailure) }
+        return guardState
+    }
+
+    // MARK: Migration from the script
+
+    /// Whether this daemon can run the resolver at all (not in dev mode).
+    var canMigrate: Bool { system != nil && policyGuard != nil }
+
+    /// What `MigrationReadiness` needs to decide. Call on `queue`.
+    func migrationReadiness() -> MigrationReadiness {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let desired = inputs().filters
+        let enforced = cooldown.enforced ?? desired
+        let protection = { (filters: [Filter]) in filters.first { $0.enabled && $0.resolver != nil } }
+        let waiting = Set(cooldown.appliesAt(cooldown: cooldownLength).keys)
+        let adultOn = { (filters: [Filter]) in filters.contains { $0.id == Filter.adultID && $0.enabled } }
+        let missing = Set(enforced.filter(\.enabled).flatMap(\.sources)).filter { cache.records[$0]?.fetchedAt == nil }
+        return MigrationReadiness(
+            scriptEvidence: system?.scriptInstall(),
+            lockEvidence: system.flatMap { ScriptMigration.lockEvidence(scriptLayout, flags: $0.flags) },
+            root: system?.isRoot ?? false,
+            protectionEnforced: protection(desired) != nil && protection(enforced) != nil,
+            protectionWaiting: [protection(desired), protection(enforced)].contains { $0.map { waiting.contains($0.id) } ?? false },
+            adultOn: adultOn(desired) && adultOn(enforced),
+            listsWithoutCopy: missing.map(\.url).sorted(),
+            migrating: migrationStep != nil)
+    }
+
+    /// Starts the migration on the guard's queue (passes asked for meanwhile run after it); `status`
+    /// follows it. The caller checked `migrationReadiness` and imported the script's names. Call on `queue`.
+    func migrate() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let enforced = cooldown.enforced ?? inputs().filters
+        guard let system, let policyGuard, let settings = enforced.first(where: { $0.enabled && $0.resolver != nil })?.resolver else {
+            return
+        }
+        migrationStep = "starting"
+        migrationFailure = nil
+        let layout = scriptLayout
+        guardQueue.async { [self] in
+            let migration = ScriptMigration(layout: layout, system: system, resolver: resolverGuard, policies: policyGuard) { [instant] in
+                instant().observed
+            }
+            migration.progress = { [weak self] step in
+                say("migration: \(step)")
+                self?.queue.async { self?.migrationStep = step }
+            }
+            migration.log = { say($0) }
+            let result = Result { try migration.run(settings: settings, at: now()) }
+            let state = resolverGuard.state
+            queue.async { [self] in
+                migrationStep = nil
+                guardState = state
+                switch result {
+                case let .success(report):
+                    say("migration from corn-control-macos.sh done: warm-up \(Int(report.warmUp.rounded())) s, "
+                        + "names didn't resolve for \(String(format: "%.1f", report.handover)) s")
+                case let .failure(error):
+                    migrationFailure = "\(error)"
+                    say("migration from corn-control-macos.sh failed: \(error)")
+                }
+                lastGuardPass = nil
+            }
+        }
     }
 
     /// Fetches due sources (every source that is on when `refreshAll`) and rewrites the files if the
