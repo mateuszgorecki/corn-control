@@ -190,7 +190,7 @@ public struct DaemonController: Sendable {
             }
         case .refreshFilters:
             let on = state.configuration.filters.filter(\.enabled).count
-            return .done("refreshing the lists of \(on) filter\(on == 1 ? "" : "s") that are on")
+            return .done("refreshing the lists of \(on) filter\(on == 1 ? " that is" : "s that are") on")
         }
     }
 
