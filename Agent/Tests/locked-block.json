@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "blocks": [
+    {
+      "id": "0E6C1D8A-0000-4000-8000-0000000000B1",
+      "name": "Locked page",
+      "enabled": true,
+      "mode": "continuous",
+      "web": ["example.com/cornguard-blocked"],
+      "exceptions": [],
+      "apps": [],
+      "segments": [],
+      "continuousBreak": { "none": {} },
+      "lock": { "delay": { "minutes": 60 } }
+    }
+  ]
+}

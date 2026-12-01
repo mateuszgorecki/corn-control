@@ -60,7 +60,8 @@ Later: lock the screen, log out or shut down for a set time or on a schedule, op
 
 - Killing the user agent doesn't lift blocks (MVP: root daemon, DNS, process backstop).
 - Unknown or unreadable browsers are closed while a block needs URL paths (MVP).
-- Later: blocking system clock changes, Activity Monitor, Screen Time settings and the installer while a lock is active.
+- While a locked block is blocking, opening the Date & Time or Login Items & Extensions pane closes System Settings within 2 s, with a notification. Other panes stay open, and filters alone (Protection included) never do this.
+- Later: Activity Monitor, Screen Time settings and the installer while a lock is active.
 
 ## Statistics and notifications
 
