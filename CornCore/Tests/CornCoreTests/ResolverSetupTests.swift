@@ -90,17 +90,28 @@ private let settings = ResolverSettings(upstream: "filtering-upstream", bootstra
             4321     pfctl                        18446741874686297088     0 days 00:01:02
             88       Some Helper                  42                       12 days 03:04:05
             """
-        #expect(PFReference.listed(in: listing) == [PFReference(token: "18446741874686297088", pid: 4321), PFReference(token: "42", pid: 88)])
+        #expect(PFReference.listed(in: listing) == [PFReference(token: "18446741874686297088", pid: 4321, process: "pfctl"),
+                                                    PFReference(token: "42", pid: 88, process: "Some Helper")])
+        // Verbatim stdout of `pfctl -s References` on macOS 26 (stderr's ALTQ lines don't reach it).
+        let real = """
+            TOKENS:
+            PID      Process Name                 TOKEN                    TIMESTAMP
+            375      pfctl                        18126039699733677039     0 days 01:20:53
+            """
+        #expect(PFReference.listed(in: real) == [PFReference(token: "18126039699733677039", pid: 375, process: "pfctl")])
+        // A row without a process name still reads.
+        #expect(PFReference.listed(in: "7        42  0 days 00:00:01\n") == [PFReference(token: "42", pid: 7, process: "")])
         #expect(PFReference.listed(in: "No pf_enabled references\n") == [])
         #expect(PFReference.listed(in: "") == [])
         #expect(PFReference.listed(in: "TOKENS:\n4321 pfctl 42 since yesterday\n") == nil)
     }
 
     @Test func theReferenceFileKeepsTokenPidAndBoot() {
-        let refs = [PFEnableReference(PFReference(token: "42", pid: 4321), boot: 1_700_000_000),
-                    PFEnableReference(PFReference(token: "43", pid: 4322), boot: nil)]
+        let refs = [PFEnableReference(PFReference(token: "42", pid: 4321, process: "pfctl"), boot: 1_700_000_000),
+                    PFEnableReference(PFReference(token: "43", pid: 4322, process: "Some Helper"), boot: nil),
+                    PFEnableReference(PFReference(token: "44", pid: 4323, process: ""), boot: nil)]
         let text = PFEnableReferences.render(refs)
-        #expect(text == "42 4321 1700000000\n43 4322 -\n")
+        #expect(text == "42 4321 1700000000 pfctl\n43 4322 - Some Helper\n44 4323 -\n")
         #expect(PFEnableReferences.parse(text) == refs)
         #expect(PFEnableReferences.parse("42\nx 1 2\n42 4321 soon\n") == [])
     }
@@ -350,7 +361,12 @@ final class FakeResolverSystem: ResolverSystem, @unchecked Sendable {
     func anchorLoaded(_ name: String) -> Bool { anchor }
     func anchorPresent(_ name: String) -> Bool { anchor }
     func loadAnchor(_ name: String, rules: URL) throws { calls.append("anchor \(name)"); anchor = true }
-    func unloadAnchor(_ name: String) throws { calls.append("unanchor"); anchor = false }
+    var unanchorFails = false
+    func unloadAnchor(_ name: String) throws {
+        calls.append("unanchor")
+        if unanchorFails { throw Minisign.Failure(description: "pfctl -F rules failed") }
+        anchor = false
+    }
     /// pf is on (enabled by someone else) unless a test says otherwise.
     var pfOn = true
     /// Enable references held, as pf lists them.
@@ -365,7 +381,7 @@ final class FakeResolverSystem: ResolverSystem, @unchecked Sendable {
     func enablePF() throws -> PFReference {
         nextToken += 1
         calls.append("enable")
-        let reference = PFReference(token: "\(nextToken)", pid: Int32(nextToken + 4000))
+        let reference = PFReference(token: "\(nextToken)", pid: Int32(nextToken + 4000), process: "pfctl")
         references.append(reference)
         pfOn = true
         return reference
@@ -590,7 +606,7 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         g.reconcile(settings: settings, at: Date())
         #expect(system.calls.suffix(2) == ["anchor corn_controld", "enable"])
         #expect(try tokens(g) == ["1001"])
-        #expect(try String(contentsOf: g.paths.pfTokens, encoding: .utf8) == "1001 5001 1700000000\n")
+        #expect(try String(contentsOf: g.paths.pfTokens, encoding: .utf8) == "1001 5001 1700000000 pfctl\n")
         g.reconcile(settings: settings, at: Date())
         #expect(system.calls.filter { $0 == "enable" }.count == 1)
         // pf switched off by hand: a new reference, both kept.
@@ -603,7 +619,7 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         let next = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
         system.calls = []
         next.reconcile(settings: nil, at: Date())
-        #expect(system.calls == ["unanchor", "release 1002", "unpin", "unload"])
+        #expect(system.calls == ["release 1002", "unanchor", "unpin", "unload"])
         #expect(!system.pfOn && !system.anchor)
         #expect(!FileManager.default.fileExists(atPath: g.paths.pfTokens.path))
         // Nothing left to release on the next pass.
@@ -653,6 +669,44 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         #expect(system.calls.contains("release 1001") && !system.pfOn)
     }
 
+    @Test func aReferenceWhoseSaveFailedIsSavedOnceTheDiskTakesItEvenWhileDNSIsDown() throws {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.answers = true
+        system.pfOn = false
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        try blockReferenceFile(g, system)
+        defer { try? setWritable(g, true) }
+        g.reconcile(settings: settings, at: Date())
+        #expect(system.references.count == 1 && !FileManager.default.fileExists(atPath: g.paths.pfTokens.path))
+        // The resolver stops answering and the disk takes writes again: the pass returns early, yet saves.
+        system.answers = false
+        try setWritable(g, true)
+        g.reconcile(settings: settings, at: Date())
+        #expect(g.state == .starting)
+        #expect(try tokens(g) == ["1001"])
+        // So a daemon that restarts now can still release it.
+        system.calls = []
+        ResolverGuard(paths: ResolverPaths(store: dir), system: system).reconcile(settings: nil, at: Date())
+        #expect(system.calls.contains("release 1001") && !system.pfOn)
+    }
+
+    @Test func anAnchorThatCantBeRemovedDoesntKeepOurReference() throws {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.answers = true
+        system.pfOn = false
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        g.reconcile(settings: settings, at: Date())
+        system.unanchorFails = true
+        system.calls = []
+        g.reconcile(settings: nil, at: Date())
+        #expect(system.calls == ["release 1001", "unanchor"])
+        #expect(!system.pfOn && !FileManager.default.fileExists(atPath: g.paths.pfTokens.path))
+    }
+
     @Test func aReferenceThatWasNeverSavedIsStillReleasedWhenTheResolverGoes() throws {
         let dir = temporaryStore()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -666,7 +720,7 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         #expect(system.references.count == 1 && !FileManager.default.fileExists(atPath: g.paths.pfTokens.path))
         system.calls = []
         g.reconcile(settings: nil, at: Date())
-        #expect(system.calls == ["unanchor", "release 1001", "unpin", "unload"])
+        #expect(system.calls == ["release 1001", "unanchor", "unpin", "unload"])
         #expect(!system.pfOn)
     }
 
@@ -681,7 +735,7 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         system.releaseFails = true
         system.calls = []
         g.reconcile(settings: nil, at: Date())
-        #expect(system.calls == ["unanchor", "release 1001", "unpin", "unload"])
+        #expect(system.calls == ["release 1001", "unanchor", "unpin", "unload"])
         #expect(try system.pfOn && tokens(g) == ["1001"])
         // The next pass tries again.
         system.calls = []
@@ -709,13 +763,18 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
         g.reconcile(settings: settings, at: Date())
         // pf dropped ours and another process's reference got the same token value.
-        let someoneElses = PFReference(token: "1001", pid: 777)
-        system.references = [someoneElses]
-        system.calls = []
-        ResolverGuard(paths: ResolverPaths(store: dir), system: system).reconcile(settings: nil, at: Date())
-        #expect(!system.calls.contains { $0.hasPrefix("release") })
-        #expect(system.references == [someoneElses] && system.pfOn)
-        #expect(!FileManager.default.fileExists(atPath: g.paths.pfTokens.path))
+        for someoneElses in [PFReference(token: "1001", pid: 777, process: "pfctl"),
+                             // Even the same pid, under another process name, is not ours.
+                             PFReference(token: "1001", pid: 5001, process: "otherd")] {
+            try PFEnableReferences.write([PFEnableReference(PFReference(token: "1001", pid: 5001, process: "pfctl"), boot: system.boot)],
+                                         to: g.paths.pfTokens)
+            system.references = [someoneElses]
+            system.calls = []
+            ResolverGuard(paths: ResolverPaths(store: dir), system: system).reconcile(settings: nil, at: Date())
+            #expect(!system.calls.contains { $0.hasPrefix("release") })
+            #expect(system.references == [someoneElses] && system.pfOn)
+            #expect(!FileManager.default.fileExists(atPath: g.paths.pfTokens.path))
+        }
     }
 
     @Test func tokensFromAnEarlierBootAreDroppedUnreleased() throws {
@@ -734,7 +793,7 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         #expect(!system.calls.contains { $0.hasPrefix("release") })
         #expect(!FileManager.default.fileExists(atPath: g.paths.pfTokens.path))
         // With the resolver running, a stale file is cleaned up too and the new reference is the only one.
-        try PFEnableReferences.write([PFEnableReference(PFReference(token: "9", pid: 9), boot: 1_700_000_000)], to: g.paths.pfTokens)
+        try PFEnableReferences.write([PFEnableReference(PFReference(token: "9", pid: 9, process: "pfctl"), boot: 1_700_000_000)], to: g.paths.pfTokens)
         system.pfOn = false
         system.references = []
         ResolverGuard(paths: ResolverPaths(store: dir), system: system).reconcile(settings: settings, at: Date())

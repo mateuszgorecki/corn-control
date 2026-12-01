@@ -133,7 +133,7 @@ final class SystemResolver: ResolverSystem, @unchecked Sendable {
             throw SystemError("pfctl -E reported no enable token: \(r.output)")
         }
         // pf records the process that asked for the reference: that pfctl. What it lists wins.
-        return pfReferences()?.first { $0.token == token } ?? PFReference(token: token, pid: r.pid)
+        return pfReferences()?.first { $0.token == token } ?? PFReference(token: token, pid: r.pid, process: "pfctl")
     }
 
     func pfReferences() -> [PFReference]? {

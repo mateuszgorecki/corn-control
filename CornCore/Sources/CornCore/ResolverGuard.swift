@@ -71,6 +71,11 @@ public final class ResolverGuard {
     /// One pass. `reload` says a list file the service reads changed.
     public func reconcile(settings: ResolverSettings?, reload: Bool = false, at now: Date) {
         if reload { reloadPending = true }
+        // An enable reference whose save failed is saved again first, whatever else this pass does or
+        // fails at, so it reaches the disk as soon as the disk takes it.
+        if system != nil, heldUnsaved {
+            do { try saveHeld() } catch { say("can't keep pf's enable reference on disk yet: \(error)") }
+        }
         if let system, let why = system.scriptInstall() {
             state = .scriptInstall(why)
             return
@@ -202,12 +207,13 @@ public final class ResolverGuard {
     private func removeAll() {
         guard let system else { return }
         let label = paths.names.label, anchor = paths.names.anchor
+        // The enable references go first, so an anchor that can't be removed doesn't keep pf on.
+        releaseHeld(system)
         do {
             if system.anchorPresent(anchor) {
                 try system.unloadAnchor(anchor)
                 say("removed the pf anchor \(anchor)")
             }
-            releaseHeld(system)
             if system.serviceLoaded(label) {
                 try system.unpinDNS()
                 try system.unloadService(label)
