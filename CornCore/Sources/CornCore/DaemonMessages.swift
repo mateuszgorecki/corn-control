@@ -162,11 +162,27 @@ public struct ResolverStatus: Codable, Hashable, Sendable {
 
     public var state: State
     public var waiting: [Waiting]
+    /// The downloads of the list sources of every filter; a source never tried yet has none.
+    public var lists: [ListStatus]
 
-    public init(state: State, waiting: [Waiting] = []) {
+    public init(state: State, waiting: [Waiting] = [], lists: [ListStatus] = []) {
         self.state = state
         self.waiting = waiting
+        self.lists = lists
     }
+
+    enum CodingKeys: String, CodingKey { case state, waiting, lists }
+
+    /// A daemon that doesn't report lists sends none.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        state = try c.decode(State.self, forKey: .state)
+        waiting = try c.decode([Waiting].self, forKey: .waiting)
+        lists = try c.decodeIfPresent([ListStatus].self, forKey: .lists) ?? []
+    }
+
+    /// The download state of `source`, `nil` when it was never tried.
+    public func list(_ source: ListSource) -> ListStatus? { lists.first { $0.source == source } }
 
     /// One line for `cornctl status`.
     public var summary: String {
@@ -178,5 +194,43 @@ public struct ResolverStatus: Codable, Hashable, Sendable {
         case let .scriptInstall(why): "not started: corn-control-macos.sh's resolver is installed (\(why))"
         case let .failed(why): "failed: \(why)"
         }
+    }
+}
+
+/// One list source's downloads, as the daemon's list cache records them.
+public struct ListStatus: Codable, Hashable, Sendable {
+    public var source: ListSource
+    /// When the last good copy was fetched or confirmed unchanged; `nil` while there is none.
+    public var fetchedAt: Date?
+    public var attemptedAt: Date?
+    /// Entries in the last good copy.
+    public var entries: Int
+    /// Why the last attempt failed; `nil` after a success.
+    public var error: String?
+
+    public init(source: ListSource, fetchedAt: Date? = nil, attemptedAt: Date? = nil, entries: Int = 0, error: String? = nil) {
+        self.source = source
+        self.fetchedAt = fetchedAt
+        self.attemptedAt = attemptedAt
+        self.entries = entries
+        self.error = error
+    }
+
+    public init(_ record: ListRecord) {
+        self.init(source: record.source, fetchedAt: record.fetchedAt, attemptedAt: record.attemptedAt,
+                  entries: record.entries, error: record.error)
+    }
+
+    /// One line for `cornctl filters` and the app, e.g. `12,345 entries · refreshed 1 Dec 2026 at 09:30`.
+    public var summary: String {
+        var parts: [String] = []
+        if let fetchedAt {
+            parts.append("\(entries.formatted()) entr\(entries == 1 ? "y" : "ies")")
+            parts.append("refreshed \(fetchedAt.formatted(date: .abbreviated, time: .shortened))")
+        } else {
+            parts.append("no copy yet")
+        }
+        if let error { parts.append("last attempt failed: \(error)") }
+        return parts.joined(separator: " · ")
     }
 }

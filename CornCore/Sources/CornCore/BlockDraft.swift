@@ -3,10 +3,6 @@ import Foundation
 /// A block as the app's editor holds it: numbers and times as typed text, turned into a `Block` on save.
 /// It only checks the form; whether a change is allowed is the daemon's decision.
 public struct BlockDraft: Hashable, Sendable {
-    public enum LockKind: String, CaseIterable, Hashable, Sendable {
-        case none, randomText, delay
-    }
-
     public var id: UUID
     public var name: String
     public var enabled: Bool
@@ -16,14 +12,7 @@ public struct BlockDraft: Hashable, Sendable {
     public var mode: BlockMode
     public var continuousBreak: BreakDraft
     public var segments: [SegmentDraft]
-    public var lockKind: LockKind
-    public var textLength: String
-    public var textKind: TextKind
-    public var hidden: Bool
-    public var clearOnError: Bool
-    public var delayMinutes: String
-    public var hasLockWindow: Bool
-    public var window: LockWindowDraft
+    public var lock: LockDraft
 
     public init(_ b: Block) {
         id = b.id
@@ -35,26 +24,7 @@ public struct BlockDraft: Hashable, Sendable {
         mode = b.mode
         continuousBreak = BreakDraft(b.continuousBreak)
         segments = b.segments.map(SegmentDraft.init)
-        textLength = "20"
-        textKind = .characters
-        hidden = false
-        clearOnError = true
-        delayMinutes = "15"
-        switch b.lock {
-        case .none:
-            lockKind = .none
-        case let .randomText(length, kind, hidden, clearOnError):
-            lockKind = .randomText
-            textLength = String(length)
-            textKind = kind
-            self.hidden = hidden
-            self.clearOnError = clearOnError
-        case let .delay(minutes):
-            lockKind = .delay
-            delayMinutes = String(minutes)
-        }
-        hasLockWindow = b.lockWindow != nil
-        window = LockWindowDraft(b.lockWindow ?? LockWindow(kind: .lockedDuring, startMinute: 9 * 60, endMinute: 17 * 60))
+        lock = LockDraft(b.lock, window: b.lockWindow)
     }
 
     /// A new, empty block.
@@ -88,15 +58,9 @@ public struct BlockDraft: Hashable, Sendable {
     private func build() -> (block: Block, problems: [String]) {
         var problems: [String] = []
         func number(_ text: String, _ what: String, _ range: ClosedRange<Int>) -> Int {
-            if let n = Int(text.trimmingCharacters(in: .whitespaces)), range.contains(n) { return n }
-            problems.append("\(what) must be a number from \(range.lowerBound) to \(range.upperBound)")
-            return range.lowerBound
+            DraftField.number(text, what, range, &problems)
         }
-        func time(_ text: String, _ what: String) -> Int {
-            if let m = TimeOfDay.parse(text) { return m }
-            problems.append("\(what) must be a time like 09:30")
-            return 0
-        }
+        func time(_ text: String, _ what: String) -> Int { DraftField.time(text, what, &problems) }
         func breakRule(_ d: BreakDraft, _ what: String) -> Break {
             guard d.allowance else { return .none }
             return .allowance(minutes: number(d.minutes, "\(what): allowance minutes", 0...minutesPerDay), reset: d.reset)
@@ -123,21 +87,7 @@ public struct BlockDraft: Hashable, Sendable {
             }
         }
 
-        let lock: Lock
-        switch lockKind {
-        case .none: lock = .none
-        case .randomText:
-            lock = .randomText(length: number(textLength, "text length", 1...500), kind: textKind,
-                               hidden: hidden, clearOnError: clearOnError)
-        case .delay: lock = .delay(minutes: number(delayMinutes, "delay", 1...10_080))
-        }
-
-        var lockWindow: LockWindow?
-        if hasLockWindow {
-            if window.days.isEmpty { problems.append("the lock window needs at least one day") }
-            lockWindow = LockWindow(kind: window.kind, startMinute: time(window.from, "lock window start"),
-                                    endMinute: time(window.to, "lock window end"), days: window.days)
-        }
+        let (lock, lockWindow) = self.lock.build(&problems)
 
         let block = Block(
             id: id, name: trimmed, enabled: enabled, mode: mode, web: web, exceptions: exceptions, apps: apps,
@@ -201,20 +151,5 @@ public struct SegmentDraft: Hashable, Sendable, Identifiable {
     func length(from: Int, to: Int) -> Int {
         let days = endsAfterDays == 0 && to <= from ? 1 : endsAfterDays
         return days * minutesPerDay + to - from
-    }
-}
-
-/// A lock window with its times as text.
-public struct LockWindowDraft: Hashable, Sendable {
-    public var kind: LockWindow.Kind
-    public var from: String
-    public var to: String
-    public var days: Set<Int>
-
-    public init(_ w: LockWindow) {
-        kind = w.kind
-        from = Describe.time(w.startMinute)
-        to = Describe.time(w.endMinute)
-        days = w.days
     }
 }

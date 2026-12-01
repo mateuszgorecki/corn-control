@@ -1,24 +1,30 @@
 import CornCore
 import SwiftUI
 
-/// Asks the daemon to unlock one block and walks through what it wants: type a random text (paste
-/// refused), or wait out a delay with a countdown. Whether the block unlocks is the daemon's answer.
+/// Asks the daemon to unlock one block or filter and walks through what it wants: type a random text
+/// (paste refused), or wait out a delay with a countdown. Whether it unlocks is the daemon's answer.
 struct UnlockSheet: View {
     let model: DaemonModel
-    let blockID: UUID
+    let target: LockTarget
     @State private var challenge: String?
     @State private var input = ""
     @State private var answer: DaemonModel.Message?
     @State private var started = false
     @Environment(\.dismiss) private var dismiss
 
-    private var block: Block? { model.block(blockID) }
-    private var lockStatus: BlockStatus.LockStatus? { model.status(of: blockID)?.lock }
+    private var name: String? { model.name(of: target) }
+    private var lock: Lock? { model.lock(of: target) }
+    private var lockStatus: BlockStatus.LockStatus? { model.lockStatus(of: target) }
+
+    private var noun: String {
+        if case .filter = target { return "filter" }
+        return "block"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Unlock \(block?.name ?? "block")").font(.title2)
-            if let block { Text("Lock: \(Describe.lock(block.lock))").foregroundStyle(.secondary) }
+            Text("Unlock \(name ?? noun)").font(.title2)
+            if let lock { Text("Lock: \(Describe.lock(lock))").foregroundStyle(.secondary) }
             if !started {
                 ProgressView()
             } else if let challenge {
@@ -44,7 +50,7 @@ struct UnlockSheet: View {
     }
 
     private func start() async {
-        let reply = await model.send(.unlock(block: blockID.uuidString, text: nil))
+        let reply = await model.unlock(target, text: nil)
         switch reply {
         case let .challenge(_, text): challenge = text
         case let .done(text): answer = DaemonModel.Message(text: text, isError: false)
@@ -56,12 +62,12 @@ struct UnlockSheet: View {
     // MARK: Random text
 
     private var hidden: Bool {
-        if case let .randomText(_, _, hidden, _) = block?.lock { return hidden }
+        if case let .randomText(_, _, hidden, _) = lock { return hidden }
         return false
     }
 
     private var clearOnError: Bool {
-        if case let .randomText(_, _, _, clear) = block?.lock { return clear }
+        if case let .randomText(_, _, _, clear) = lock { return clear }
         return true
     }
 
@@ -99,7 +105,7 @@ struct UnlockSheet: View {
     }
 
     private func submit() async {
-        let reply = await model.send(.unlock(block: blockID.uuidString, text: input))
+        let reply = await model.unlock(target, text: input)
         if case let .done(text) = reply {
             challenge = nil
             answer = DaemonModel.Message(text: text, isError: false)
@@ -115,7 +121,7 @@ struct UnlockSheet: View {
         switch lockStatus {
         case let .waiting(until):
             TimelineView(.periodic(from: .now, by: 1)) { context in
-                Text("You can loosen \(block?.name ?? "the block") in \(Self.countdown(until.timeIntervalSince(context.date)))")
+                Text("You can loosen \(name ?? "the \(noun)") in \(Self.countdown(until.timeIntervalSince(context.date)))")
                     .font(.title3.monospacedDigit())
                     .accessibilityIdentifier("unlock.countdown")
             }

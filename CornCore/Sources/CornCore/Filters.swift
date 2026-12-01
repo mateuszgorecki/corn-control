@@ -61,6 +61,14 @@ public struct ListSource: Codable, Hashable, Sendable {
         self.url = url
         self.format = format
     }
+
+    /// Why this source can't be fetched, or `nil`.
+    public var problem: String? {
+        guard let u = URL(string: url), let scheme = u.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              u.host?.isEmpty == false
+        else { return "“\(url)” is not an http(s) address" }
+        return nil
+    }
 }
 
 /// What the Protection filter tells the resolver besides blocking names.
@@ -131,9 +139,7 @@ extension Filter {
     public var problem: String? {
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "a filter needs a name" }
         for s in sources {
-            guard let u = URL(string: s.url), let scheme = u.scheme?.lowercased(), scheme == "https" || scheme == "http",
-                  u.host?.isEmpty == false
-            else { return "\(name): “\(s.url)” is not an http(s) address" }
+            if let problem = s.problem { return "\(name): \(problem)" }
         }
         for d in allowlist + extraDomains where DomainName.normalize(d) == nil {
             return "\(name): “\(d)” is not a domain"

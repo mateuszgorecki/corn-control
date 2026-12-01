@@ -179,8 +179,8 @@ import Testing
         #expect(d.addRules("x.example/allowed", exceptions: true).isEmpty)
         d.mode = .scheduled
         d.segments = [SegmentDraft(day: 0, from: "09:00", to: "17:00"), SegmentDraft(day: 4, from: "22:00", to: "02:00")]
-        d.lockKind = .delay
-        d.delayMinutes = "1"
+        d.lock.kind = .delay
+        d.lock.delayMinutes = "1"
         let b = d.block
         #expect(b?.name == "Work")
         #expect(b?.web == ["x.example", "y.example/path"])
@@ -269,14 +269,23 @@ import Testing
         #expect(d.problems == ["segment 1: the end day must be 0 to 7 days after the start"])
     }
 
+    @Test func aLongLockTheDaemonAcceptedIsKeptOnEdit() {
+        var d = BlockDraft(Block(name: "Long", web: ["a.example"], lock: .delay(minutes: 20_160)))
+        #expect(d.addRules("b.example").isEmpty)
+        #expect(d.block?.lock == .delay(minutes: 20_160))
+        d.lock.kind = .randomText
+        d.lock.textLength = "501"
+        #expect(d.problems == ["text length must be a number from 1 to 500"])
+    }
+
     @Test func formProblems() {
         var d = BlockDraft()
         d.mode = .scheduled
         d.segments = [SegmentDraft(day: 0, from: "9", to: "17:00")]
-        d.lockKind = .randomText
-        d.textLength = "0"
-        d.hasLockWindow = true
-        d.window.days = []
+        d.lock.kind = .randomText
+        d.lock.textLength = "0"
+        d.lock.hasLockWindow = true
+        d.lock.window.days = []
         #expect(d.problems == [
             "the block needs a name", "segment 1: start must be a time like 09:30",
             "text length must be a number from 1 to 500", "the lock window needs at least one day",

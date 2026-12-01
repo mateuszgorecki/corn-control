@@ -1,7 +1,8 @@
 import CornCore
 import SwiftUI
 
-/// The app: a window with the blocks, their editor and the unlock sheet, and a menu bar item.
+/// The app: a window with the blocks and the filters, their editors and the unlock sheet, and a menu bar
+/// item.
 /// Everything goes through `corn-controld` (`--dev DIR` reaches a dev daemon).
 @main
 struct CornControlMain {
@@ -22,8 +23,8 @@ struct CornControlApp: App {
 
     var body: some Scene {
         Window("corn-control", id: "main") {
-            BlockListView(model: model, services: services)
-                .frame(minWidth: 560, minHeight: 380)
+            MainView(model: model, services: services)
+                .frame(minWidth: 620, minHeight: 420)
         }
         MenuBarExtra {
             MenuBarContent(model: model, services: services)
@@ -34,6 +35,48 @@ struct CornControlApp: App {
                 Text("\(Int((left / 60).rounded(.up))) min")
             } else {
                 Image(systemName: "leaf")
+            }
+        }
+    }
+}
+
+/// The window: services waiting for approval, the daemon's reachability, and blocks or filters.
+struct MainView: View {
+    let model: DaemonModel
+    let services: ServicesModel
+    @State private var section = Section.blocks
+
+    enum Section: String, CaseIterable {
+        case blocks = "Blocks"
+        case filters = "Filters"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if services.managed {
+                ServicesView(model: services)
+                Divider()
+            }
+            if let why = model.unreachable {
+                Label("corn-controld isn't running or can't be reached: \(why)", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.red)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("daemon.unreachable")
+            }
+            switch section {
+            case .blocks: BlockListView(model: model)
+            case .filters: FilterListView(model: model)
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker("Show", selection: $section) {
+                    ForEach(Section.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityIdentifier("main.section")
             }
         }
     }
