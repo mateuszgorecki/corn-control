@@ -33,8 +33,12 @@ public protocol ResolverSystem: AnyObject {
     /// Empties the anchor and drops its reference from the main ruleset.
     func unloadAnchor(_ anchor: String) throws
     func pfEnabled() -> Bool
-    /// Enables pf with an enable reference (`pfctl -E`); returns the reference's token.
-    func enablePF() throws -> String
+    /// Enables pf with an enable reference (`pfctl -E`); returns its token and the pid pf recorded for it.
+    func enablePF() throws -> PFReference
+    /// pf's enable references (`pfctl -s References`), or `nil` when they can't be read.
+    func pfReferences() -> [PFReference]?
+    /// When the system booted (seconds since 1970), or `nil` when that can't be read.
+    func bootTime() -> Int?
     /// Releases an enable reference (`pfctl -X`); pf goes off when no reference is left.
     func releasePF(token: String) throws
     var flags: any FileFlags { get }
@@ -177,10 +181,19 @@ public final class ResolverGuard {
         }
         // Only a pf that is off gets an enable reference of ours, kept on disk until the resolver goes;
         // one that is on was enabled by someone else and stays theirs to turn off.
+        var held = try heldReferences(system)
         if !system.pfEnabled() {
-            let token = try system.enablePF()
-            try PFEnableTokens.add(token, to: paths.pfTokens)
+            held.append(PFEnableReference(try system.enablePF(), boot: system.bootTime()))
+            hold(held)
             say("enabled pf")
+        }
+        do {
+            try saveHeld()
+        } catch {
+            // The reference stays in memory (pf is on through it, so no second one is taken) and the
+            // next pass saves it again.
+            state = .failed("can't keep pf's enable reference on disk: \(error)")
+            return
         }
         state = .running
     }
@@ -194,15 +207,7 @@ public final class ResolverGuard {
                 try system.unloadAnchor(anchor)
                 say("removed the pf anchor \(anchor)")
             }
-            let tokens = PFEnableTokens.read(paths.pfTokens)
-            if !tokens.isEmpty {
-                for token in tokens {
-                    // A reference pf no longer knows (e.g. pf was disabled by hand since) is gone anyway.
-                    do { try system.releasePF(token: token) } catch { say("pf enable reference \(token): \(error)") }
-                }
-                try FileManager.default.removeItem(at: paths.pfTokens)
-                say("released pf's enable reference")
-            }
+            releaseHeld(system)
             if system.serviceLoaded(label) {
                 try system.unpinDNS()
                 try system.unloadService(label)
@@ -210,6 +215,70 @@ public final class ResolverGuard {
             }
         } catch {
             say("can't take the resolver down: \(error)")
+        }
+    }
+
+    /// The daemon's pf enable references as last read or changed; `nil` until first needed.
+    private var held: [PFEnableReference]?
+    /// `held` differs from the file (it changed, and the write hasn't happened or failed).
+    private var heldUnsaved = false
+
+    /// The references the daemon holds, read from disk once. Those from an earlier boot are dropped
+    /// unreleased: their tokens mean nothing now and could match someone else's.
+    private func heldReferences(_ system: any ResolverSystem) throws -> [PFEnableReference] {
+        if let held { return held }
+        let stored = try PFEnableReferences.read(paths.pfTokens)
+        let boot = system.bootTime()
+        let current = stored.filter { $0.isFrom(boot: boot) }
+        held = current
+        if current.count != stored.count {
+            heldUnsaved = true
+            say("dropped \(stored.count - current.count) pf enable reference(s) from an earlier boot")
+        }
+        return current
+    }
+
+    private func hold(_ references: [PFEnableReference]) {
+        held = references
+        heldUnsaved = true
+    }
+
+    private func saveHeld() throws {
+        guard heldUnsaved, let held else { return }
+        try PFEnableReferences.write(held, to: paths.pfTokens)
+        heldUnsaved = false
+    }
+
+    /// Releases the references the daemon holds (`pfctl -X`), but only those pf lists with the same token
+    /// and process; any other is not ours any more and is dropped untouched. A release that fails, or
+    /// a listing that can't be read, keeps the reference for the next pass (and the next daemon).
+    private func releaseHeld(_ system: any ResolverSystem) {
+        do {
+            var held = try heldReferences(system)
+            if !held.isEmpty {
+                if let live = system.pfReferences() {
+                    held = held.filter { ref in
+                        guard ref.isListed(in: live) else {
+                            say("pf no longer lists enable reference \(ref.token) as ours; dropped without releasing it")
+                            return false
+                        }
+                        do {
+                            try system.releasePF(token: ref.token)
+                            say("released pf enable reference \(ref.token)")
+                            return false
+                        } catch {
+                            say("can't release pf enable reference \(ref.token) (\(error)); trying again later")
+                            return true
+                        }
+                    }
+                    hold(held)
+                } else {
+                    say("can't read pf's enable references; releasing ours waits")
+                }
+            }
+            try saveHeld()
+        } catch {
+            say("can't keep pf's enable references on disk: \(error)")
         }
     }
 
@@ -227,16 +296,5 @@ public enum DNSProbe {
             return false
         }
         return header.contains("status: NOERROR") || header.contains("status: NXDOMAIN")
-    }
-}
-
-/// The tokens of the daemon's pf enable references, one per line.
-public enum PFEnableTokens {
-    public static func read(_ url: URL) -> [String] {
-        ((try? String(contentsOf: url, encoding: .utf8)) ?? "").split(whereSeparator: \.isNewline).map(String.init)
-    }
-
-    public static func add(_ token: String, to url: URL) throws {
-        try AtomicFile.write(Data((read(url) + [token]).map { $0 + "\n" }.joined().utf8), to: url, mode: 0o600)
     }
 }

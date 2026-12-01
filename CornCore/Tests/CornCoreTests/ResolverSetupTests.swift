@@ -83,6 +83,28 @@ private let settings = ResolverSettings(upstream: "filtering-upstream", bootstra
         #expect(PFAnchor.enableToken(fromOutput: "Token : not-a-number\n") == nil)
     }
 
+    @Test func pfsReferenceListingIsReadAndAnUnknownFormatIsNotNone() {
+        let listing = """
+            TOKENS:
+            PID      Process Name                 TOKEN                    TIMESTAMP
+            4321     pfctl                        18446741874686297088     0 days 00:01:02
+            88       Some Helper                  42                       12 days 03:04:05
+            """
+        #expect(PFReference.listed(in: listing) == [PFReference(token: "18446741874686297088", pid: 4321), PFReference(token: "42", pid: 88)])
+        #expect(PFReference.listed(in: "No pf_enabled references\n") == [])
+        #expect(PFReference.listed(in: "") == [])
+        #expect(PFReference.listed(in: "TOKENS:\n4321 pfctl 42 since yesterday\n") == nil)
+    }
+
+    @Test func theReferenceFileKeepsTokenPidAndBoot() {
+        let refs = [PFEnableReference(PFReference(token: "42", pid: 4321), boot: 1_700_000_000),
+                    PFEnableReference(PFReference(token: "43", pid: 4322), boot: nil)]
+        let text = PFEnableReferences.render(refs)
+        #expect(text == "42 4321 1700000000\n43 4322 -\n")
+        #expect(PFEnableReferences.parse(text) == refs)
+        #expect(PFEnableReferences.parse("42\nx 1 2\n42 4321 soon\n") == [])
+    }
+
     @Test func onlyAnExplicitlyDisabledJobIsEnabled() {
         let out = "disabled services = {\n\t\"com.example.a\" => disabled\n\t\"pl.mateusz.corncontrol.dnscrypt-proxy\" => enabled\n\t\"com.example.old\" => true\n}\n"
         #expect(LaunchdOverrides.isDisabled("com.example.a", in: out))
@@ -331,20 +353,30 @@ final class FakeResolverSystem: ResolverSystem, @unchecked Sendable {
     func unloadAnchor(_ name: String) throws { calls.append("unanchor"); anchor = false }
     /// pf is on (enabled by someone else) unless a test says otherwise.
     var pfOn = true
-    /// Enable references held, by token.
-    var references: Set<String> = []
+    /// Enable references held, as pf lists them.
+    var references: [PFReference] = []
+    /// `pfctl -s References` can't be read.
+    var referencesUnreadable = false
+    /// `pfctl -X` fails for a reason other than an unknown token.
+    var releaseFails = false
+    var boot: Int? = 1_700_000_000
     private var nextToken = 1000
     func pfEnabled() -> Bool { pfOn }
-    func enablePF() throws -> String {
+    func enablePF() throws -> PFReference {
         nextToken += 1
         calls.append("enable")
-        references.insert("\(nextToken)")
+        let reference = PFReference(token: "\(nextToken)", pid: Int32(nextToken + 4000))
+        references.append(reference)
         pfOn = true
-        return "\(nextToken)"
+        return reference
     }
+    func pfReferences() -> [PFReference]? { referencesUnreadable ? nil : references }
+    func bootTime() -> Int? { boot }
     func releasePF(token: String) throws {
         calls.append("release \(token)")
-        guard references.remove(token) != nil else { throw Minisign.Failure(description: "no such token") }
+        if releaseFails { throw Minisign.Failure(description: "can't open /dev/pf") }
+        guard let i = references.firstIndex(where: { $0.token == token }) else { throw Minisign.Failure(description: "pf: token invalid") }
+        references.remove(at: i)
         if references.isEmpty { pfOn = false }
     }
 }
@@ -557,26 +589,156 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
         g.reconcile(settings: settings, at: Date())
         #expect(system.calls.suffix(2) == ["anchor corn_controld", "enable"])
-        #expect(PFEnableTokens.read(g.paths.pfTokens) == ["1001"])
+        #expect(try tokens(g) == ["1001"])
+        #expect(try String(contentsOf: g.paths.pfTokens, encoding: .utf8) == "1001 5001 1700000000\n")
         g.reconcile(settings: settings, at: Date())
         #expect(system.calls.filter { $0 == "enable" }.count == 1)
         // pf switched off by hand: a new reference, both kept.
         system.pfOn = false
         system.references = []
         g.reconcile(settings: settings, at: Date())
-        #expect(PFEnableTokens.read(g.paths.pfTokens) == ["1001", "1002"])
-        // A new daemon (same store) takes the resolver down: the anchor goes, both references are
-        // released (the stale one fails quietly) and pf is off as it was.
+        #expect(try tokens(g) == ["1001", "1002"])
+        // A new daemon (same store) takes the resolver down: the anchor goes, the reference pf still lists
+        // is released, the one it dropped is forgotten without -X, and pf is off as it was.
         let next = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
         system.calls = []
         next.reconcile(settings: nil, at: Date())
-        #expect(system.calls == ["unanchor", "release 1001", "release 1002", "unpin", "unload"])
+        #expect(system.calls == ["unanchor", "release 1002", "unpin", "unload"])
         #expect(!system.pfOn && !system.anchor)
         #expect(!FileManager.default.fileExists(atPath: g.paths.pfTokens.path))
         // Nothing left to release on the next pass.
         system.calls = []
         next.reconcile(settings: nil, at: Date())
         #expect(system.calls.isEmpty)
+    }
+
+    func tokens(_ g: ResolverGuard) throws -> [String] { try PFEnableReferences.read(g.paths.pfTokens).map(\.token) }
+
+    /// Writes the resolver's files (a pass before it answers), then makes its directory read-only, so
+    /// saving the references file fails while reading it still works.
+    func blockReferenceFile(_ g: ResolverGuard, _ system: FakeResolverSystem) throws {
+        system.answers = false
+        g.reconcile(settings: settings, at: Date())
+        system.answers = true
+        try setWritable(g, false)
+    }
+
+    func setWritable(_ g: ResolverGuard, _ on: Bool) throws {
+        try FileManager.default.setAttributes([.posixPermissions: on ? 0o755 : 0o555], ofItemAtPath: g.paths.directory.path)
+    }
+
+    @Test func aReferenceWhoseSaveFailedIsKeptAndSavedLater() throws {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.answers = true
+        system.pfOn = false
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        try blockReferenceFile(g, system)
+        defer { try? setWritable(g, true) }
+        g.reconcile(settings: settings, at: Date())
+        guard case .failed(let why) = g.state else { Issue.record("state \(g.state)"); return }
+        #expect(why.hasPrefix("can't keep pf's enable reference on disk"))
+        #expect(system.pfOn && system.references.map(\.token) == ["1001"])
+        // Still failing: no second reference, the same one waits.
+        g.reconcile(settings: settings, at: Date())
+        #expect(system.calls.filter { $0 == "enable" }.count == 1)
+        // The next pass that can write saves it, so a later daemon can release it.
+        try setWritable(g, true)
+        g.reconcile(settings: settings, at: Date())
+        #expect(g.state == .running)
+        #expect(try tokens(g) == ["1001"])
+        system.calls = []
+        ResolverGuard(paths: ResolverPaths(store: dir), system: system).reconcile(settings: nil, at: Date())
+        #expect(system.calls.contains("release 1001") && !system.pfOn)
+    }
+
+    @Test func aReferenceThatWasNeverSavedIsStillReleasedWhenTheResolverGoes() throws {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.answers = true
+        system.pfOn = false
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        try blockReferenceFile(g, system)
+        defer { try? setWritable(g, true) }
+        g.reconcile(settings: settings, at: Date())
+        #expect(system.references.count == 1 && !FileManager.default.fileExists(atPath: g.paths.pfTokens.path))
+        system.calls = []
+        g.reconcile(settings: nil, at: Date())
+        #expect(system.calls == ["unanchor", "release 1001", "unpin", "unload"])
+        #expect(!system.pfOn)
+    }
+
+    @Test func aFailedReleaseIsKeptAndTriedAgainAlsoByANewDaemon() throws {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.answers = true
+        system.pfOn = false
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        g.reconcile(settings: settings, at: Date())
+        system.releaseFails = true
+        system.calls = []
+        g.reconcile(settings: nil, at: Date())
+        #expect(system.calls == ["unanchor", "release 1001", "unpin", "unload"])
+        #expect(try system.pfOn && tokens(g) == ["1001"])
+        // The next pass tries again.
+        system.calls = []
+        g.reconcile(settings: nil, at: Date())
+        #expect(system.calls == ["release 1001"])
+        // While pf's listing can't be read, nothing is released and nothing forgotten.
+        system.releaseFails = false
+        system.referencesUnreadable = true
+        system.calls = []
+        g.reconcile(settings: nil, at: Date())
+        #expect(try system.calls.isEmpty && tokens(g) == ["1001"])
+        // A restarted daemon finds it on disk and releases it.
+        system.referencesUnreadable = false
+        ResolverGuard(paths: ResolverPaths(store: dir), system: system).reconcile(settings: nil, at: Date())
+        #expect(system.calls == ["release 1001"])
+        #expect(!system.pfOn && !FileManager.default.fileExists(atPath: g.paths.pfTokens.path))
+    }
+
+    @Test func aStoredTokenThatIsNoLongerOursIsNeverReleased() throws {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.answers = true
+        system.pfOn = false
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        g.reconcile(settings: settings, at: Date())
+        // pf dropped ours and another process's reference got the same token value.
+        let someoneElses = PFReference(token: "1001", pid: 777)
+        system.references = [someoneElses]
+        system.calls = []
+        ResolverGuard(paths: ResolverPaths(store: dir), system: system).reconcile(settings: nil, at: Date())
+        #expect(!system.calls.contains { $0.hasPrefix("release") })
+        #expect(system.references == [someoneElses] && system.pfOn)
+        #expect(!FileManager.default.fileExists(atPath: g.paths.pfTokens.path))
+    }
+
+    @Test func tokensFromAnEarlierBootAreDroppedUnreleased() throws {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.answers = true
+        system.pfOn = false
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        g.reconcile(settings: settings, at: Date())
+        // After a reboot even a listed token with the same pid is someone else's.
+        system.boot = 1_800_000_000
+        system.calls = []
+        let next = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        next.reconcile(settings: nil, at: Date())
+        #expect(!system.calls.contains { $0.hasPrefix("release") })
+        #expect(!FileManager.default.fileExists(atPath: g.paths.pfTokens.path))
+        // With the resolver running, a stale file is cleaned up too and the new reference is the only one.
+        try PFEnableReferences.write([PFEnableReference(PFReference(token: "9", pid: 9), boot: 1_700_000_000)], to: g.paths.pfTokens)
+        system.pfOn = false
+        system.references = []
+        ResolverGuard(paths: ResolverPaths(store: dir), system: system).reconcile(settings: settings, at: Date())
+        #expect(try tokens(g) == ["1002"])
     }
 
     @Test func aPfSomeoneElseEnabledIsNeitherReferencedNorTurnedOff() {

@@ -126,13 +126,27 @@ final class SystemResolver: ResolverSystem, @unchecked Sendable {
         run("/sbin/pfctl", "-s", "info", errors: false).output.contains("Status: Enabled")
     }
 
-    func enablePF() throws -> String {
-        let r = run("/sbin/pfctl", "-E")
+    func enablePF() throws -> PFReference {
+        let r = launch("/sbin/pfctl", ["-E"])
         guard pfEnabled() else { throw SystemError("could not enable pf: \(r.output)") }
         guard let token = PFAnchor.enableToken(fromOutput: r.output) else {
             throw SystemError("pfctl -E reported no enable token: \(r.output)")
         }
-        return token
+        // pf records the process that asked for the reference: that pfctl. What it lists wins.
+        return pfReferences()?.first { $0.token == token } ?? PFReference(token: token, pid: r.pid)
+    }
+
+    func pfReferences() -> [PFReference]? {
+        let r = run("/sbin/pfctl", "-s", "References", errors: false)
+        guard r.status == 0 else { return nil }
+        return PFReference.listed(in: r.output)
+    }
+
+    func bootTime() -> Int? {
+        var boot = timeval()
+        var size = MemoryLayout<timeval>.size
+        guard sysctlbyname("kern.boottime", &boot, &size, nil, 0) == 0, boot.tv_sec > 0 else { return nil }
+        return Int(boot.tv_sec)
     }
 
     func releasePF(token: String) throws {
@@ -191,6 +205,12 @@ func run(_ path: String, _ args: String..., input: String? = nil, errors: Bool =
 
 @discardableResult
 func run(_ path: String, _ args: [String], input: String? = nil, errors: Bool = true) -> (status: Int32, output: String) {
+    let r = launch(path, args, input: input, errors: errors)
+    return (r.status, r.output)
+}
+
+/// `run`, also returning the process's pid (0 when it didn't start).
+func launch(_ path: String, _ args: [String], input: String? = nil, errors: Bool = true) -> (status: Int32, output: String, pid: Int32) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = args
@@ -199,14 +219,14 @@ func run(_ path: String, _ args: [String], input: String? = nil, errors: Bool = 
     p.standardError = errors ? pipe : FileHandle.nullDevice
     let stdin = Pipe()
     p.standardInput = input == nil ? FileHandle.nullDevice : stdin
-    do { try p.run() } catch { return (-1, "\(error)") }
+    do { try p.run() } catch { return (-1, "\(error)", 0) }
     if let input {
         stdin.fileHandleForWriting.write(Data(input.utf8))
         try? stdin.fileHandleForWriting.close()
     }
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
-    return (p.terminationStatus, String(decoding: data, as: UTF8.self))
+    return (p.terminationStatus, String(decoding: data, as: UTF8.self), p.processIdentifier)
 }
 
 /// The dnscrypt-proxy binary from the official GitHub release: the latest version, its zip and minisign
