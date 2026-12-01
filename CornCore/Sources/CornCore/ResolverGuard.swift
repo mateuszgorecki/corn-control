@@ -24,11 +24,19 @@ public protocol ResolverSystem: AnyObject {
     @discardableResult func pinDNS() throws -> Bool
     /// Gives every network service pinned to 127.0.0.1 back its automatic DNS.
     func unpinDNS() throws
-    /// Whether the main ruleset references the anchor, the anchor holds rules and pf is on.
+    /// Whether the main ruleset references the anchor and the anchor holds rules.
     func anchorLoaded(_ anchor: String) -> Bool
-    /// Loads the rules into the anchor (referencing it from the main ruleset and enabling pf as needed).
+    /// Whether the main ruleset references the anchor or the anchor holds rules.
+    func anchorPresent(_ anchor: String) -> Bool
+    /// Loads the rules into the anchor, referencing it from the main ruleset as needed (filter rules only).
     func loadAnchor(_ anchor: String, rules: URL) throws
+    /// Empties the anchor and drops its reference from the main ruleset.
     func unloadAnchor(_ anchor: String) throws
+    func pfEnabled() -> Bool
+    /// Enables pf with an enable reference (`pfctl -E`); returns the reference's token.
+    func enablePF() throws -> String
+    /// Releases an enable reference (`pfctl -X`); pf goes off when no reference is left.
+    func releasePF(token: String) throws
     var flags: any FileFlags { get }
 }
 
@@ -167,6 +175,13 @@ public final class ResolverGuard {
             anchorChanged = false
             say("loaded the pf anchor \(paths.names.anchor)")
         }
+        // Only a pf that is off gets an enable reference of ours, kept on disk until the resolver goes;
+        // one that is on was enabled by someone else and stays theirs to turn off.
+        if !system.pfEnabled() {
+            let token = try system.enablePF()
+            try PFEnableTokens.add(token, to: paths.pfTokens)
+            say("enabled pf")
+        }
         state = .running
     }
 
@@ -175,9 +190,18 @@ public final class ResolverGuard {
         guard let system else { return }
         let label = paths.names.label, anchor = paths.names.anchor
         do {
-            if system.anchorLoaded(anchor) {
+            if system.anchorPresent(anchor) {
                 try system.unloadAnchor(anchor)
                 say("removed the pf anchor \(anchor)")
+            }
+            let tokens = PFEnableTokens.read(paths.pfTokens)
+            if !tokens.isEmpty {
+                for token in tokens {
+                    // A reference pf no longer knows (e.g. pf was disabled by hand since) is gone anyway.
+                    do { try system.releasePF(token: token) } catch { say("pf enable reference \(token): \(error)") }
+                }
+                try FileManager.default.removeItem(at: paths.pfTokens)
+                say("released pf's enable reference")
             }
             if system.serviceLoaded(label) {
                 try system.unpinDNS()
@@ -203,5 +227,16 @@ public enum DNSProbe {
             return false
         }
         return header.contains("status: NOERROR") || header.contains("status: NXDOMAIN")
+    }
+}
+
+/// The tokens of the daemon's pf enable references, one per line.
+public enum PFEnableTokens {
+    public static func read(_ url: URL) -> [String] {
+        ((try? String(contentsOf: url, encoding: .utf8)) ?? "").split(whereSeparator: \.isNewline).map(String.init)
+    }
+
+    public static func add(_ token: String, to url: URL) throws {
+        try AtomicFile.write(Data((read(url) + [token]).map { $0 + "\n" }.joined().utf8), to: url, mode: 0o600)
     }
 }

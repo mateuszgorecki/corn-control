@@ -86,39 +86,70 @@ final class SystemResolver: ResolverSystem, @unchecked Sendable {
     }
 
     func anchorLoaded(_ anchor: String) -> Bool {
-        let main = run("/sbin/pfctl", "-s", "rules").output
-        guard PFAnchor.isReferenced(anchor, in: main) else { return false }
-        guard !run("/sbin/pfctl", "-a", anchor, "-s", "rules").output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        return run("/sbin/pfctl", "-s", "info").output.contains("Status: Enabled")
+        PFAnchor.isReferenced(anchor, in: run("/sbin/pfctl", "-s", "rules", errors: false).output) && anchorHoldsRules(anchor)
+    }
+
+    func anchorPresent(_ anchor: String) -> Bool {
+        PFAnchor.isReferenced(anchor, in: run("/sbin/pfctl", "-s", "rules", errors: false).output) || anchorHoldsRules(anchor)
+    }
+
+    private func anchorHoldsRules(_ anchor: String) -> Bool {
+        !run("/sbin/pfctl", "-a", anchor, "-s", "rules", errors: false).output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     func loadAnchor(_ anchor: String, rules: URL) throws {
         let check = run("/sbin/pfctl", "-q", "-n", "-a", anchor, "-f", rules.path)
         guard check.status == 0 else { throw SystemError("pf rejected \(rules.path): \(check.output)") }
-        let main = run("/sbin/pfctl", "-s", "rules", errors: false)
-        guard main.status == 0 else { throw SystemError("can't read pf's filter rules") }
-        if !PFAnchor.isReferenced(anchor, in: main.output) {
-            // The active filter rules (or /etc/pf.conf when nothing is loaded) with our anchor appended, so
-            // anchors others added at runtime stay referenced and NAT, tables and options stay as they are.
-            let nat = run("/sbin/pfctl", "-s", "nat", errors: false)
-            guard nat.status == 0 else { throw SystemError("can't read pf's NAT rules") }
-            let load = PFAnchor.mainLoad(rules: main.output, nat: nat.output,
-                                         pfConf: (try? String(contentsOfFile: "/etc/pf.conf", encoding: .utf8)) ?? "",
-                                         appending: anchor)
-            let r = run("/sbin/pfctl", load.arguments, input: load.ruleset)
-            guard r.status == 0 else { throw SystemError("pf rejected the main ruleset with our anchor: \(r.output)") }
+        let main = try activeFilterRules()
+        if !PFAnchor.isReferenced(anchor, in: main) {
+            // Only the filter rules are reloaded, the active ones plus our reference, so anchors others
+            // added at run time stay referenced and NAT, tables, options and dummynet stay as they are.
+            try load(PFAnchor.addingReference(to: main, anchor: anchor), "pf rejected the main ruleset with our anchor")
         }
         let r = run("/sbin/pfctl", "-q", "-a", anchor, "-f", rules.path)
         guard r.status == 0 else { throw SystemError("could not load the pf anchor \(anchor): \(r.output)") }
-        if !run("/sbin/pfctl", "-s", "info").output.contains("Status: Enabled") {
-            _ = run("/sbin/pfctl", "-E")
-            guard run("/sbin/pfctl", "-s", "info").output.contains("Status: Enabled") else { throw SystemError("could not enable pf") }
-        }
     }
 
     func unloadAnchor(_ anchor: String) throws {
-        let r = run("/sbin/pfctl", "-q", "-a", anchor, "-F", "all")
-        guard r.status == 0 else { throw SystemError("could not flush the pf anchor \(anchor): \(r.output)") }
+        // Our anchor's rules and tables, nothing global (no states, counters or options).
+        for what in ["rules", "Tables"] {
+            let r = run("/sbin/pfctl", "-q", "-a", anchor, "-F", what)
+            guard r.status == 0 else { throw SystemError("could not flush the pf anchor \(anchor) (\(what)): \(r.output)") }
+        }
+        let main = try activeFilterRules()
+        if PFAnchor.isReferenced(anchor, in: main) {
+            try load(PFAnchor.removingReference(from: main, anchor: anchor), "pf rejected the main ruleset without our anchor")
+        }
+    }
+
+    func pfEnabled() -> Bool {
+        run("/sbin/pfctl", "-s", "info", errors: false).output.contains("Status: Enabled")
+    }
+
+    func enablePF() throws -> String {
+        let r = run("/sbin/pfctl", "-E")
+        guard pfEnabled() else { throw SystemError("could not enable pf: \(r.output)") }
+        guard let token = PFAnchor.enableToken(fromOutput: r.output) else {
+            throw SystemError("pfctl -E reported no enable token: \(r.output)")
+        }
+        return token
+    }
+
+    func releasePF(token: String) throws {
+        let r = run("/sbin/pfctl", "-X", token)
+        guard r.status == 0 else { throw SystemError("pfctl -X \(token): \(r.output)") }
+    }
+
+    /// `pfctl -s rules`; throws when pf can't be read, so a load never starts from an empty guess.
+    private func activeFilterRules() throws -> String {
+        let r = run("/sbin/pfctl", "-s", "rules", errors: false)
+        guard r.status == 0 else { throw SystemError("can't read pf's filter rules") }
+        return r.output
+    }
+
+    private func load(_ load: PFLoad, _ what: String) throws {
+        let r = run("/sbin/pfctl", load.arguments, input: load.ruleset)
+        guard r.status == 0 else { throw SystemError("\(what): \(r.output)") }
     }
 
     private func flushDNSCache() {

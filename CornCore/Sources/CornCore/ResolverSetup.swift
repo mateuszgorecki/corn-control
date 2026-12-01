@@ -31,6 +31,9 @@ public struct ResolverPaths: Hashable, Sendable {
     public var resolverCache: URL
     /// The filters the resolver enforces while a loosening change waits out its cooldown.
     public var cooldownState: URL
+    /// The tokens of the pf enable references the daemon took (`pfctl -E`), one per line, so a later
+    /// daemon can release them (`pfctl -X`) when the resolver goes.
+    public var pfTokens: URL
 
     public init(store: URL, names: ResolverNames = .production) {
         self.names = names
@@ -42,6 +45,7 @@ public struct ResolverPaths: Hashable, Sendable {
         log = directory.appendingPathComponent("dnscrypt-proxy.log")
         resolverCache = directory.appendingPathComponent("public-resolvers.md")
         cooldownState = store.appendingPathComponent("resolver-cooldown.json")
+        pfTokens = directory.appendingPathComponent("pf-enable-tokens.txt")
     }
 
     /// A resolver list file the service reads.
@@ -207,28 +211,46 @@ public struct PFLoad: Equatable, Sendable {
 }
 
 extension PFAnchor {
-    /// How to make the main ruleset reference `anchor` too, leaving everything else in pf as it is.
-    /// When anything is loaded (`pfctl -s rules` / `pfctl -s nat` output), only the normalization and
-    /// filter rules are replaced (`-R`), by the active ones plus the reference: the NAT rules, the tables
-    /// and the options stay untouched. When nothing is loaded, `pfConf` plus the reference is loaded in
-    /// full, and `-m` keeps the options it doesn't set.
-    public static func mainLoad(rules: String, nat: String, pfConf: String, appending anchor: String) -> PFLoad {
-        let lines = { (s: String) in s.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty } }
-        let ruleLines = lines(rules)
-        let line = "anchor \"\(anchor)\"\n"
-        guard ruleLines.isEmpty, lines(nat).isEmpty else {
-            // pf wants normalization before filtering.
-            let scrub = ruleLines.filter { $0.hasPrefix("scrub") }
-            let filter = ruleLines.filter { !$0.hasPrefix("scrub") }
-            return PFLoad(arguments: ["-q", "-m", "-R", "-f", "-"], ruleset: (scrub + filter).map { $0 + "\n" }.joined() + line)
+    /// Loads the main ruleset's normalization and filter rules only (`-R`), so pf's NAT rules, tables,
+    /// options, dummynet rules and other anchors stay exactly as they are; `-m` resets no option.
+    static let filterOnly = ["-q", "-m", "-R", "-f", "-"]
+
+    /// Makes the main ruleset reference `anchor` too: the active filter rules (`pfctl -s rules` output,
+    /// possibly empty) plus the reference. `/etc/pf.conf` is never loaded.
+    public static func addingReference(to rules: String, anchor: String) -> PFLoad {
+        PFLoad(arguments: filterOnly, ruleset: ordered(lines(rules)) + "anchor \"\(anchor)\"\n")
+    }
+
+    /// The active filter rules without the reference to `anchor`, everything else as it is.
+    public static func removingReference(from rules: String, anchor: String) -> PFLoad {
+        PFLoad(arguments: filterOnly, ruleset: ordered(lines(rules).filter { !isReference($0, to: anchor) }))
+    }
+
+    /// The token `pfctl -E` reports for its enable reference (`Token : 1234…`), or `nil`.
+    public static func enableToken(fromOutput output: String) -> String? {
+        for line in output.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            if parts.count == 2, parts[0] == "Token", !parts[1].isEmpty, parts[1].allSatisfy(\.isNumber) { return parts[1] }
         }
-        return PFLoad(arguments: ["-q", "-m", "-f", "-"],
-                      ruleset: pfConf + (pfConf.hasSuffix("\n") || pfConf.isEmpty ? "" : "\n") + line)
+        return nil
+    }
+
+    static func lines(_ s: String) -> [String] {
+        s.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty }
+    }
+
+    /// pf wants normalization before filtering.
+    static func ordered(_ rules: [String]) -> String {
+        (rules.filter { $0.hasPrefix("scrub") } + rules.filter { !$0.hasPrefix("scrub") }).map { $0 + "\n" }.joined()
+    }
+
+    static func isReference(_ line: String, to anchor: String) -> Bool {
+        line == "anchor \"\(anchor)\"" || line.hasPrefix("anchor \"\(anchor)\" ")
     }
 
     /// Whether the main ruleset (`pfctl -s rules` output) references exactly this anchor.
     public static func isReferenced(_ anchor: String, in rules: String) -> Bool {
-        rules.split(whereSeparator: \.isNewline).contains { $0 == "anchor \"\(anchor)\"" || $0.hasPrefix("anchor \"\(anchor)\" ") }
+        lines(rules).contains { isReference($0, to: anchor) }
     }
 }
 

@@ -46,10 +46,9 @@ private let settings = ResolverSettings(upstream: "filtering-upstream", bootstra
     @Test func theAnchorReferenceReplacesOnlyTheFilterRulesKeepingNATTablesAndOptions() {
         let rules = "anchor \"com.apple/*\" all\nscrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"someone_else\" all\n"
             + "block drop in quick from <bad_hosts> to any\n"
-        let nat = "nat-anchor \"com.apple/*\" all\nrdr-anchor \"com.apple/*\" all\n"
-        let load = PFAnchor.mainLoad(rules: rules, nat: nat, pfConf: "ignored\n", appending: "corn_controld")
-        // -R loads only the normalization and filter rules: the NAT rules, the tables (here <bad_hosts>)
-        // and the options are not part of the load, so pf keeps them as they are; -m resets no option.
+        let load = PFAnchor.addingReference(to: rules, anchor: "corn_controld")
+        // -R loads only the normalization and filter rules: NAT rules, tables (here <bad_hosts>), options,
+        // dummynet rules and other anchors are not part of the load, so pf keeps them; -m resets no option.
         #expect(load.arguments == ["-q", "-m", "-R", "-f", "-"])
         #expect(load.ruleset == """
             scrub-anchor "com.apple/*" all fragment reassemble
@@ -59,22 +58,29 @@ private let settings = ResolverSettings(upstream: "filtering-upstream", bootstra
             anchor "corn_controld"
 
             """)
-        #expect(!load.ruleset.contains("nat-anchor") && !load.ruleset.contains("table") && !load.ruleset.contains("set "))
+        // Taking it out again gives back exactly the rules that were there.
+        let back = PFAnchor.removingReference(from: load.ruleset.replacingOccurrences(of: "\"corn_controld\"", with: "\"corn_controld\" all"),
+                                              anchor: "corn_controld")
+        #expect(back.arguments == ["-q", "-m", "-R", "-f", "-"])
+        #expect(back.ruleset == PFAnchor.addingReference(to: rules, anchor: "x").ruleset.replacingOccurrences(of: "anchor \"x\"\n", with: ""))
+        // A similar name stays.
+        #expect(PFAnchor.removingReference(from: "anchor \"corn_controld_test\" all\n", anchor: "corn_controld").ruleset
+            == "anchor \"corn_controld_test\" all\n")
     }
 
-    @Test func aNATOnlyRulesetIsKeptWhenTheAnchorIsAdded() {
-        let nat = "nat on en0 from 10.0.0.0/24 to any -> (en0)\n"
-        let load = PFAnchor.mainLoad(rules: "", nat: nat, pfConf: "anchor \"com.apple/*\"\nnat-anchor \"com.apple/*\"\n",
-                                     appending: "corn_controld")
-        // The active (empty) filter rules plus the reference; neither the NAT rule nor pf.conf is loaded.
+    @Test func withNoFilterRulesOnlyTheReferenceIsLoadedNeverPfConf() {
+        // Empty filter rules (a NAT-only ruleset, or nothing loaded at all) still get a filter-only load:
+        // NAT, tables, options, dummynet and the com.apple anchors stay untouched.
+        let load = PFAnchor.addingReference(to: "\n", anchor: "corn_controld")
         #expect(load.arguments == ["-q", "-m", "-R", "-f", "-"])
         #expect(load.ruleset == "anchor \"corn_controld\"\n")
+        #expect(PFAnchor.removingReference(from: "anchor \"corn_controld\" all\n", anchor: "corn_controld").ruleset == "")
     }
 
-    @Test func withNothingLoadedPfConfIsTheBaseAndKeepsTheOptionsItDoesNotSet() {
-        let load = PFAnchor.mainLoad(rules: "\n", nat: "", pfConf: "anchor \"com.apple/*\"", appending: "x")
-        #expect(load.arguments == ["-q", "-m", "-f", "-"])
-        #expect(load.ruleset == "anchor \"com.apple/*\"\nanchor \"x\"\n")
+    @Test func theEnableTokenIsReadFromPfctl() {
+        #expect(PFAnchor.enableToken(fromOutput: "No ALTQ support in kernel\npf enabled\nToken : 4242424242424242\n") == "4242424242424242")
+        #expect(PFAnchor.enableToken(fromOutput: "pf enabled\n") == nil)
+        #expect(PFAnchor.enableToken(fromOutput: "Token : not-a-number\n") == nil)
     }
 
     @Test func onlyAnExplicitlyDisabledJobIsEnabled() {
@@ -320,8 +326,27 @@ final class FakeResolverSystem: ResolverSystem, @unchecked Sendable {
     }
     func unpinDNS() throws { calls.append("unpin"); pinned = false }
     func anchorLoaded(_ name: String) -> Bool { anchor }
+    func anchorPresent(_ name: String) -> Bool { anchor }
     func loadAnchor(_ name: String, rules: URL) throws { calls.append("anchor \(name)"); anchor = true }
     func unloadAnchor(_ name: String) throws { calls.append("unanchor"); anchor = false }
+    /// pf is on (enabled by someone else) unless a test says otherwise.
+    var pfOn = true
+    /// Enable references held, by token.
+    var references: Set<String> = []
+    private var nextToken = 1000
+    func pfEnabled() -> Bool { pfOn }
+    func enablePF() throws -> String {
+        nextToken += 1
+        calls.append("enable")
+        references.insert("\(nextToken)")
+        pfOn = true
+        return "\(nextToken)"
+    }
+    func releasePF(token: String) throws {
+        calls.append("release \(token)")
+        guard references.remove(token) != nil else { throw Minisign.Failure(description: "no such token") }
+        if references.isEmpty { pfOn = false }
+    }
 }
 
 /// Keeps the immutable flag in memory and refuses writes to flagged files the way the kernel would.
@@ -521,6 +546,50 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         g.reconcile(settings: nil, at: Date())
         #expect(system.calls == ["unanchor", "unpin", "unload"])
         #expect(g.state == .noProtection)
+    }
+
+    @Test func aPfThatWasOffIsEnabledByOurReferenceAndOffAgainWhenTheResolverGoes() throws {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.answers = true
+        system.pfOn = false
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        g.reconcile(settings: settings, at: Date())
+        #expect(system.calls.suffix(2) == ["anchor corn_controld", "enable"])
+        #expect(PFEnableTokens.read(g.paths.pfTokens) == ["1001"])
+        g.reconcile(settings: settings, at: Date())
+        #expect(system.calls.filter { $0 == "enable" }.count == 1)
+        // pf switched off by hand: a new reference, both kept.
+        system.pfOn = false
+        system.references = []
+        g.reconcile(settings: settings, at: Date())
+        #expect(PFEnableTokens.read(g.paths.pfTokens) == ["1001", "1002"])
+        // A new daemon (same store) takes the resolver down: the anchor goes, both references are
+        // released (the stale one fails quietly) and pf is off as it was.
+        let next = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        system.calls = []
+        next.reconcile(settings: nil, at: Date())
+        #expect(system.calls == ["unanchor", "release 1001", "release 1002", "unpin", "unload"])
+        #expect(!system.pfOn && !system.anchor)
+        #expect(!FileManager.default.fileExists(atPath: g.paths.pfTokens.path))
+        // Nothing left to release on the next pass.
+        system.calls = []
+        next.reconcile(settings: nil, at: Date())
+        #expect(system.calls.isEmpty)
+    }
+
+    @Test func aPfSomeoneElseEnabledIsNeitherReferencedNorTurnedOff() {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.answers = true
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        g.reconcile(settings: settings, at: Date())
+        #expect(!system.calls.contains("enable"))
+        g.reconcile(settings: nil, at: Date())
+        #expect(!system.calls.contains { $0.hasPrefix("release") })
+        #expect(system.pfOn && !system.anchor)
     }
 
     @Test func aFailedInstallIsReportedAndTriedAgainLater() {
