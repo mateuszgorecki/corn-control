@@ -47,8 +47,10 @@ final class Agent {
     /// Which block notices are due; its posted keys are saved to `noticeFile` so a restart repeats none.
     private var notices: NoticePlanner
     private let noticeFile: URL
-    /// Keys handed out before and not posted yet, so a retry is logged as one.
-    private var refusedNotices: Set<String> = []
+    /// The notification permission as last read, and when it is read next (a change retries refused notices).
+    private var permission: UNAuthorizationStatus?
+    private var nextPermissionCheck = Date.distantPast
+    private let permissionInterval: TimeInterval = 5
 
     /// Tier 1: front tab about once a second, every tab every `fullScanInterval` seconds.
     /// Tier 2: the focused window every `tier2Interval` seconds (no background tabs), so a blocked page
@@ -103,8 +105,10 @@ final class Agent {
 
     private func tick() {
         let now = Date()
+        // One snapshot per tick: notices read the configuration the policy was worked out from.
         guard let policy = feed.policy(at: now) else { return }
         meter(policy, at: now)
+        checkPermission(at: now)
         postNotices(policy)
         enforceProcesses(policy)
         scanTabs(policy, tier: .appleEvents)
@@ -253,21 +257,40 @@ final class Agent {
 
     // MARK: Notifications
 
-    /// Posts the block notices due under `policy` (the daemon's state plus unreported use). A notice counts
-    /// as posted (and is saved) only once the notification centre took it; a refused one is retried later.
+    /// Posts the block notices due under `policy` (the daemon's state plus unreported use, and the configuration
+    /// it was worked out from). A notice counts as posted (and is saved) only once the notification centre took
+    /// it; a refused one is retried later.
     private func postNotices(_ policy: EffectivePolicy) {
-        guard let configuration = feed.configuration() else { return }
-        for notice in notices.due(configuration: configuration, policy: policy, clock: WeekClock.system()) {
-            let retry = !refusedNotices.insert(notice.key).inserted
-            AgentLog.say("notice \(retry ? "retried" : "due"): \(notice.title) (\(notice.key))")
+        for notice in notices.due(policy: policy, clock: WeekClock.system()) {
+            let refusals = notices.refusals(of: notice.key)
+            AgentLog.say("notice \(refusals > 0 ? "retried after \(refusals) refusal\(refusals == 1 ? "" : "s")" : "due"): \(notice.title) (\(notice.key))")
             post(notice.title, notice.body, identifier: notice.key) { [weak self] posted in
                 guard let self else { return }
                 if posted {
-                    refusedNotices.remove(notice.key)
                     notices.delivered(notice.key, at: Date())
                     savePosted()
                 } else {
                     notices.refused(notice.key, at: Date())
+                }
+            }
+        }
+    }
+
+    /// Reads the notification permission every `permissionInterval` seconds; when it changes, refused notices
+    /// that still apply are tried again at once.
+    private func checkPermission(at now: Date) {
+        guard now >= nextPermissionCheck else { return }
+        nextPermissionCheck = now.addingTimeInterval(permissionInterval)
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let status = settings.authorizationStatus
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { [weak self] in
+                    guard let self, status != permission else { return }
+                    if permission != nil {
+                        AgentLog.say("notification permission changed to \(status.name), retrying refused notices")
+                        notices.permissionChanged(at: Date())
+                    }
+                    permission = status
                 }
             }
         }
@@ -312,6 +335,20 @@ final class Agent {
             try JSONEncoder().encode(notices.posted).write(to: noticeFile, options: .atomic)
         } catch {
             AgentLog.say("can't save posted notices to \(noticeFile.path): \(error)")
+        }
+    }
+}
+
+extension UNAuthorizationStatus {
+    /// The status as a word for the log.
+    var name: String {
+        switch self {
+        case .notDetermined: "not determined"
+        case .denied: "denied"
+        case .authorized: "allowed"
+        case .provisional: "provisional"
+        case .ephemeral: "ephemeral"
+        @unknown default: "unknown (\(rawValue))"
         }
     }
 }

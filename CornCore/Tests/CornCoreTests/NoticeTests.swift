@@ -10,7 +10,7 @@ import Testing
         let configuration = Configuration(blocks: blocks)
         return times.map { t in
             let policy = EffectivePolicy(configuration: configuration, at: t, usage: usage, clock: warsaw)
-            let due = planner.due(configuration: configuration, policy: policy, clock: warsaw)
+            let due = planner.due(policy: policy, clock: warsaw)
             for n in due { if refuse { planner.refused(n.key, at: t) } else { planner.delivered(n.key, at: t) } }
             return due.map(\.title)
         }
@@ -20,7 +20,7 @@ import Testing
     func startBody(_ block: Block, at: Date) -> String? {
         var p = NoticePlanner()
         let configuration = Configuration(blocks: [block])
-        return p.due(configuration: configuration, policy: EffectivePolicy(configuration: configuration, at: at, clock: warsaw), clock: warsaw)
+        return p.due(policy: EffectivePolicy(configuration: configuration, at: at, clock: warsaw), clock: warsaw)
             .first { $0.title.hasSuffix(" started") }?.body
     }
 
@@ -34,7 +34,7 @@ import Testing
         let used: UsageLedger = [period: 1800]
         let configuration = Configuration(blocks: [video])
         func due(_ p: inout NoticePlanner, _ at: Date) -> [Notice] {
-            p.due(configuration: configuration, policy: EffectivePolicy(configuration: configuration, at: at, usage: used, clock: warsaw), clock: warsaw)
+            p.due(policy: EffectivePolicy(configuration: configuration, at: at, usage: used, clock: warsaw), clock: warsaw)
         }
         var p = NoticePlanner()
         let first = due(&p, t)
@@ -57,6 +57,83 @@ import Testing
         var r = NoticePlanner()
         _ = run(&r, [focus], at: [local(2026, 12, 1, 17, 0)], refuse: true)
         #expect(run(&r, [focus], at: [local(2026, 12, 1, 17, 3)]) == [[]])
+    }
+
+    /// A refused notice waits twice as long after every refusal (60 s, 120 s, 240 s… at most an hour), comes
+    /// back at once when the notification permission changes, and is forgotten as soon as it no longer applies.
+    @Test func refusedNoticesBackOffAndComeBackWhenThePermissionChanges() throws {
+        // A week period, so the hours of waiting below stay inside it.
+        let video = Block(name: "Video", web: ["video.example"], continuousBreak: .allowance(minutes: 30, reset: .week))
+        let t = local(2026, 12, 1, 18, 0)
+        let period = try #require(video.allowancePeriod(at: t, clock: warsaw)).period
+        let configuration = Configuration(blocks: [video])
+        func due(_ p: inout NoticePlanner, _ at: Date, used: TimeInterval = 1800) -> [Notice] {
+            p.due(policy: EffectivePolicy(configuration: configuration, at: at, usage: [period: used], clock: warsaw), clock: warsaw)
+        }
+        var p = NoticePlanner()
+        let key = try #require(due(&p, t).first).key
+        #expect(p.refusals(of: key) == 0)
+        p.refused(key, at: t)
+        #expect(due(&p, t + 59).isEmpty)
+        #expect(due(&p, t + 60).map(\.key) == [key])
+        #expect(p.refusals(of: key) == 1)
+        p.refused(key, at: t + 60)
+        #expect(due(&p, t + 179).isEmpty)
+        #expect(due(&p, t + 180).map(\.key) == [key])
+        p.refused(key, at: t + 180)
+        #expect(due(&p, t + 419).isEmpty)
+        // Allowed in System Settings meanwhile: the next evaluation tries it again.
+        p.permissionChanged(at: t + 200)
+        #expect(due(&p, t + 201).map(\.key) == [key])
+        #expect(p.refusals(of: key) == 3)
+        // The wait stops growing at an hour.
+        var at = t + 201
+        for _ in 0..<10 {
+            p.refused(key, at: at)
+            at = try #require(p.attempts[key]).until
+            _ = due(&p, at)
+        }
+        p.refused(key, at: at)
+        #expect(p.attempts[key]?.until == at + NoticeTiming.retryLimit)
+        // A notice in flight isn't touched by a permission change.
+        _ = due(&p, at + NoticeTiming.retryLimit)
+        p.permissionChanged(at: at + NoticeTiming.retryLimit + 1)
+        #expect(due(&p, at + NoticeTiming.retryLimit + 2).isEmpty)
+        p.refused(key, at: at + NoticeTiming.retryLimit + 2)
+        // The allowance has time again (e.g. its use was corrected): the refused notice no longer applies and
+        // is dropped; nothing of it is left to retry.
+        #expect(due(&p, at + NoticeTiming.retryLimit + 3, used: 0).isEmpty)
+        #expect(p.attempts.isEmpty)
+        #expect(p.refusals(of: key) == 0)
+    }
+
+    /// The exact trace of a configuration edit landing between two reads: an unlocked continuous block blocks
+    /// without an allowance, then a 30-minute allowance is added. The agent's policy and the configuration the
+    /// planner reads come from one daemon state, so no "allowance used up" goes out with all 30 minutes left,
+    /// and the real one goes out once the allowance is spent.
+    @Test func noticesReadTheConfigurationThePolicyCameFrom() throws {
+        let t = local(2026, 12, 1, 18, 0)
+        let plain = Block(name: "Video", web: ["video.example"])
+        var edited = plain
+        edited.continuousBreak = .allowance(minutes: 30, reset: .day)
+        var account = UsageAccount()
+        var p = NoticePlanner()
+        account.update(DaemonState(configuration: Configuration(blocks: [plain])))
+        let before = try #require(account.policy(at: t, clock: warsaw))
+        #expect(before.active.first?.isBlocking == true)
+        #expect(p.due(policy: before, clock: warsaw).isEmpty)
+        // The feed installs the edit; the next tick's single snapshot pairs the new policy with its own configuration.
+        account.update(DaemonState(configuration: Configuration(blocks: [edited])))
+        let after = try #require(account.policy(at: t + 1, clock: warsaw))
+        #expect(after.configuration.blocks == [edited])
+        #expect(p.due(policy: after, clock: warsaw).isEmpty)
+        #expect(p.posted.isEmpty)
+        // The allowance is spent: the genuine notice goes out, as it isn't suppressed by a false one.
+        let period = try #require(edited.allowancePeriod(at: t, clock: warsaw)).period
+        account.update(DaemonState(configuration: Configuration(blocks: [edited]), usage: [period: 1800]))
+        let spent = try #require(account.policy(at: t + 1800, clock: warsaw))
+        let out = p.due(policy: spent, clock: warsaw)
+        #expect(out.map(\.title) == ["Video: allowance used up"])
     }
 
     /// End times across DST in Europe/Warsaw: Sunday 01:00–04:00 ends at 04:00 local on the spring day
@@ -112,7 +189,7 @@ import Testing
         var q = NoticePlanner()
         let configuration = Configuration(blocks: [focus])
         let at = local(2026, 12, 1, 17, 0)
-        let notice = try #require(q.due(configuration: configuration, policy: EffectivePolicy(configuration: configuration, at: at, clock: warsaw),
+        let notice = try #require(q.due(policy: EffectivePolicy(configuration: configuration, at: at, clock: warsaw),
                                         clock: warsaw).first)
         #expect(notice.body == "Blocking until 20:00.")
     }
@@ -166,7 +243,7 @@ import Testing
         var p = NoticePlanner()
         let configuration = Configuration(blocks: [evening])
         let at = local(2026, 12, 1, 17, 0)
-        let notices = p.due(configuration: configuration, policy: EffectivePolicy(configuration: configuration, at: at, clock: warsaw), clock: warsaw)
+        let notices = p.due(policy: EffectivePolicy(configuration: configuration, at: at, clock: warsaw), clock: warsaw)
         #expect(notices.map(\.body) == ["Counting its allowance until 23:00."])
         // Used up already (a day allowance spent in an earlier segment): the start says it blocks.
         var used = evening
@@ -174,8 +251,7 @@ import Testing
         let day = try #require(used.allowancePeriod(at: at, clock: warsaw)).period
         var q = NoticePlanner()
         let spent = Configuration(blocks: [used])
-        let blocking = q.due(configuration: spent, policy: EffectivePolicy(configuration: spent, at: at, usage: [day: 1200], clock: warsaw),
-                             clock: warsaw)
+        let blocking = q.due(policy: EffectivePolicy(configuration: spent, at: at, usage: [day: 1200], clock: warsaw), clock: warsaw)
         #expect(blocking.map(\.body) == ["Blocking until 23:00.", "Its rules block until the allowance resets."])
     }
 

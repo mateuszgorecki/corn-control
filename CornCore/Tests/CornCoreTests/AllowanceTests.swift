@@ -156,6 +156,23 @@ import Testing
         }
     }
 
+    /// Adjacent segments share a day period: five minutes before 18:00, ten after. A report that crosses
+    /// 18:00 with the shared period at five minutes used keeps the seconds counted under the ten-minute limit.
+    @Test func aLaterHigherLimitInASharedPeriodTakesReportsAcrossTheBoundary() throws {
+        let block = Block(name: "Shared", mode: .scheduled, web: ["x.example"],
+                          segments: [Segment(day: 1, startMinute: 17 * 60, endMinute: 18 * 60, breakRule: .allowance(minutes: 5, reset: .day)),
+                                     Segment(day: 1, startMinute: 18 * 60, endMinute: 23 * 60, breakRule: .allowance(minutes: 10, reset: .day))])
+        let day = try #require(block.allowancePeriod(at: t0 - 2, clock: warsaw)).period
+        #expect(block.allowancePeriod(at: t0 + 2, clock: warsaw)?.period == day)
+        var c = controller([block], usage: [day: 300], reported: t0 - 2)
+        _ = c.handle(report([day: 2], at: t0 + 2), at: t0 + 2)
+        #expect(c.state.usage == [day: 302])
+        // The earlier limit still caps what the block can take while only it was in force.
+        var early = controller([block], usage: [day: 300], reported: t0 - 10)
+        _ = early.handle(report([day: 2], at: t0 - 5), at: t0 - 5)
+        #expect(early.state.usage == [day: 300])
+    }
+
     /// A report can't charge a period beyond its allowance (the excess isn't moved to the next one), a period
     /// the block wasn't in since the previous report, or another block's period; all a block's periods
     /// together take at most the wall-clock time since the previous report.
