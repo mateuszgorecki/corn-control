@@ -7,7 +7,10 @@ import Foundation
 ///     corn-controld              production: LaunchDaemon, store in /Library/Application Support/corn-control
 ///     corn-controld --dev DIR    dev: runs as the current user, store in DIR, any local client allowed
 ///         [--no-backstop]        dev test switch: no process backstop, so only the agent closes apps
-let usage = "usage: corn-controld [--dev DIR [--no-backstop]]"
+///         [--cooldown SECONDS]   Debug builds: how long a loosening filter change waits (default 30 min)
+///         [--system]             Debug builds, root: run the real resolver, pf and DNS settings (test names)
+///
+/// See `DaemonArguments`.
 
 setvbuf(stdout, nil, _IOLBF, 0)
 
@@ -16,8 +19,11 @@ setvbuf(stdout, nil, _IOLBF, 0)
 /// false (a dev test switch) runs none.
 /// `presets` gives a store without filters the built-in ones (production only: a dev store stays as tests
 /// set it up, so no list is fetched from the internet).
+/// `system` runs the resolver for real (production and the root test mode); without it only its files are
+/// written. `cooldown` is how long a loosening filter change waits.
 func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID: UInt32? = nil,
-           backstop: Bool = true, presets: Bool = false) -> Never {
+           backstop: Bool = true, presets: Bool = false, system: (any ResolverSystem)? = nil,
+           names: ResolverNames = .production, cooldown: TimeInterval = ResolverCooldown.standard) -> Never {
     let service: DaemonService
     do {
         service = try DaemonService(store: store, clients: clients, presets: presets)
@@ -25,7 +31,8 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
         say("can't load the store in \(store.directory.path): \(error)")
         exit(1)
     }
-    let resolver = ResolverService(queue: service.queue, store: .init(store: store.directory)) { service.resolverInputs() }
+    let resolver = ResolverService(queue: service.queue, store: store.directory, names: names, system: system,
+                                   cooldown: cooldown) { service.resolverInputs() }
     service.resolver = resolver
     let listener = NSXPCListener(machServiceName: endpoint.serviceName)
     listener.delegate = service
@@ -39,29 +46,45 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
     } else {
         say("test switch: process backstop off")
     }
+    if cooldown != ResolverCooldown.standard { say("test switch: loosening filter changes wait \(Int(cooldown)) s") }
     say("corn-controld serving \(endpoint.serviceName), store \(store.directory.path)")
     withExtendedLifetime((listener, ticker, watch, resolver)) { dispatchMain() }
 }
 
-let args = Array(CommandLine.arguments.dropFirst())
-switch args.first {
-case nil:
+#if DEBUG
+    let isDebugBuild = true
+#else
+    let isDebugBuild = false
+#endif
+
+let options: DaemonArguments
+do {
+    options = try DaemonArguments.parse(Array(CommandLine.arguments.dropFirst()), debug: isDebugBuild)
+} catch {
+    FileHandle.standardError.write(Data("corn-controld: \(error)\n".utf8))
+    exit(2)
+}
+if options.system && getuid() != 0 {
+    FileHandle.standardError.write(Data("corn-controld: --system needs root\n".utf8))
+    exit(2)
+}
+switch options.mode {
+case .production:
     let clients = ClientCheck.production(team: CodeSigning.ownTeamID())
     if clients == .nobody {
         say("no usable Team ID in my signature: every XPC client will be refused (use --dev DIR for development)")
     }
-    serve(store: Store(directory: Store.productionDirectory), endpoint: .production, clients: clients, presets: true)
-case "--dev" where args.count == 2 || (args.count == 3 && args[2] == "--no-backstop"):
-    do { try DevLauncher.run(directory: URL(fileURLWithPath: args[1]), backstop: args.count == 2) } catch {
+    serve(store: Store(directory: Store.productionDirectory), endpoint: .production, clients: clients, presets: true,
+          system: SystemResolver())
+case let .devLauncher(directory):
+    do { try DevLauncher.run(directory: URL(fileURLWithPath: directory), switches: options.switches) } catch {
         FileHandle.standardError.write(Data("corn-controld: \(error)\n".utf8))
         exit(1)
     }
-case "--dev-serve" where args.count == 2 || (args.count == 3 && args[2] == "--no-backstop"):
+case let .devServe(directory):
     // Started by launchd from the plist DevLauncher wrote.
-    let dir = URL(fileURLWithPath: args[1], isDirectory: true)
+    let dir = URL(fileURLWithPath: directory, isDirectory: true)
     serve(store: Store(directory: dir), endpoint: .dev(directory: dir), clients: .anyone, onlyUID: getuid(),
-          backstop: args.count == 2)
-default:
-    FileHandle.standardError.write(Data("\(usage)\n".utf8))
-    exit(2)
+          backstop: options.backstop, system: options.system ? SystemResolver() : nil,
+          names: options.system ? .test : .production, cooldown: options.cooldown ?? ResolverCooldown.standard)
 }

@@ -1,14 +1,15 @@
 import CornXPC
 import Foundation
 
-/// `corn-controld --dev DIR [--no-backstop]`: runs the daemon as the current user with its store in DIR.
+/// `corn-controld --dev DIR [switches]`: runs the daemon as the current user with its store in DIR.
 ///
 /// A Mach service can only be looked up when launchd owns it, so this process writes a
 /// LaunchAgent plist into DIR, bootstraps it into the user's session (no root, nothing in
-/// `~/Library`), follows the daemon's log and removes the job again on Ctrl-C or SIGTERM.
+/// `~/Library`; as root, the system domain), follows the daemon's log and removes the job again on Ctrl-C
+/// or SIGTERM.
 enum DevLauncher {
-    /// `backstop` false passes the test switch `--no-backstop` on to the daemon.
-    static func run(directory: URL, backstop: Bool = true) throws -> Never {
+    /// `switches` are passed on to the daemon (`DaemonArguments.switches`).
+    static func run(directory: URL, switches: [String] = []) throws -> Never {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let endpoint = DaemonEndpoint.dev(directory: directory)
         let label = endpoint.serviceName
@@ -19,7 +20,7 @@ enum DevLauncher {
 
         let plist: [String: Any] = [
             "Label": label,
-            "ProgramArguments": [executable, "--dev-serve", dir] + (backstop ? [] : ["--no-backstop"]),
+            "ProgramArguments": [executable, "--dev-serve", dir] + switches,
             "MachServices": [label: true],
             "RunAtLoad": true,
             "StandardOutPath": logPath,
@@ -30,9 +31,10 @@ enum DevLauncher {
         FileManager.default.createFile(atPath: logPath, contents: nil)
 
         let uid = getuid()
-        var domain = "gui/\(uid)"
+        var domain = uid == 0 ? "system" : "gui/\(uid)"
         launchctl("bootout", "\(domain)/\(label)")  // a leftover from a killed launcher
         if launchctl("bootstrap", domain, plistPath) != 0 {
+            guard uid != 0 else { throw LaunchError("launchctl bootstrap failed") }
             domain = "user/\(uid)"
             launchctl("bootout", "\(domain)/\(label)")
             guard launchctl("bootstrap", domain, plistPath) == 0 else { throw LaunchError("launchctl bootstrap failed") }

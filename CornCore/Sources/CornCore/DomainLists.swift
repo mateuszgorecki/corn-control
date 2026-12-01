@@ -34,6 +34,19 @@ public enum DomainName {
         return out
     }
 
+    /// A host pattern in the form names are compared in: lowercase, international labels in punycode,
+    /// wildcards kept. A label holding both `*` and non-ASCII letters becomes `*`, which overlaps more
+    /// names, never fewer.
+    public static func comparable(_ pattern: String) -> String {
+        let lower = pattern.precomposedStringWithCanonicalMapping.lowercased()
+        guard !lower.unicodeScalars.allSatisfy(\.isASCII) else { return lower }
+        return lower.split(separator: ".", omittingEmptySubsequences: false).map { label -> String in
+            if label.unicodeScalars.allSatisfy(\.isASCII) { return String(label) }
+            if label.contains("*") { return "*" }
+            return Punycode.encode(String(label)).map { "xn--" + $0 } ?? "*"
+        }.joined(separator: ".")
+    }
+
     static func isNameByte(_ b: UInt8) -> Bool {
         (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x2D || b == 0x5F || b == 0x2A
     }

@@ -138,6 +138,7 @@ extension Filter {
         for d in allowlist + extraDomains where DomainName.normalize(d) == nil {
             return "\(name): “\(d)” is not a domain"
         }
+        if let problem = resolver?.problem { return "\(name): \(problem)" }
         return nil
     }
 }

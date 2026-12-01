@@ -73,10 +73,11 @@ public struct EffectivePolicy: Sendable {
     public var dnsDomains: Set<String> {
         var out = Set<String>()
         for a in active where a.isBlocking {
-            let exceptionHosts = a.block.exceptions.map(\.hostPattern)
+            let exceptionHosts = a.block.exceptions.map { DomainName.comparable($0.hostPattern) }
             for rule in a.block.web {
                 guard let d = rule.domain else { continue }
-                if exceptionHosts.contains(where: { DomainName.mayOverlap($0, d) }) { continue }
+                let name = DomainName.comparable(d)
+                if exceptionHosts.contains(where: { DomainName.mayOverlap($0, name) }) { continue }
                 out.insert(d)
             }
         }

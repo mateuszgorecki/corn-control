@@ -1,0 +1,451 @@
+import CryptoKit
+import Foundation
+import Testing
+
+@testable import CornCore
+
+private let store = URL(fileURLWithPath: "/var/corn-test/store", isDirectory: true)
+private let settings = ResolverSettings(upstream: "filtering-upstream", bootstrap: ["192.0.2.10", "2001:db8::53"], safeSearch: true)
+
+@Suite struct ResolverSetupTests {
+    let paths = ResolverPaths(store: store)
+
+    @Test func configListensLocallyAndBootstrapsOnlyThroughTheGivenAddresses() {
+        let toml = DnscryptConfig.render(settings, paths: paths)
+        #expect(toml.contains("listen_addresses = ['127.0.0.1:53']"))
+        #expect(toml.contains(#"server_names = ["filtering-upstream"]"#))
+        #expect(toml.contains(#"bootstrap_resolvers = ["192.0.2.10:53", "[2001:db8::53]:53"]"#))
+        #expect(toml.contains(#"netprobe_address = "192.0.2.10:53""#))
+        #expect(toml.contains("ignore_system_dns = true"))
+        // dnscrypt-proxy reads one blocked-names file: the merged one.
+        #expect(toml.contains(#"blocked_names_file = "/var/corn-test/store/resolver/resolver-blocked-names.txt""#))
+        #expect(toml.contains(#"allowed_names_file = "/var/corn-test/store/resolver/allowed-names.txt""#))
+        #expect(toml.contains(#"cloaking_rules = "/var/corn-test/store/resolver/cloaking-rules.txt""#))
+        #expect(toml.contains(#"cache_file = "/var/corn-test/store/resolver/public-resolvers.md""#))
+        #expect(DnscryptConfig.toml("a\"b\\c\n") == #""a\"b\\c\u000A""#)
+    }
+
+    @Test func anchorLetsDNSOnlyReachTheBootstrapAddresses() {
+        let rules = PFAnchor.render(bootstrap: ["192.0.2.10", "not an address; pass all", "2001:db8::53"])
+        #expect(rules.contains("table <dns_ok> const { 192.0.2.10, 2001:db8::53 }"))
+        #expect(!rules.contains("pass all"))
+        #expect(rules.contains("pass out quick proto { tcp, udp } to <dns_ok> port { 53, 853 }"))
+        #expect(rules.contains("block return out quick on ! lo0 proto { tcp, udp } to any port { 53, 853 }"))
+        #expect(rules.contains("block return out quick proto { tcp, udp } to <doh> port { 443, 853 }"))
+        // pfctl on macOS can't split a table over lines.
+        #expect(rules.split(separator: "\n").filter { $0.hasPrefix("table <doh>") }.first?.contains("2a07:e340::4 }") == true)
+    }
+
+    @Test func plistRunsTheBinaryWithTheConfig() throws {
+        let data = Data(ResolverJob.plist(paths: ResolverPaths(store: store, names: .test)).utf8)
+        let plist = try #require(try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        #expect(plist["Label"] as? String == "pl.mateusz.corncontrol.dnscrypt-proxy.test")
+        #expect(plist["ProgramArguments"] as? [String]
+            == ["/var/corn-test/store/bin/dnscrypt-proxy", "-config", "/var/corn-test/store/resolver/dnscrypt-proxy.toml"])
+        #expect(plist["KeepAlive"] as? Bool == true)
+        #expect(plist["RunAtLoad"] as? Bool == true)
+        #expect(ResolverPaths(store: store, names: .test).anchorRules.lastPathComponent == "corn_controld_test.pf")
+    }
+
+    @Test func resolverSettingsAreCheckedBeforeTheyReachPfOrTheConfig() {
+        #expect(settings.problem == nil)
+        #expect(Filter.protection.resolver?.problem == nil)
+        #expect(ResolverSettings(upstream: "x'] ; y", bootstrap: ["192.0.2.1"], safeSearch: false).problem != nil)
+        #expect(ResolverSettings(upstream: "ok", bootstrap: [], safeSearch: false).problem != nil)
+        #expect(ResolverSettings(upstream: "ok", bootstrap: ["192.0.2.1 }\npass out all"], safeSearch: false).problem != nil)
+        var f = Filter.protection
+        f.resolver?.bootstrap = ["example.com"]
+        #expect(f.problem == "Protection: “example.com” is not an IP address")
+    }
+
+    @Test func scriptInstallIsFoundByItsJobOrItsFiles() {
+        #expect(ScriptInstall.evidence(fileExists: { _ in false }, labelLoaded: { _ in false }) == nil)
+        #expect(ScriptInstall.evidence(fileExists: { _ in false }, labelLoaded: { $0 == "local.corn-control.dnscrypt-proxy" })
+            == "launchd job local.corn-control.dnscrypt-proxy is loaded")
+        #expect(ScriptInstall.evidence(fileExists: { $0 == "/usr/local/corn-control/etc/dnscrypt-proxy.toml" }, labelLoaded: { _ in false })
+            == "/usr/local/corn-control/etc/dnscrypt-proxy.toml exists")
+    }
+
+    @Test func networksetupOutputIsRead() {
+        let list = "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Thunderbolt Bridge\nUSB 10/100 LAN\n"
+        #expect(NetworkServices.names(fromList: list) == ["Wi-Fi", "Thunderbolt Bridge", "USB 10/100 LAN"])
+        #expect(NetworkServices.servers(fromGetDNS: "There aren't any DNS Servers set on Wi-Fi.\n").isEmpty)
+        #expect(NetworkServices.servers(fromGetDNS: "127.0.0.1\n(Please note: Thunderbolt Bridge is currently disabled)\n") == ["127.0.0.1"])
+        #expect(DnscryptReleaseCheck.signedFile("timestamp:1\tfile:dnscrypt-proxy-macos_arm64-2.1.21.zip\thashed")
+            == "dnscrypt-proxy-macos_arm64-2.1.21.zip")
+    }
+
+    @Test func daemonArgumentsAllowTheTestSwitchesInDebugBuildsOnly() throws {
+        #expect(try DaemonArguments.parse([], debug: false).mode == .production)
+        #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--dev", "/d", "--cooldown", "5"], debug: false) }
+        #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--dev", "/d", "--system"], debug: false) }
+        #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--dev", "/d", "--cooldown", "-1"], debug: true) }
+        #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--cooldown", "5"], debug: true) }
+        let a = try DaemonArguments.parse(["--dev", "/d", "--no-backstop", "--cooldown", "5", "--system"], debug: true)
+        #expect(a.mode == .devLauncher(directory: "/d") && !a.backstop && a.cooldown == 5 && a.system)
+        // The launcher hands its switches on to the daemon unchanged.
+        let served = try DaemonArguments.parse(["--dev-serve", "/d"] + a.switches, debug: true)
+        #expect(served.mode == .devServe(directory: "/d") && !served.backstop && served.cooldown == 5 && served.system)
+        #expect(try DaemonArguments.parse(["--dev", "/d", "--no-backstop"], debug: false).switches == ["--no-backstop"])
+    }
+}
+
+@Suite struct ResolverCooldownTests {
+    let t0 = Date(timeIntervalSince1970: 1_000_000)
+    let cooldown: TimeInterval = 30 * 60
+    let list = ListSource(url: "https://lists.example/a.txt", format: .domains)
+    let other = ListSource(url: "https://lists.example/b.txt", format: .domains)
+    var adult: Filter { Filter(id: UUID(uuidString: "C0000000-0000-4000-8000-000000000001")!, name: "Adult", sources: [list], extraDomains: ["one.example"]) }
+
+    func started(_ filters: [Filter]) -> ResolverCooldown {
+        var c = ResolverCooldown()
+        c.update(desired: filters, at: t0, cooldown: cooldown)
+        return c
+    }
+
+    @Test func theFirstUpdateTakesTheFiltersAsTheyAre() {
+        let c = started([adult])
+        #expect(c.enforced == [adult])
+        #expect(c.pending.isEmpty)
+    }
+
+    @Test func tighteningAppliesAtOnce() {
+        var c = started([adult])
+        var tighter = adult
+        tighter.sources.append(other)
+        tighter.extraDomains.append("two.example")
+        tighter.name = "Renamed"
+        c.update(desired: [tighter], at: t0 + 1, cooldown: cooldown)
+        #expect(c.enforced == [tighter])
+        #expect(c.pending.isEmpty)
+        // A new filter that is on, too.
+        let added = Filter(name: "New", extraDomains: ["new.example"])
+        c.update(desired: [tighter, added], at: t0 + 2, cooldown: cooldown)
+        #expect(c.enforced == [tighter, added])
+    }
+
+    @Test func switchingOffWaitsOutTheCooldown() {
+        var c = started([adult])
+        var off = adult
+        off.enabled = false
+        c.update(desired: [off], at: t0 + 60, cooldown: cooldown)
+        #expect(c.enforced == [adult])
+        #expect(c.appliesAt(cooldown: cooldown) == [adult.id: t0 + 60 + cooldown])
+        c.update(desired: [off], at: t0 + 60 + cooldown - 1, cooldown: cooldown)
+        #expect(c.enforced == [adult])
+        c.update(desired: [off], at: t0 + 60 + cooldown, cooldown: cooldown)
+        #expect(c.enforced == [off])
+        #expect(c.pending.isEmpty)
+    }
+
+    @Test func switchingBackOnCancelsTheWait() {
+        var c = started([adult])
+        var off = adult
+        off.enabled = false
+        c.update(desired: [off], at: t0 + 60, cooldown: cooldown)
+        c.update(desired: [adult], at: t0 + 120, cooldown: cooldown)
+        #expect(c.enforced == [adult])
+        #expect(c.pending.isEmpty)
+        // Switching off again starts a new wait.
+        c.update(desired: [off], at: t0 + 600, cooldown: cooldown)
+        c.update(desired: [off], at: t0 + 60 + cooldown, cooldown: cooldown)
+        #expect(c.enforced == [adult])
+        c.update(desired: [off], at: t0 + 600 + cooldown, cooldown: cooldown)
+        #expect(c.enforced == [off])
+    }
+
+    @Test func allowlistingWaitsButTheTighteningPartOfTheSameChangeDoesNot() {
+        var c = started([adult])
+        var mixed = adult
+        mixed.allowlist = ["fine.example"]
+        mixed.extraDomains = ["two.example"]  // one.example dropped, two.example added
+        c.update(desired: [mixed], at: t0 + 10, cooldown: cooldown)
+        let enforced = c.enforced?.first
+        #expect(enforced?.allowlist == [])
+        #expect(enforced?.extraDomains == ["two.example", "one.example"])
+        #expect(enforced?.sources == [list])
+        c.update(desired: [mixed], at: t0 + 10 + cooldown, cooldown: cooldown)
+        #expect(c.enforced == [mixed])
+    }
+
+    @Test func furtherLooseningRestartsTheWaitAndTighteningThePendingChangeKeepsIt() {
+        var c = started([adult])
+        var fewer = adult
+        fewer.extraDomains = []
+        c.update(desired: [fewer], at: t0 + 10, cooldown: cooldown)
+        // Tighten the waiting change: the wait keeps its start.
+        var fewerPlus = fewer
+        fewerPlus.extraDomains = ["three.example"]
+        c.update(desired: [fewerPlus], at: t0 + 20, cooldown: cooldown)
+        #expect(c.pending[adult.id]?.since == t0 + 10)
+        // Loosen it further: the wait starts again.
+        var none = fewerPlus
+        none.sources = []
+        c.update(desired: [none], at: t0 + 30, cooldown: cooldown)
+        #expect(c.pending[adult.id]?.since == t0 + 30)
+        c.update(desired: [none], at: t0 + 10 + cooldown, cooldown: cooldown)
+        #expect(c.enforced?.first?.sources == [list])
+        c.update(desired: [none], at: t0 + 30 + cooldown, cooldown: cooldown)
+        #expect(c.enforced == [none])
+    }
+
+    @Test func deletingAFilterWaitsUnlessItWasOff() {
+        let off = Filter(name: "Off", enabled: false, extraDomains: ["off.example"])
+        var c = started([adult, off])
+        c.update(desired: [], at: t0 + 10, cooldown: cooldown)
+        #expect(c.enforced == [adult])
+        c.update(desired: [], at: t0 + 10 + cooldown, cooldown: cooldown)
+        #expect(c.enforced == [])
+    }
+
+    @Test func changingTheResolverSettingsWaits() {
+        var p = Filter.protection
+        p.sources = []
+        var c = started([p])
+        var moved = p
+        moved.resolver?.upstream = "elsewhere"
+        c.update(desired: [moved], at: t0 + 10, cooldown: cooldown)
+        #expect(c.enforced?.first?.resolver?.upstream == "cleanbrowsing-adult")
+        c.update(desired: [moved], at: t0 + 10 + cooldown, cooldown: cooldown)
+        #expect(c.enforced?.first?.resolver?.upstream == "elsewhere")
+    }
+
+    @Test func aRestartedDaemonKeepsTheWait() throws {
+        var c = started([adult])
+        var off = adult
+        off.enabled = false
+        c.update(desired: [off], at: t0 + 10, cooldown: cooldown)
+        var restored = try JSONDecoder().decode(ResolverCooldown.self, from: JSONEncoder().encode(c))
+        #expect(restored == c)
+        restored.update(desired: [off], at: t0 + 20, cooldown: cooldown)
+        #expect(restored.enforced == [adult])
+        restored.update(desired: [off], at: t0 + 10 + cooldown, cooldown: cooldown)
+        #expect(restored.enforced == [off])
+    }
+}
+
+/// Records every system call; answers from its fields.
+final class FakeResolverSystem: ResolverSystem, @unchecked Sendable {
+    var calls: [String] = []
+    var script: String?
+    var version: String?
+    var installFails = false
+    var loaded = false
+    var answers = false
+    var anchor = false
+    var pinned = false
+    let fakeFlags = FakeFlags()
+    var flags: any FileFlags { fakeFlags }
+
+    func scriptInstall() -> String? { script }
+    func binaryVersion(_ binary: URL) -> String? { version }
+    func installBinary(_ binary: URL) throws -> String {
+        calls.append("install")
+        if installFails { throw Minisign.Failure(description: "bad signature") }
+        version = "2.1.21"
+        return "2.1.21"
+    }
+    func serviceLoaded(_ label: String) -> Bool { loaded }
+    func loadService(_ label: String, plist: URL) throws { calls.append("load \(label)"); loaded = true }
+    func restartService(_ label: String) throws { calls.append("restart") }
+    func unloadService(_ label: String) throws { calls.append("unload"); loaded = false }
+    func resolverAnswers() -> Bool { answers }
+    func pinDNS() throws -> Bool {
+        defer { pinned = true }
+        if !pinned { calls.append("pin") }
+        return !pinned
+    }
+    func unpinDNS() throws { calls.append("unpin"); pinned = false }
+    func anchorLoaded(_ name: String) -> Bool { anchor }
+    func loadAnchor(_ name: String, rules: URL) throws { calls.append("anchor \(name)"); anchor = true }
+    func unloadAnchor(_ name: String) throws { calls.append("unanchor"); anchor = false }
+}
+
+/// Keeps the immutable flag in memory and refuses writes to flagged files the way the kernel would.
+final class FakeFlags: FileFlags, @unchecked Sendable {
+    var immutable: Set<String> = []
+    var log: [String] = []
+    func setImmutable(_ url: URL, _ on: Bool) throws {
+        log.append("\(on ? "uchg" : "nouchg") \(url.lastPathComponent)")
+        if on { immutable.insert(url.path) } else { immutable.remove(url.path) }
+    }
+}
+
+@Suite struct ResolverGuardTests {
+    func temporaryStore() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("corn-control-test-\(UUID().uuidString)", isDirectory: true)
+    }
+
+    @Test func devModeOnlyWritesTheFiles() throws {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: nil)
+        g.reconcile(settings: settings, at: Date())
+        #expect(g.state == .filesOnly)
+        let names = try FileManager.default.contentsOfDirectory(atPath: g.paths.directory.path).sorted()
+        #expect(names == ["corn_controld.pf", "dnscrypt-proxy.toml", "pl.mateusz.corncontrol.dnscrypt-proxy.plist"])
+        #expect(try String(contentsOf: g.paths.anchorRules, encoding: .utf8) == PFAnchor.render(bootstrap: settings.bootstrap))
+        g.reconcile(settings: nil, at: Date())
+        #expect(g.state == .noProtection)
+    }
+
+    @Test func theScriptInstallKeepsTheDaemonOffTheSystem() {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.script = "launchd job local.corn-control.dnscrypt-proxy is loaded"
+        system.anchor = true
+        system.loaded = true
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        g.reconcile(settings: settings, at: Date())
+        g.reconcile(settings: nil, at: Date())
+        #expect(g.state == .scriptInstall("launchd job local.corn-control.dnscrypt-proxy is loaded"))
+        #expect(system.calls.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: g.paths.config.path))
+    }
+
+    @Test func pfAndDNSWaitUntilTheResolverAnswers() throws {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        g.reconcile(settings: settings, at: Date())
+        #expect(system.calls == ["install", "load pl.mateusz.corncontrol.dnscrypt-proxy"])
+        #expect(g.state == .starting)
+        system.answers = true
+        g.reconcile(settings: settings, at: Date())
+        #expect(system.calls.suffix(2) == ["pin", "anchor corn_controld"])
+        #expect(g.state == .running)
+        // Nothing changed: nothing to do.
+        let before = system.calls
+        g.reconcile(settings: settings, at: Date())
+        #expect(system.calls == before)
+        // The config, the rules, the plist, the binary and the files the service reads are immutable.
+        for f in g.paths.lockedFiles { #expect(system.fakeFlags.immutable.contains(f.path), "\(f.lastPathComponent)") }
+    }
+
+    @Test func aChangedFileTheServiceReadsRestartsIt() {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.answers = true
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        g.reconcile(settings: settings, at: Date())
+        system.calls = []
+        g.reconcile(settings: settings, restart: true, at: Date())
+        #expect(system.calls == ["restart"])
+        #expect(g.state == .running)
+        // New bootstrap addresses rewrite the config and the rules: restart, then the rules are reloaded.
+        var moved = settings
+        moved.bootstrap = ["192.0.2.99"]
+        system.calls = []
+        g.reconcile(settings: moved, at: Date())
+        g.reconcile(settings: moved, at: Date())
+        #expect(system.calls == ["restart", "anchor corn_controld"])
+    }
+
+    @Test func pfAndTheServiceGoOnlyWhenNoEnforcedFilterHasResolverSettings() {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.answers = true
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        g.reconcile(settings: settings, at: Date())
+        // The service not answering for a moment never takes pf down.
+        system.answers = false
+        g.reconcile(settings: settings, at: Date())
+        #expect(system.anchor && system.loaded)
+        system.calls = []
+        g.reconcile(settings: nil, at: Date())
+        #expect(system.calls == ["unanchor", "unpin", "unload"])
+        #expect(g.state == .noProtection)
+    }
+
+    @Test func aFailedInstallIsReportedAndTriedAgainLater() {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.installFails = true
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        let now = Date()
+        g.reconcile(settings: settings, at: now)
+        g.reconcile(settings: settings, at: now + 60)
+        #expect(system.calls == ["install"])
+        #expect(g.state == .failed("can't install dnscrypt-proxy: bad signature"))
+        g.reconcile(settings: settings, at: now + g.installRetry)
+        #expect(system.calls == ["install", "install"])
+    }
+
+    @Test func unusableSettingsStartNothing() {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        g.reconcile(settings: ResolverSettings(upstream: "ok", bootstrap: [], safeSearch: false), at: Date())
+        #expect(system.calls.isEmpty)
+        if case .failed = g.state {} else { Issue.record("expected a failure, got \(g.state)") }
+    }
+
+    @Test func immutableFilesAreUnlockedOnlyForTheirWrite() throws {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let flags = FakeFlags()
+        let writer = ResolverWriter(directory: dir, flags: flags)
+        try writer.write(ResolverFiles.render(filters: [], lists: { _ in nil }, blockDomains: ["a.example"]))
+        // Only the files the service reads are locked.
+        #expect(flags.immutable == Set(ResolverFiles.servedFiles.map { dir.appendingPathComponent($0).path }))
+        flags.log = []
+        try writer.write(ResolverFiles.render(filters: [], lists: { _ in nil }, blockDomains: ["b.example"]))
+        #expect(flags.log == ["uchg allowed-names.txt", "uchg cloaking-rules.txt",
+                              "nouchg resolver-blocked-names.txt", "uchg resolver-blocked-names.txt"])
+    }
+}
+
+@Suite struct MinisignTests {
+    func hex(_ bytes: [UInt8]) -> String { bytes.map { String(format: "%02x", $0) }.joined() }
+
+    @Test func blake2bMatchesTheReferenceVectors() {
+        #expect(hex(BLAKE2b.hash(Data())) == "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce")
+        #expect(hex(BLAKE2b.hash(Data("abc".utf8))) == "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923")
+        // Exactly one block, and one byte more: the last-block rule.
+        #expect(hex(BLAKE2b.hash(Data(repeating: 0, count: 128))) != hex(BLAKE2b.hash(Data(repeating: 0, count: 129))))
+        #expect(hex(BLAKE2b.hash(Data("The quick brown fox jumps over the lazy dog".utf8))) == "a8add4bdddfd93e4877d2746e62817b116364a1fa7bc148d95090bc7333b3673f82401cf7aa2e4cb1ecd90296e3f14cb5413f8ed77be73045b13914cdcd6a918")
+    }
+
+    /// A minisign signature made with a throwaway key (synthetic, the same format as the release files).
+    func sign(_ data: Data, comment: String, hashed: Bool, key: Curve25519.Signing.PrivateKey, keyID: [UInt8]) throws -> (sig: String, pub: String) {
+        let message = hashed ? Data(BLAKE2b.hash(data)) : data
+        let s = try key.signature(for: message)
+        let sigLine = (Data((hashed ? "ED" : "Ed").utf8) + Data(keyID) + s).base64EncodedString()
+        let global = try key.signature(for: s + Data(comment.utf8)).base64EncodedString()
+        let pub = (Data("Ed".utf8) + Data(keyID) + key.publicKey.rawRepresentation).base64EncodedString()
+        return ("untrusted comment: test\n\(sigLine)\ntrusted comment: \(comment)\n\(global)\n", pub)
+    }
+
+    @Test func signaturesAreCheckedOverTheFileAndTheTrustedComment() throws {
+        let key = Curve25519.Signing.PrivateKey()
+        let id: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        let data = Data("synthetic release".utf8)
+        for hashed in [true, false] {
+            let (sig, pub) = try sign(data, comment: "timestamp:1\tfile:x.zip\thashed", hashed: hashed, key: key, keyID: id)
+            #expect(try Minisign.verify(data, signature: sig, publicKey: pub) == "timestamp:1\tfile:x.zip\thashed")
+            #expect(throws: Minisign.Failure.self) { try Minisign.verify(Data("tampered".utf8), signature: sig, publicKey: pub) }
+            let forged = sig.replacingOccurrences(of: "file:x.zip", with: "file:y.zip")
+            #expect(throws: Minisign.Failure.self) { try Minisign.verify(data, signature: forged, publicKey: pub) }
+        }
+        // Another key, or the right key ID with another key's signature.
+        let (sig, _) = try sign(data, comment: "c", hashed: true, key: key, keyID: id)
+        let (_, otherPub) = try sign(data, comment: "c", hashed: true, key: Curve25519.Signing.PrivateKey(), keyID: id)
+        #expect(throws: Minisign.Failure.self) { try Minisign.verify(data, signature: sig, publicKey: otherPub) }
+        #expect(throws: Minisign.Failure.self) { try Minisign.verify(data, signature: sig, publicKey: Minisign.dnscryptReleaseKey) }
+    }
+
+    /// The real release, when `CORN_DNSCRYPT_ZIP` names a downloaded zip with its `.minisig` beside it.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CORN_DNSCRYPT_ZIP"] != nil))
+    func theOfficialReleaseVerifies() throws {
+        let zip = URL(fileURLWithPath: ProcessInfo.processInfo.environment["CORN_DNSCRYPT_ZIP"]!)
+        let sig = try String(contentsOf: zip.appendingPathExtension("minisig"), encoding: .utf8)
+        let comment = try Minisign.verify(try Data(contentsOf: zip), signature: sig, publicKey: Minisign.dnscryptReleaseKey)
+        #expect(DnscryptReleaseCheck.signedFile(comment) == zip.lastPathComponent)
+    }
+}

@@ -3,10 +3,14 @@ import Foundation
 
 /// Keeps the resolver's files in step with the filters, their lists and the blocks blocking now: fetches
 /// list sources when due (conditional requests, last good copy kept on failure) and rewrites the files in
-/// `<store>/resolver` when their contents change. Everything runs on `queue`.
+/// `<store>/resolver` when their contents change. A filter change that loosens what the resolver blocks
+/// waits out the cooldown first (`ResolverCooldown`). The resolver itself (config, service, pf) is kept up
+/// by a `ResolverGuard` on its own queue, since its system calls block. Everything else runs on `queue`.
 final class ResolverService: @unchecked Sendable {
-    /// How often the block domains and due lists are checked.
+    /// How often the block domains, due lists and waiting changes are checked.
     static let interval: TimeInterval = 2
+    /// How often the guard checks the service, pf and the DNS settings without a change.
+    static let guardInterval: TimeInterval = 30
 
     private let queue: DispatchQueue
     private var cache: ListCache
@@ -21,12 +25,31 @@ final class ResolverService: @unchecked Sendable {
     private let session: URLSession
     private var timer: DispatchSourceTimer?
 
-    init(queue: DispatchQueue, store: Directory, inputs: @escaping () -> (filters: [Filter], blockDomains: Set<String>)) {
+    private let paths: ResolverPaths
+    private var cooldown: ResolverCooldown
+    private let cooldownLength: TimeInterval
+    private let resolverGuard: ResolverGuard
+    private let guardQueue = DispatchQueue(label: "pl.mateusz.corncontrol.daemon.resolver")
+    /// The guard's state, read on `queue` for status replies.
+    private var guardState: ResolverStatus.State
+    private var lastGuardPass: Date?
+
+    /// `system` nil: dev mode, only files are written. `cooldown`: how long a loosening change waits.
+    init(queue: DispatchQueue, store: URL, names: ResolverNames = .production, system: (any ResolverSystem)?,
+         cooldown: TimeInterval = ResolverCooldown.standard,
+         inputs: @escaping () -> (filters: [Filter], blockDomains: Set<String>)) {
         self.queue = queue
         self.inputs = inputs
-        cache = ListCache(directory: store.lists)
+        let dir = Directory(store: store)
+        cache = ListCache(directory: dir.lists)
         cache.load()
-        writer = ResolverWriter(directory: store.resolver)
+        paths = ResolverPaths(store: store, names: names)
+        writer = ResolverWriter(directory: dir.resolver, flags: system?.flags)
+        cooldownLength = cooldown
+        self.cooldown = Self.loadCooldown(paths.cooldownState)
+        resolverGuard = ResolverGuard(paths: paths, system: system)
+        resolverGuard.log = { say($0) }
+        guardState = resolverGuard.state
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -57,19 +80,35 @@ final class ResolverService: @unchecked Sendable {
         }
     }
 
-    /// Fetches due sources (every source that is on when `refreshAll`) and rewrites the files if the filters,
-    /// a list or the block domains changed. Call on `queue`.
+    /// The resolver's state and the loosening changes waiting. Call on `queue`.
+    func status() -> ResolverStatus {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let names = Dictionary((cooldown.enforced ?? []).map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+        let waiting = cooldown.appliesAt(cooldown: cooldownLength)
+            .map { ResolverStatus.Waiting(filter: names[$0.key] ?? $0.key.uuidString, at: $0.value) }
+            .sorted { ($0.at, $0.filter) < ($1.at, $1.filter) }
+        return ResolverStatus(state: guardState, waiting: waiting)
+    }
+
+    /// Fetches due sources (every source that is on when `refreshAll`) and rewrites the files if the
+    /// enforced filters, a list or the block domains changed. Call on `queue`.
     func sync(refreshAll: Bool = false) {
         dispatchPrecondition(condition: .onQueue(queue))
         let now = Date()
-        let (filters, blockDomains) = inputs()
+        let (desired, blockDomains) = inputs()
+        if cooldown.update(desired: desired, at: now, cooldown: cooldownLength) { saveCooldown() }
+        let filters = cooldown.enforced ?? desired
+        // Lists of filters still enforced (a switched-off filter's lists stay until its cooldown ends).
         let sources = Set(filters.filter(\.enabled).flatMap(\.sources))
         for s in sources where !inFlight.contains(s) && (refreshAll || cache.isDue(s, at: now)) { fetch(s) }
         // Keep only the lists of filters that are on in memory.
         let dropped = entries.keys.filter { !sources.contains($0) }
         for s in dropped { entries[s] = nil }
 
-        if let r = rendered, r.filters == filters, r.blockDomains == blockDomains { return }
+        if let r = rendered, r.filters == filters, r.blockDomains == blockDomains {
+            if lastGuardPass.map({ now.timeIntervalSince($0) >= Self.guardInterval }) ?? true { pass(filters, restart: false) }
+            return
+        }
         render(filters: filters, blockDomains: blockDomains)
     }
 
@@ -84,9 +123,62 @@ final class ResolverService: @unchecked Sendable {
             let written = try writer.write(files)
             if !written.isEmpty { say("resolver files written: \(written.joined(separator: ", "))") }
             rendered = (filters, blockDomains)
+            pass(filters, restart: written.contains(where: ResolverFiles.servedFiles.contains))
         } catch {
             say("can't write the resolver files in \(writer.directory.path): \(error)")
             rendered = nil
+        }
+    }
+
+    /// Hands the enforced resolver settings to the guard. A pass asked for while one runs is folded into
+    /// one that runs after it. Call on `queue`.
+    private func pass(_ filters: [Filter], restart: Bool) {
+        pass(settings: filters.first { $0.enabled && $0.resolver != nil }?.resolver, restart: restart)
+    }
+
+    private func pass(settings: ResolverSettings?, restart: Bool) {
+        lastGuardPass = Date()
+        if guardBusy {
+            queuedPass = (settings, restart || (queuedPass?.restart ?? false))
+            return
+        }
+        guardBusy = true
+        guardQueue.async { [self] in
+            let before = resolverGuard.state
+            resolverGuard.reconcile(settings: settings, restart: restart, at: Date())
+            let state = resolverGuard.state
+            if state != before { say("resolver: \(ResolverStatus(state: state).summary)") }
+            queue.async { [self] in
+                guardState = state
+                guardBusy = false
+                if let next = queuedPass {
+                    queuedPass = nil
+                    pass(settings: next.settings, restart: next.restart)
+                }
+            }
+        }
+    }
+
+    private var guardBusy = false
+    private var queuedPass: (settings: ResolverSettings?, restart: Bool)?
+
+    private static func loadCooldown(_ url: URL) -> ResolverCooldown {
+        guard let data = try? Data(contentsOf: url) else { return ResolverCooldown() }
+        do {
+            return try JSONDecoder().decode(ResolverCooldown.self, from: data)
+        } catch {
+            say("can't read \(url.path) (\(error)); the configured filters apply as they are")
+            return ResolverCooldown()
+        }
+    }
+
+    private func saveCooldown() {
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            try AtomicFile.write(try encoder.encode(cooldown), to: paths.cooldownState, mode: 0o600)
+        } catch {
+            say("can't save \(paths.cooldownState.path): \(error)")
         }
     }
 

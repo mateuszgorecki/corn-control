@@ -24,7 +24,8 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     /// Writes the resolver's files; told about every change.
     var resolver: ResolverService?
 
-    /// `presets` adds the built-in filters to a store that has no filters (the production daemon).
+    /// `presets` adds the built-in filters to a store that has no filters (the production daemon); a refused
+    /// import is logged and the daemon runs without them.
     init(store: Store, clients: ClientCheck, presets: Bool = false) throws {
         self.store = store
         self.clients = clients
@@ -38,8 +39,12 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
             config.filters += missing
             var rng = SystemRandomNumberGenerator()
             let (reply, _) = controller.handle(.importConfiguration(config), at: Date(), rng: &rng) { try store.save($0) }
-            guard case .done = reply else { throw PresetError(description: "can't add the built-in filters: \(reply)") }
-            say("added the built-in filters: \(missing.map(\.name).joined(separator: ", "))")
+            if case .done = reply {
+                say("added the built-in filters: \(missing.map(\.name).joined(separator: ", "))")
+            } else {
+                // Better to run without them (and say so) than not to enforce anything at all.
+                say("can't add the built-in filters (\(reply)); running without them")
+            }
         }
     }
 
@@ -92,6 +97,10 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
             reportsMissing = false
         }
         if case .refreshFilters = request { resolver?.sync(refreshAll: true) }
+        if case var .status(report) = answer {
+            report.resolver = resolver?.status()
+            return .status(report)
+        }
         guard changed else { return answer }
         resolver?.sync()
         if case .done = answer { say("change: \(request.summary)") }
@@ -149,10 +158,6 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         }
         lastActive = now
     }
-}
-
-struct PresetError: Error, CustomStringConvertible {
-    var description: String
 }
 
 extension DaemonRequest {

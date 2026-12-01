@@ -116,6 +116,12 @@ func status(_ client: DaemonClient) throws {
         print("not active now:")
         for b in rest { print("  \(b.name)\(b.activity == .disabled ? " [disabled]" : "") · \(describe(b.lock))") }
     }
+    if let r = report.resolver {
+        print("resolver: \(r.summary)")
+        for w in r.waiting {
+            print("  \(w.filter): loosening change applies at \(w.at.formatted(date: .omitted, time: .standard))")
+        }
+    }
 }
 
 func snapshot(_ client: DaemonClient) throws -> DaemonState {
