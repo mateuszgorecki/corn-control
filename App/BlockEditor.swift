@@ -36,7 +36,7 @@ struct BlockEditor: View {
                     ScheduleEditor(draft: $draft)
                 }
                 Section("Lock") {
-                    LockEditor(draft: $draft)
+                    LockEditor(lock: $draft.lock)
                 }
             }
             .formStyle(.grouped)
@@ -317,26 +317,26 @@ struct BreakEditor: View {
 
 /// None, random text or delay, plus an optional lock window.
 struct LockEditor: View {
-    @Binding var draft: BlockDraft
+    @Binding var lock: LockDraft
 
     var body: some View {
-        Picker("Lock", selection: $draft.lockKind) {
-            Text("None").tag(BlockDraft.LockKind.none)
-            Text("Random text").tag(BlockDraft.LockKind.randomText)
-            Text("Delay").tag(BlockDraft.LockKind.delay)
+        Picker("Lock", selection: $lock.kind) {
+            Text("None").tag(LockDraft.Kind.none)
+            Text("Random text").tag(LockDraft.Kind.randomText)
+            Text("Delay").tag(LockDraft.Kind.delay)
         }
         .pickerStyle(.segmented)
         .accessibilityIdentifier("lock.kind")
-        switch draft.lockKind {
+        switch lock.kind {
         case .none:
             EmptyView()
         case .randomText:
             HStack {
-                TextField("Length", text: $draft.textLength)
+                TextField("Length", text: $lock.textLength)
                     .labelsHidden()
                     .frame(width: 60)
                     .accessibilityIdentifier("lock.length")
-                Picker("Length in", selection: $draft.textKind) {
+                Picker("Length in", selection: $lock.textKind) {
                     Text("characters").tag(TextKind.characters)
                     Text("words").tag(TextKind.words)
                 }
@@ -344,34 +344,34 @@ struct LockEditor: View {
                 .fixedSize()
                 .accessibilityIdentifier("lock.textKind")
             }
-            Toggle("Hide what I type", isOn: $draft.hidden).accessibilityIdentifier("lock.hidden")
-            Toggle("Clear the input on a wrong entry", isOn: $draft.clearOnError).accessibilityIdentifier("lock.clear")
+            Toggle("Hide what I type", isOn: $lock.hidden).accessibilityIdentifier("lock.hidden")
+            Toggle("Clear the input on a wrong entry", isOn: $lock.clearOnError).accessibilityIdentifier("lock.clear")
         case .delay:
             HStack {
                 Text("Wait")
-                TextField("Minutes", text: $draft.delayMinutes)
+                TextField("Minutes", text: $lock.delayMinutes)
                     .labelsHidden()
                     .frame(width: 60)
                     .accessibilityIdentifier("lock.delay")
                 Text("minutes after asking to unlock")
             }
         }
-        Toggle("Lock window", isOn: $draft.hasLockWindow).accessibilityIdentifier("lock.window")
-        if draft.hasLockWindow {
-            Picker("Unlocking is", selection: $draft.window.kind) {
+        Toggle("Lock window", isOn: $lock.hasLockWindow).accessibilityIdentifier("lock.window")
+        if lock.hasLockWindow {
+            Picker("Unlocking is", selection: $lock.window.kind) {
                 Text("impossible during").tag(LockWindow.Kind.lockedDuring)
                 Text("only possible during").tag(LockWindow.Kind.unlockableOnlyDuring)
             }
             HStack {
-                TextField("From", text: $draft.window.from).labelsHidden().frame(width: 70).accessibilityIdentifier("lock.window.from")
+                TextField("From", text: $lock.window.from).labelsHidden().frame(width: 70).accessibilityIdentifier("lock.window.from")
                 Text("to")
-                TextField("To", text: $draft.window.to).labelsHidden().frame(width: 70).accessibilityIdentifier("lock.window.to")
+                TextField("To", text: $lock.window.to).labelsHidden().frame(width: 70).accessibilityIdentifier("lock.window.to")
             }
             HStack {
                 ForEach(0..<7, id: \.self) { d in
                     Toggle(Describe.dayNames[d], isOn: Binding(
-                        get: { draft.window.days.contains(d) },
-                        set: { on in if on { draft.window.days.insert(d) } else { draft.window.days.remove(d) } }
+                        get: { lock.window.days.contains(d) },
+                        set: { on in if on { lock.window.days.insert(d) } else { lock.window.days.remove(d) } }
                     ))
                     .toggleStyle(.button)
                 }

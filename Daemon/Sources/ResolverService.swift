@@ -80,14 +80,18 @@ final class ResolverService: @unchecked Sendable {
         }
     }
 
-    /// The resolver's state and the loosening changes waiting. Call on `queue`.
+    /// The resolver's state, the loosening changes waiting and the downloads of the configured lists. Call
+    /// on `queue`.
     func status() -> ResolverStatus {
         dispatchPrecondition(condition: .onQueue(queue))
         let names = Dictionary((cooldown.enforced ?? []).map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
         let waiting = cooldown.appliesAt(cooldown: cooldownLength)
             .map { ResolverStatus.Waiting(filter: names[$0.key] ?? $0.key.uuidString, at: $0.value) }
             .sorted { ($0.at, $0.filter) < ($1.at, $1.filter) }
-        return ResolverStatus(state: guardState, waiting: waiting)
+        let configured = Set(inputs().filters.flatMap(\.sources))
+        let lists = cache.records.values.filter { configured.contains($0.source) }.map(ListStatus.init)
+            .sorted { ($0.source.url, $0.source.format.rawValue) < ($1.source.url, $1.source.format.rawValue) }
+        return ResolverStatus(state: guardState, waiting: waiting, lists: lists)
     }
 
     /// Fetches due sources (every source that is on when `refreshAll`) and rewrites the files if the

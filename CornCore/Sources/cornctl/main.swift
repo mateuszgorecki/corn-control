@@ -16,7 +16,8 @@ let usage = """
       unlock BLOCK [--text TEXT]   Start an unlock; answer a random-text challenge with --text.
       import --from FILE           Replace the configuration with FILE (JSON); locked blocks and filters can't
                                    get looser. A file without filters keeps the current ones.
-      filters                      All filters: on or off, lock, list sources, allowlist and extra domains.
+      filters                      All filters: on or off, lock, list sources (last refresh, entries, last
+                                   error), allowlist and extra domains.
       filters enable FILTER | filters disable FILTER
                                    Switch a filter on (always allowed) or off (needs an unlock if it is locked).
       filters unlock FILTER [--text TEXT]
@@ -187,7 +188,10 @@ func filters(_ args: inout [String], _ client: DaemonClient) throws {
         for f in config.filters {
             let lock = report.filters.first { $0.id == f.id }.map { describe($0.lock) } ?? "no lock"
             print("\(f.name): \(f.enabled ? "on" : "off") · \(lock)")
-            for s in f.sources { print("  list (\(s.format.rawValue)): \(s.url)") }
+            for s in f.sources {
+                print("  list (\(s.format.rawValue)): \(s.url)")
+                if let l = report.resolver?.list(s) { print("    \(l.summary)") }
+            }
             if !f.extraDomains.isEmpty { print("  extra domains: \(f.extraDomains.joined(separator: ", "))") }
             if !f.allowlist.isEmpty { print("  allowlist: \(f.allowlist.joined(separator: ", "))") }
             if let r = f.resolver {

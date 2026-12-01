@@ -450,3 +450,75 @@ import Testing
         #expect(Filter.missingPresets(in: Configuration(filters: [Filter.adult, Filter.protection])).isEmpty)
     }
 }
+
+@Suite struct FilterDraftTests {
+    @Test func aFilterReadIntoADraftComesBackUnchanged() {
+        let f = Filter(
+            name: "Custom", enabled: false,
+            sources: [ListSource(url: "https://lists.example/a.txt", format: .hosts)],
+            allowlist: ["ok.example"], extraDomains: ["more.example"],
+            lock: .randomText(length: 12, kind: .words, hidden: true, clearOnError: false),
+            lockWindow: LockWindow(kind: .lockedDuring, startMinute: 60, endMinute: 120, days: [0, 6])
+        )
+        #expect(FilterDraft(f).filter == f)
+        #expect(FilterDraft(.protection).filter == .protection)
+        #expect(FilterDraft(.protection).isProtection)
+        #expect(!FilterDraft(.adsAndTrackers).isProtection)
+    }
+
+    @Test func domainsAndSourcesAreAddedInResolverForm() {
+        var d = FilterDraft()
+        d.name = " Mine "
+        #expect(d.addDomains("Allowed.Example\n\nbad name\n*.allowed.example\nallowed.example.", toAllowlist: true)
+            == ["“bad name” is not a domain"])
+        #expect(d.allowlist == ["allowed.example"])
+        #expect(d.addDomains("extra.example\nlocalhost", toAllowlist: false) == ["“localhost” is not a domain"])
+        #expect(d.extraDomains == ["extra.example"])
+        #expect(d.addSource("ftp://lists.example/x", format: .domains) == "“ftp://lists.example/x” is not an http(s) address")
+        #expect(d.addSource(" https://lists.example/x ", format: .domains) == nil)
+        #expect(d.addSource("https://lists.example/x", format: .domains) == nil)
+        #expect(d.sources == [ListSource(url: "https://lists.example/x", format: .domains)])
+        d.lock.kind = .delay
+        d.lock.delayMinutes = "30"
+        let f = d.filter
+        #expect(f?.name == "Mine")
+        #expect(f?.lock == .delay(minutes: 30))
+        #expect(f?.lockWindow == nil)
+    }
+
+    @Test func formProblems() {
+        var d = FilterDraft()
+        d.lock.kind = .delay
+        d.lock.delayMinutes = "0"
+        #expect(d.problems == ["a filter needs a name", "delay must be a number from 1 to 10080"])
+        #expect(d.filter == nil)
+    }
+}
+
+@Suite struct ListStatusTests {
+    @Test func statusCarriesListDownloadsAndOlderRepliesDecode() throws {
+        let source = ListSource(url: "https://lists.example/a.txt", format: .domains)
+        let at = Date(timeIntervalSince1970: 1_800_000_000)
+        let status = ResolverStatus(state: .filesOnly, lists: [ListStatus(source: source, fetchedAt: at, attemptedAt: at,
+                                                                          entries: 1234, error: nil)])
+        let back = try DaemonWire.decode(ResolverStatus.self, from: DaemonWire.encode(status))
+        #expect(back == status)
+        #expect(back.list(source)?.entries == 1234)
+        #expect(back.list(ListSource(url: "https://lists.example/b.txt", format: .domains)) == nil)
+
+        let old = try DaemonWire.decode(ResolverStatus.self, from: Data(#"{"state":{"filesOnly":{}},"waiting":[]}"#.utf8))
+        #expect(old.lists.isEmpty)
+    }
+
+    @Test func summarySaysWhatTheCacheKnows() {
+        let source = ListSource(url: "https://lists.example/a.txt", format: .domains)
+        var record = ListRecord(source: source)
+        record.attemptedAt = Date()
+        record.error = "HTTP 404"
+        #expect(ListStatus(record).summary == "no copy yet · last attempt failed: HTTP 404")
+        record.fetchedAt = Date()
+        record.entries = 1
+        record.error = nil
+        #expect(ListStatus(record).summary.hasPrefix("1 entry · refreshed "))
+    }
+}

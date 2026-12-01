@@ -179,8 +179,8 @@ import Testing
         #expect(d.addRules("x.example/allowed", exceptions: true).isEmpty)
         d.mode = .scheduled
         d.segments = [SegmentDraft(day: 0, from: "09:00", to: "17:00"), SegmentDraft(day: 4, from: "22:00", to: "02:00")]
-        d.lockKind = .delay
-        d.delayMinutes = "1"
+        d.lock.kind = .delay
+        d.lock.delayMinutes = "1"
         let b = d.block
         #expect(b?.name == "Work")
         #expect(b?.web == ["x.example", "y.example/path"])
@@ -273,10 +273,10 @@ import Testing
         var d = BlockDraft()
         d.mode = .scheduled
         d.segments = [SegmentDraft(day: 0, from: "9", to: "17:00")]
-        d.lockKind = .randomText
-        d.textLength = "0"
-        d.hasLockWindow = true
-        d.window.days = []
+        d.lock.kind = .randomText
+        d.lock.textLength = "0"
+        d.lock.hasLockWindow = true
+        d.lock.window.days = []
         #expect(d.problems == [
             "the block needs a name", "segment 1: start must be a time like 09:30",
             "text length must be a number from 1 to 500", "the lock window needs at least one day",
