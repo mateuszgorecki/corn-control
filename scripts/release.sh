@@ -19,11 +19,19 @@
 #   SIGN_KEYCHAIN       keychain holding the identity when it isn't in the user's search list. It is
 #                       added to the front of that list for the run (archive and export both need it)
 #                       and the list is put back afterwards. The script never unlocks a keychain.
+#                       The search list belongs to the whole user account: while the script runs, other
+#                       processes see the extra keychain too, and a SIGKILL skips the restore (check
+#                       `security list-keychains -d user` afterwards). If the list can't be read, or
+#                       reads as empty, the script stops before changing it.
 #   NOTARY_KEY          path to an App Store Connect API key (.p8) for notarytool,
 #   NOTARY_KEY_ID       its key ID,
 #   NOTARY_ISSUER       and its issuer ID. Never commit any of these.
 #   OUT                 output folder (default .build/release).
 set -euo pipefail
+# SIGN_KEYCHAIN is relative to where the script was started, not to the repository.
+sign_keychain="${SIGN_KEYCHAIN:-}"
+[[ "$sign_keychain" == "~" || "$sign_keychain" == "~/"* ]] && sign_keychain="$HOME${sign_keychain:1}"
+[[ -z "$sign_keychain" || "$sign_keychain" == /* ]] || sign_keychain="$PWD/$sign_keychain"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 out="${OUT:-$root/.build/release}"
@@ -45,18 +53,29 @@ restore_search_list() {
   fi
 }
 trap restore_search_list EXIT
-if [[ -n "${SIGN_KEYCHAIN:-}" && "$identity" != "-" ]]; then
-  [[ -f "$SIGN_KEYCHAIN" ]] || fail "SIGN_KEYCHAIN \"$SIGN_KEYCHAIN\" is not a file"
+# One keychain path in a form that compares: `~` expanded, symlinks resolved (unchanged if it doesn't exist).
+canonical_keychain() {
+  local path="$1"
+  [[ "$path" == "~" || "$path" == "~/"* ]] && path="$HOME${path:1}"
+  realpath "$path" 2>/dev/null || printf '%s\n' "$path"
+}
+if [[ -n "$sign_keychain" && "$identity" != "-" ]]; then
+  [[ -f "$sign_keychain" ]] || fail "SIGN_KEYCHAIN \"$SIGN_KEYCHAIN\" is not a file"
+  # Save the list before touching it; restoring an empty or partial save would leave the account without it.
+  listing="$(security list-keychains -d user)" \
+    || fail "can't read the keychain search list; it was left unchanged"
   while IFS= read -r line; do
     line="${line#"${line%%[![:space:]]*}"}"
     line="${line#\"}"; line="${line%\"}"
     [[ -n "$line" ]] && saved_keychains+=("$line")
-  done < <(security list-keychains -d user)
+  done <<<"$listing"
+  (( ${#saved_keychains[@]} )) || fail "the keychain search list reads as empty; it was left unchanged"
+  wanted="$(canonical_keychain "$sign_keychain")"
   in_list=0
-  for k in ${saved_keychains[@]+"${saved_keychains[@]}"}; do [[ "$k" == "$SIGN_KEYCHAIN" ]] && in_list=1; done
+  for k in "${saved_keychains[@]}"; do [[ "$(canonical_keychain "$k")" == "$wanted" ]] && in_list=1; done
   if (( ! in_list )); then
     restore_keychains=1
-    security list-keychains -d user -s "$SIGN_KEYCHAIN" ${saved_keychains[@]+"${saved_keychains[@]}"}
+    security list-keychains -d user -s "$sign_keychain" "${saved_keychains[@]}"
   fi
 fi
 

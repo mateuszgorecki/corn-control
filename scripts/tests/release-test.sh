@@ -22,8 +22,10 @@ cat >"$stub/security" <<STUB
 list="$work/search-list"
 case "\$1" in
   list-keychains)
-    if [[ "\${4:-}" == "-s" ]]; then shift 4; : >"\$list"; for k in "\$@"; do echo "\$k" >>"\$list"; done
-    else while IFS= read -r k; do echo "    \"\$k\""; done <"\$list"; fi ;;
+    if [[ "\${4:-}" == "-s" ]]; then
+      shift 4; printf '%s\n' "\$*" >>"$work/setter.log"; : >"\$list"; for k in "\$@"; do echo "\$k" >>"\$list"; done
+    elif [[ -n "\${STUB_LIST_FAIL:-}" ]]; then echo "security: SecKeychainCopySearchList failed" >&2; exit 1
+    elif [[ -z "\${STUB_LIST_EMPTY:-}" ]]; then while IFS= read -r k; do echo "    \"\$k\""; done <"\$list"; fi ;;
   find-identity)
     echo "  1) $appledev \"Apple Development: Example Dev (ZZZZZZZZZ9)\""
     if grep -qxF "$keychain" "\$list"; then echo "  2) $devid \"Developer ID Application: Example Corp (ABCDE12345)\""; fi
@@ -70,11 +72,15 @@ printf '#!/usr/bin/env bash\ngrep -q "stapler staple" "%s/xcrun.log" 2>/dev/null
 printf '#!/usr/bin/env bash\necho "$*" >>"%s/xcrun.log"\n' "$work" >"$stub/xcrun"
 chmod +x "$stub"/*
 
-run() {  # run NAME [VAR=value...]: runs release.sh with the stubs, output in $work/NAME.out
+# run NAME [VAR=value...]: runs release.sh with the stubs, output in $work/NAME.out. The search list starts
+# as the lines of $initial_list; every call that sets it is logged in $work/setter.log.
+default_list="$(printf '%s\n' "/Users/example/Library/Keychains/login.keychain-db" "/Library/Keychains/System.keychain")"
+initial_list="$default_list"
+run() {
   local name="$1"; shift
-  printf '%s\n' "/Users/example/Library/Keychains/login.keychain-db" "/Library/Keychains/System.keychain" >"$work/search-list"
+  printf '%s\n' "$initial_list" >"$work/search-list"
   cp "$work/search-list" "$work/search-list.before"
-  rm -f "$work/xcodebuild.log" "$work/xcrun.log" "$work/export-options.plist"
+  rm -f "$work/xcodebuild.log" "$work/xcrun.log" "$work/export-options.plist" "$work/setter.log"
   set +e
   env PATH="$stub:$PATH" OUT="$work/out-$name" DEVELOPMENT_TEAM= "$@" "$root/scripts/release.sh" >"$work/$name.out" 2>&1
   status=$?
@@ -110,6 +116,35 @@ run appledev-notary SIGN_IDENTITY="$appledev" NOTARY_KEY=/dev/null NOTARY_KEY_ID
 # 4. The default name without the keychain: the Developer ID identity isn't found.
 run missing
 [[ $status != 0 ]] && grep -q "no valid code-signing identity" "$work/missing.out" || fail "missing: must fail to find the identity"
+
+# 5. The search list can't be read, or reads as empty: stop before changing it, build nothing.
+for mode in STUB_LIST_FAIL STUB_LIST_EMPTY; do
+  run "$mode" SIGN_IDENTITY="$devid" SIGN_KEYCHAIN="$keychain" "$mode=1"
+  [[ $status != 0 ]] && grep -q "keychain search list" "$work/$mode.out" || fail "$mode: must refuse to go on"
+  [[ -f "$work/setter.log" ]] && fail "$mode: the search list was set: $(tr '\n' ' ' <"$work/setter.log")"
+  [[ -f "$work/xcodebuild.log" ]] && fail "$mode: built without a saved search list"
+done
+
+# 6. SIGN_KEYCHAIN already on the list under another spelling (a symlinked folder, `~`, a relative path):
+#    the list is left alone.
+ln -s "Signing Keys" "$work/keys-link"
+mkdir -p "$work/home"; ln -s "../Signing Keys" "$work/home/Keys"
+left_alone() {  # left_alone NAME: the run ended cleanly and never set the search list
+  grep -q "signed app in" "$work/$1.out" || { fail "$1: exit $status"; cat "$work/$1.out" >&2; }
+  [[ -f "$work/setter.log" ]] && fail "$1: keychain added although already on the list"
+  return 0
+}
+initial_list="$(printf '%s\n' "$keychain" "$default_list")"
+run symlink SIGN_IDENTITY="$appledev" SIGN_KEYCHAIN="$work/keys-link/release keys.keychain-db"
+left_alone symlink
+cd "$work"
+run relative SIGN_IDENTITY="$appledev" SIGN_KEYCHAIN="Signing Keys/release keys.keychain-db"
+left_alone relative
+cd "$root"
+initial_list="$(printf '%s\n' "~/Keys/release keys.keychain-db" "$default_list")"
+run tilde SIGN_IDENTITY="$appledev" SIGN_KEYCHAIN="$keychain" HOME="$work/home"
+left_alone tilde
+initial_list="$default_list"
 
 (( fails == 0 )) || { echo "release-test: $fails failure(s)" >&2; exit 1; }
 echo "release-test: ok"
