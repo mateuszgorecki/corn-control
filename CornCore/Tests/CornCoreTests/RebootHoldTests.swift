@@ -96,6 +96,63 @@ import Testing
         #expect(activity(c, "Work", at: now(&clock, m, &c)) == .inactive)
     }
 
+    /// The jump is made before an offline boot, and network time answers only after a second reboot: trusted
+    /// time goes back across both downtimes, so the segment still ends at the real 17:00.
+    @Test func networkTimeAfterAnOfflineBootUndoesTheEarlierJump() throws {
+        var m = Machine(t0)
+        var clock = TrustedClock(m.reading)
+        var c = controller([work], at: t0)
+        clock = try reboot(clock, &m, after: 60, forward: 2 * 3600)  // offline
+        m.pass(120)
+        _ = now(&clock, m, &c)
+        clock = try reboot(clock, &m, after: 60)  // online
+        #expect(clock.holds.count == 2)
+        m.pass(5)
+        let back = clock.confirm(network: m.real, at: m.reading)
+        #expect(abs(back - 2 * 3600) < 1)
+        #expect(abs(clock.trusted.timeIntervalSince(m.real)) < 1)
+        #expect(clock.holds.isEmpty)
+        #expect(activity(c, "Work", at: now(&clock, m, &c)) == .blocking)
+        m.pass(t0.addingTimeInterval(3600 - 2).timeIntervalSince(m.real))
+        #expect(activity(c, "Work", at: now(&clock, m, &c)) == .blocking)
+        m.pass(3)
+        #expect(activity(c, "Work", at: now(&clock, m, &c)) == .inactive)
+    }
+
+    /// Many quick offline reboots after the jump keep the hold that started before it.
+    @Test func manyOfflineRebootsKeepTheSegmentHeld() throws {
+        var m = Machine(t0)
+        var clock = TrustedClock(m.reading)
+        var c = controller([work], at: t0)
+        clock = try reboot(clock, &m, after: 30, forward: 2 * 3600)
+        for _ in 0..<20 {
+            m.pass(10)
+            _ = now(&clock, m, &c)
+            clock = try reboot(clock, &m, after: 20)
+        }
+        #expect(clock.holds.count == 21)
+        #expect(clock.holds.first?.since == t0)
+        // Real 16:10:30; held time is 16:00:10 (10 s seen per boot), so Work is still on.
+        #expect(activity(c, "Work", at: now(&clock, m, &c)) == .blocking)
+        m.pass(3600 - 220)
+        #expect(activity(c, "Work", at: now(&clock, m, &c)) == .blocking)
+    }
+
+    /// Past `maxHolds`, the second oldest goes: the oldest, which spans every downtime, stays.
+    @Test func trimmingKeepsTheOldestHold() {
+        var m = Machine(t0)
+        var clock = TrustedClock(m.reading)
+        for i in 0..<(TrustedClock.maxHolds + 3) {
+            m.reboot(after: 20, "boot-\(i)")
+            clock.observe(m.reading)
+            m.pass(10)
+            clock.observe(m.reading)
+        }
+        #expect(clock.holds.count == TrustedClock.maxHolds)
+        #expect(clock.holds.first?.since == t0)
+        #expect(clock.holds.first?.skipped == Double(TrustedClock.maxHolds + 3) * 20)
+    }
+
     @Test func confirmationNeverGoesBelowTheLastSavedTime() throws {
         var m = Machine(t0)
         var clock = TrustedClock(m.reading)

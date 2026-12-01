@@ -50,8 +50,10 @@ public struct TrustedClock: Codable, Hashable, Sendable {
     /// Downtime of reboots since the last confirmation, oldest first; empty while time is confirmed.
     public private(set) var holds: [RebootHold] = []
 
-    /// At most this many holds are kept (the oldest goes first).
-    public static let maxHolds = 16
+    /// At most this many holds are kept. Holds normally go only when they expire (`RebootHold.lifetime`);
+    /// past this many (hundreds of reboots within a week), the second oldest goes, so the oldest, which
+    /// holds across the most downtime, always stays.
+    public static let maxHolds = 256
 
     enum CodingKeys: String, CodingKey {
         case trusted, wall, monotonic, observed, boot, tamperedSince, holds
@@ -101,7 +103,7 @@ public struct TrustedClock: Codable, Hashable, Sendable {
             if gap > 0 {
                 for i in holds.indices { holds[i].skipped += gap }
                 holds.append(RebootHold(since: before, skipped: gap))
-                holds = Array(holds.suffix(Self.maxHolds))
+                if holds.count > Self.maxHolds { holds.removeSubrange(1...(holds.count - Self.maxHolds)) }
             }
         } else {
             let elapsed = reading.monotonic - monotonic
@@ -123,15 +125,16 @@ public struct TrustedClock: Codable, Hashable, Sendable {
     /// Checks trusted time against `network` (a trusted source's time at `reading`) while holds wait for it.
     /// Network time within `tamperThreshold` of trusted time, or ahead of it, confirms the downtime. Network
     /// time behind it means the clock was set forward while the machine was off: trusted time goes back to
-    /// it, but never below the last saved time plus the time seen since the boot. Either way the holds go.
-    /// Returns how far trusted time went back (0 when it didn't).
+    /// it, but never below the oldest hold's held time (its shutdown plus all the time seen since, which
+    /// leaves out every unconfirmed downtime). Either way the holds go. Returns how far trusted time went
+    /// back (0 when it didn't).
     @discardableResult
     public mutating func confirm(network: Date, at reading: Reading) -> TimeInterval {
         observe(reading)
-        guard let last = holds.last else { return 0 }
+        guard let oldest = holds.first else { return 0 }
         let before = trusted
         if network < trusted.addingTimeInterval(-Self.tamperThreshold) {
-            trusted = max(network, trusted.addingTimeInterval(-last.skipped))
+            trusted = max(network, trusted.addingTimeInterval(-oldest.skipped))
         }
         holds = []
         updateTamper()

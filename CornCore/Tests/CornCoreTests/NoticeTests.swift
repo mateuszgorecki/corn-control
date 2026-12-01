@@ -24,6 +24,28 @@ import Testing
             .first { $0.title.hasSuffix(" started") }?.body
     }
 
+    /// With a reboot hold a block can be in two allowance periods: the notice names the one the policy
+    /// meters, the one with least left.
+    @Test func anAllowanceNoticeNamesThePeriodBeingMetered() {
+        let video = Block(name: "Video", mode: .scheduled, web: ["video.example"], segments: [
+            Segment(day: 1, startMinute: 15 * 60, endMinute: 17 * 60, breakRule: .allowance(minutes: 10, reset: .segment)),
+            Segment(day: 1, startMinute: 17 * 60, endMinute: 23 * 60, breakRule: .allowance(minutes: 6, reset: .day)),
+        ])
+        let segment = AllowancePeriod(blockID: video.id, reset: .segment, start: local(2026, 12, 1, 15, 0))
+        let day = AllowancePeriod(blockID: video.id, reset: .day, start: local(2026, 12, 1, 0, 0))
+        var clock = warsaw
+        clock.holds = [RebootHold(since: local(2026, 12, 1, 16, 0), skipped: 2 * 3600)]
+        let at = local(2026, 12, 1, 18, 1)
+        let policy = EffectivePolicy(configuration: Configuration(blocks: [video]), at: at, usage: [segment: 420, day: 300],
+                                     clock: clock)
+        guard case let .metering(metered, _) = policy.active.first?.state else { Issue.record("metering"); return }
+        #expect(metered == day)
+        var p = NoticePlanner()
+        let low = p.due(policy: policy, clock: clock).filter { $0.key.hasPrefix("low/") }
+        #expect(low.map(\.key) == ["low/\(video.id.uuidString)/day/\(Int(day.start.timeIntervalSince1970))"])
+        #expect(low.map(\.title) == ["Video: 1 min left"])
+    }
+
     /// A notice is posted only once the notification centre takes it: while in flight it isn't handed out
     /// again, a refused one comes back after the retry delay while it still applies (e.g. once notifications
     /// are allowed), and only delivered keys survive a restart.

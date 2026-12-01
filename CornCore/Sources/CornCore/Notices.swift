@@ -137,7 +137,8 @@ public struct NoticePlanner: Sendable {
                     }
                 }
             }
-            guard let a = active[block.id], let (period, minutes) = block.allowancePeriod(at: now, clock: clock) else { continue }
+            // The period the policy counts in, so a notice names the one being metered.
+            guard let a = active[block.id], let (period, minutes) = a.allowance else { continue }
             let periodKey = "\(id)/\(period.reset.rawValue)/\(Int(period.start.timeIntervalSince1970))"
             switch a.state {
             case .blocking:
