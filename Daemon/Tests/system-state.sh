@@ -7,7 +7,8 @@
 # those tokens (-X). It never loads NAT, tables, options or pf.conf. The snapshot it then compares covers
 # everything a load could have touched: filter, NAT and dummynet rules, every anchor with its rules, NAT
 # rules, dummynet rules and tables, table contents, options (timeouts, limits, skipped interfaces, debug
-# level, the log interface without its counters) and whether pf is on. pf_dns_packets reads the anchor's
+# level, the log interface without its counters) and whether pf is on. The daemon's anchor may stay listed,
+# empty and unreferenced, as macOS keeps it (pf_left_empty_anchor). pf_dns_packets reads the anchor's
 # rule counters, so the test can tell that its probes hit the daemon's DNS rules.
 
 # pf_snapshot DIR: pf's state as pfctl shows it, into DIR/pf-*.txt. Fails when any of it can't be read.
@@ -89,8 +90,12 @@ pf_restore() {
   mkdir -p "$after"
   if pf_snapshot "$after"; then
     for part in rules nat dummynet tables anchors options enabled; do
-      cmp -s "$dir/pf-$part.txt" "$after/pf-$part.txt" \
-        || problems+="pf's $part differ from before the test ($dir/pf-$part.txt, $after/pf-$part.txt)"$'\n'
+      cmp -s "$dir/pf-$part.txt" "$after/pf-$part.txt" && continue
+      if [[ "$part" == anchors ]] && pf_left_empty_anchor "$dir" "$after" "$anchor"; then
+        echo "note: pf still lists the anchor $anchor, empty and unreferenced (macOS keeps an anchor once created; pfctl can't delete it)"
+        continue
+      fi
+      problems+="pf's $part differ from before the test ($dir/pf-$part.txt, $after/pf-$part.txt)"$'\n'
     done
   else
     problems+="pf can't be read after the restore"$'\n'
@@ -98,6 +103,31 @@ pf_restore() {
   [[ -z "$problems" ]] && return 0
   printf 'RESTORE FAILED: %s' "$problems" | sed '2,$s/^/RESTORE FAILED: /' >&2
   return 1
+}
+
+# pf_left_empty_anchor BEFORE AFTER ANCHOR: whether the only difference between the snapshots' anchors is
+# ANCHOR listed after but not before, with no rules, NAT, dummynet or tables, and not referenced from the
+# main ruleset after. macOS keeps listing an anchor once it existed, even emptied and unreferenced, and
+# pfctl has no command to delete one, so that is all a restore can do.
+pf_left_empty_anchor() {
+  local before=$1 after=$2 anchor=$3 ref
+  grep -qxF "== anchor $anchor" "$before/pf-anchors.txt" && return 1
+  # Every anchor the main ruleset names (anchor, nat-anchor, rdr-anchor, scrub-anchor, dummynet-anchor…).
+  # ANCHOR itself, a path under it, or a wildcard that selects it ("*" at the root) is a reference;
+  # another anchor's wildcard ("com.apple/*") isn't.
+  while IFS= read -r ref; do
+    ref="${ref#*anchor \"}"; ref="${ref%\"}"
+    [[ "$ref" == "$anchor" || "$ref" == "$anchor/"* || "$ref" == "*" ]] && return 1
+  done < <(cat "$after/pf-rules.txt" "$after/pf-nat.txt" "$after/pf-dummynet.txt" | grep -o 'anchor "[^"]*"')
+  # ANCHOR's section must be its header alone; the rest must match the saved anchors exactly.
+  awk -v head="== anchor $anchor" '
+    $0 == head { mine = 1; seen = 1; next }
+    /^== anchor / { mine = 0 }
+    mine { bad = 1 }
+    !mine { print }
+    END { if (!seen || bad) exit 1 }
+  ' "$after/pf-anchors.txt" >"$after/pf-anchors-without-$anchor.txt" || return 1
+  cmp -s "$before/pf-anchors.txt" "$after/pf-anchors-without-$anchor.txt"
 }
 
 # launchd_state LABEL: "disabled", "enabled" or "none" (no override) for a system job. Fails when launchd
