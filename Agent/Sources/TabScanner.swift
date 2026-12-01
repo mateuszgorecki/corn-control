@@ -16,6 +16,16 @@ struct ScanResult: Sendable {
     var frontURL: String?
     /// Whether the front tab was read at all (`frontURL` is `nil` for an empty tab too).
     var frontRead = false
+
+    /// Records a tier-1 front tab reading: a URL or a confirmed empty front counts as read, an
+    /// unreadable one doesn't.
+    mutating func take(_ reading: TabReading) {
+        switch reading {
+        case let .present(url): (frontURL, frontRead) = (url, true)
+        case .absent: (frontURL, frontRead) = (nil, true)
+        case .unreadable: detail = "front tab unreadable"
+        }
+    }
 }
 
 /// Tier 1 for one running browser process. Apple Events go to its PID (never to a bundle ID, so a second
@@ -58,16 +68,13 @@ final class BrowserSession: @unchecked Sendable {
                         tabs.append(EventTab(events: events, specifier: events.tab(t + 1, ofWindow: w + 1)))
                     }
                 }
-                if let front = try? EventTab(events: events, specifier: events.visibleTab()).url() {
-                    result.frontURL = front
-                    result.frontRead = true
-                }
+                if let front = try? FrontTab.read(FrontEvents(events: events)) { result.take(front) }
             } else {
-                let front = EventTab(events: events, specifier: events.visibleTab())
-                let url = try front.url()
-                result.frontURL = url
-                result.frontRead = true
-                if let url, redirector.block(for: url) != nil { tabs.append(front) }
+                let front = try FrontTab.read(FrontEvents(events: events))
+                result.take(front)
+                if case let .present(url) = front, redirector.block(for: url) != nil {
+                    tabs.append(EventTab(events: events, specifier: events.visibleTab()))
+                }
             }
             var first = firstPage
             for tab in tabs {
@@ -90,10 +97,9 @@ final class BrowserSession: @unchecked Sendable {
             case let .gone(why): return ScanResult(outcome: nil, detail: why)
             }
         } catch {
-            // Anything else (no window, a tab closed meanwhile) means the browser answered: no page in front.
+            // The browser answered but rejected a request (a tab closed meanwhile): the front tab keeps
+            // what was read of it, if anything; a failed front read stays unread.
             result.detail = "\(error)"
-            result.frontURL = nil
-            result.frontRead = true
         }
         return result
     }
@@ -108,6 +114,15 @@ struct EventTab: TabHandle {
     /// Tier 1 reads the tab itself, so a tab without a URL (a new empty tab) shows no page.
     func read() throws -> TabReading { try url().map(TabReading.present) ?? .absent }
     func setURL(_ url: String) throws { try events.set(events.property(events.codes.url, of: specifier), to: url) }
+}
+
+/// The front tab reads of `FrontTab.read` over one browser's events.
+struct FrontEvents: FrontTabSource {
+    let events: Events
+
+    func frontURL() throws -> String? { try EventTab(events: events, specifier: events.visibleTab()).url() }
+    func windowCount() throws -> Int { try events.windowCount() }
+    func frontTabExists() throws -> Bool { try events.get(events.visibleTab()).descriptorType == code("obj ") }
 }
 
 /// Builds and sends `core` events to one process with the codes from its scripting dictionary.
@@ -130,6 +145,13 @@ struct Events {
             guard let tabs = reply.atIndex(w + 1) else { return [] }
             return (0 ..< tabs.numberOfItems).map { tabs.atIndex($0 + 1)?.stringValue }
         }
+    }
+
+    /// `every window`, counted; a reply that isn't a list is a rejection, never "no window".
+    func windowCount() throws -> Int {
+        let reply = try get(window(.all))
+        guard reply.descriptorType == code("list") else { throw EventError(number: 0, message: "window list not a list") }
+        return reply.numberOfItems
     }
 
     func get(_ specifier: NSAppleEventDescriptor) throws -> NSAppleEventDescriptor {
@@ -191,31 +213,6 @@ struct Events {
         }
         return reply.paramDescriptor(forKeyword: code("----")) ?? .null()
     }
-}
-
-struct EventError: Error, CustomStringConvertible {
-    var number: Int
-    var message: String
-
-    var description: String { "\(message) (\(number))" }
-
-    /// A `TabFailure` for errors that say the browser can't be reached (denied, timed out, gone), else
-    /// this error: the browser answered but rejected the request.
-    var failure: Error {
-        switch number {
-        case Self.notPermitted: TabFailure.denied(description)
-        case Self.timedOut: TabFailure.timedOut(description)
-        case Self.noSuchProcess: TabFailure.gone(description)
-        default: self
-        }
-    }
-
-    /// errAEEventNotPermitted: the user denied Automation for this browser.
-    static let notPermitted = -1743
-    /// errAETimeout
-    static let timedOut = -1712
-    /// procNotFound: the process quit.
-    static let noSuchProcess = -600
 }
 
 func code(_ s: String) -> UInt32 {

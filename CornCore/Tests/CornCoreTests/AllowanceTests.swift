@@ -304,6 +304,49 @@ import Testing
         #expect(c.state.usage[period] == 10)
     }
 
+    /// The agent's use changes hands (meter → report in flight → the daemon's ledger) without the policy
+    /// ever showing more allowance left than the step before, also with ticks between taking and
+    /// acknowledging a report.
+    @Test func acknowledgingAReportNeverRestoresAllowance() throws {
+        let video = Block(name: "Video", web: ["video.example"], continuousBreak: .allowance(minutes: 5, reset: .day))
+        var daemon = controller([video], reported: t0)
+        var account = UsageAccount()
+        account.update(daemon.state)
+        var last = TimeInterval.infinity
+        func remaining(_ at: Date) throws -> TimeInterval {
+            let policy = try #require(account.policy(at: at, clock: warsaw))
+            guard case let .metering(_, left) = policy.active[0].state else { return 0 }
+            return left
+        }
+        func step(_ at: Date, _ why: Comment) throws {
+            let now = try remaining(at)
+            #expect(now <= last, why)
+            last = now
+        }
+        func tick(_ at: Date) throws {
+            let policy = try #require(account.policy(at: at, clock: warsaw))
+            _ = account.tick(elapsed: 1, idle: 0, app: nil, url: "https://video.example/", tabUnreadable: false, policy: policy)
+            try step(at, "tick")
+        }
+        try step(t0, "start")
+        for s in 1...3 { try tick(t0 + TimeInterval(s)) }
+        #expect(try remaining(t0 + 3) == 297)
+        let seconds = account.takeReport()
+        try step(t0 + 3, "report taken")
+        try tick(t0 + 4)  // a tick while the report is on its way
+        _ = daemon.handle(report(seconds, at: t0 + 4), at: t0 + 4)
+        account.acknowledge(daemon.state)
+        try step(t0 + 4, "acknowledged")
+        #expect(try remaining(t0 + 4) == 296)
+
+        // A failed report keeps its seconds in the meter.
+        try tick(t0 + 5)
+        _ = account.takeReport()
+        account.reportFailed()
+        try step(t0 + 5, "report failed")
+        #expect(try remaining(t0 + 5) == 295)
+    }
+
     // MARK: Agent meter
 
     /// A frontmost browser whose tab can't be read counts against every web allowance (fail closed), so
