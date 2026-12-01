@@ -122,3 +122,22 @@ public struct ClockTamper: Codable, Hashable, Sendable {
         return "\(s / 86400) days"
     }
 }
+
+/// The daemon's trusted time as a client follows it: one reading of it carried forward by the client's own
+/// monotonic clock, so the client's wall clock plays no part.
+public struct TimeAnchor: Hashable, Sendable {
+    /// The daemon's trusted time when it was read.
+    public var time: Date
+    /// The client's monotonic clock then.
+    public var monotonic: TimeInterval
+
+    public init(time: Date, monotonic: TimeInterval) {
+        self.time = time
+        self.monotonic = monotonic
+    }
+
+    /// The daemon's trusted time at `monotonic` (a monotonic clock that went back, a new boot, keeps `time`).
+    public func now(monotonic now: TimeInterval) -> Date {
+        time.addingTimeInterval(max(0, now - monotonic))
+    }
+}

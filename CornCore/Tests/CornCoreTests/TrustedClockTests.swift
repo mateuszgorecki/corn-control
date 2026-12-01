@@ -268,3 +268,12 @@ struct Machine {
         #expect(ClockTamper(offset: -3 * 86400, since: t0).summary.hasPrefix("the system clock is 3 days behind"))
     }
 }
+
+@Suite struct TimeAnchorTests {
+    @Test func followsTheDaemonByTheMonotonicClock() {
+        let daemon = local(2026, 12, 1, 16, 0)
+        let anchor = TimeAnchor(time: daemon, monotonic: 1000)
+        #expect(anchor.now(monotonic: 1600) == daemon.addingTimeInterval(600))
+        #expect(anchor.now(monotonic: 10) == daemon)
+    }
+}
