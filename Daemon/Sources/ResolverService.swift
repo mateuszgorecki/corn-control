@@ -164,9 +164,9 @@ final class ResolverService: @unchecked Sendable {
             let migration = ScriptMigration(layout: layout, system: system, resolver: resolverGuard, policies: policyGuard) { [instant] in
                 instant().observed
             }
-            migration.progress = { [weak self] step in
+            migration.progress = { [self] step in
                 say("migration: \(step)")
-                self?.queue.async { self?.migrationStep = step }
+                queue.async { [self] in migrationStep = step }
             }
             migration.log = { say($0) }
             let result = Result { try migration.run(settings: settings, at: now()) }

@@ -42,11 +42,16 @@ public struct MigrationReadiness: Equatable, Sendable {
     }
 
     /// Why the migration can't start now, or `nil`.
+    /// Why a locked script can't be taken over, and what to do (`evidence`: `ScriptMigration.lockEvidence`).
+    public static func lockedRefusal(_ evidence: String) -> String {
+        "corn-control-macos.sh is locked (\(evidence)); run `sudo corn-control-unlock` first (30 minutes), then migrate"
+    }
+
     public var refusal: String? {
         if migrating { return "a migration is running already" }
         guard scriptEvidence != nil else { return "corn-control-macos.sh is not installed; there is nothing to take over" }
         if let lockEvidence {
-            return "corn-control-macos.sh is locked (\(lockEvidence)); run `sudo corn-control-unlock` first (30 minutes), then migrate"
+            return Self.lockedRefusal(lockEvidence)
         }
         if !root { return "the daemon is not running as root" }
         if !protectionEnforced { return "the Protection filter is not on, so the daemon would filter less than the script" }
@@ -225,8 +230,8 @@ public final class ScriptMigration {
         return nil
     }
 
-    /// Steps 2 to 6 (see the type). Throws with why it stopped; a failure up to the handover has rolled
-    /// back, so the script's resolver serves DNS again.
+    /// Steps 2 to 6 (see the type). Throws with why it stopped; a failure up to the handover (also the
+    /// script locked meanwhile) has changed nothing or rolled back, so the script's resolver serves DNS.
     public func run(settings: ResolverSettings, at now: Date) throws -> Report {
         // 2. Prepare, while the script's resolver still serves DNS.
         progress("preparing the daemon's resolver")
@@ -248,6 +253,11 @@ public final class ScriptMigration {
             throw ResolverFailure("the warm-up got no answer (\(error)); nothing was changed, the script's resolver serves DNS")
         }
         say("migration: the warm-up answered after \(Self.seconds(warm))")
+
+        // The script may have been locked during the preparation: nothing of it has changed yet.
+        if let lock = Self.lockEvidence(layout, flags: system.flags) {
+            throw ResolverFailure(MigrationReadiness.lockedRefusal(lock) + "; nothing was changed, the script's resolver serves DNS")
+        }
 
         // 3 and 4. Stop the guard and the update, then hand over port 53; roll back on any failure.
         var stopped: [String] = []
@@ -277,8 +287,10 @@ public final class ScriptMigration {
         }
         say("migration: the daemon's resolver answers; names didn't resolve for \(Self.seconds(handover))")
 
-        // 5 and 6. From here the daemon's resolver serves DNS; a failure leaves it so, and a new
-        // `cornctl migrate` carries on.
+        // 5 and 6. From here the daemon's resolver serves DNS; a failure leaves it so. While the script's
+        // files are there the daemon's guard leaves things alone and a new `cornctl migrate` carries on;
+        // once they are gone its guard retries the rest on every pass.
+        var removed = false
         do {
             progress("swapping the pf anchors")
             try resolver.loadAnchor()
@@ -290,6 +302,7 @@ public final class ScriptMigration {
             progress("taking over the browser policies and removing the script's files")
             try restoreScriptPolicies()
             try removeScriptFiles()
+            removed = true
             if let why = system.scriptInstall() { throw ResolverFailure("the script's install is still there: \(why)") }
             policies.reconcile(protection: true)
             if case let .failed(why) = policies.state { throw ResolverFailure(why) }
@@ -298,10 +311,18 @@ public final class ScriptMigration {
                 throw ResolverFailure("the daemon's resolver is \(ResolverStatus(state: resolver.state).summary)")
             }
         } catch {
-            throw ResolverFailure("\(error); the daemon's resolver serves DNS, run `cornctl migrate` again to finish")
+            throw ResolverFailure("\(error); " + (removed ? Self.retriedByTheGuard : Self.finishedByMigrate))
         }
         return Report(warmUp: warm, handover: handover)
     }
+
+    /// After a failure once the script's files are gone (`cornctl migrate` would find nothing to take over).
+    static let retriedByTheGuard = "the script is removed and the daemon's resolver serves DNS; the daemon tries the pf anchor, "
+        + "the DNS settings, the browser policies and the resolver again every 30 s. Check that `cornctl status` "
+        + "reaches running; if it doesn't, the daemon's log says what keeps failing"
+    /// After a failure while the script's files are still there (the daemon's guard leaves them alone).
+    static let finishedByMigrate = "the daemon's resolver serves DNS and the script's files are still there; "
+        + "`cornctl migrate` finishes from here"
 
     /// Boots out the daemon's resolver and brings the script's jobs back: its resolver from its plist,
     /// which is still on disk, then the jobs that were stopped. Returns what to tell the user.

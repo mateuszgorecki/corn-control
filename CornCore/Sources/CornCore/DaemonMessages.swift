@@ -154,7 +154,8 @@ public struct ResolverStatus: Codable, Hashable, Sendable {
         case failed(String)
         /// `cornctl migrate` is taking over from `corn-control-macos.sh` (the step it is at).
         case migrating(String)
-        /// The last migration failed (why); the script's resolver serves DNS again.
+        /// The last migration failed while the script is still installed (why; it says which resolver serves DNS:
+        /// the script's after a refusal or rollback, the daemon's after a failure past the handover).
         case migrationFailed(String)
     }
 

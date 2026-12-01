@@ -19,6 +19,8 @@ final class FakeMigrationSystem: MigrationSystem, @unchecked Sendable {
     /// The daemon's resolver answers once it has port 53.
     var oursAnswers = true
     var warmUpFails = false
+    /// Runs during the warm-up (something else changing the machine meanwhile).
+    var duringWarmUp: () throws -> Void = {}
     var version: String?
     /// Observed seconds; `pause` advances them.
     var clock: TimeInterval = 1000
@@ -39,6 +41,7 @@ final class FakeMigrationSystem: MigrationSystem, @unchecked Sendable {
     func warmUp(binary: URL, config: URL, port: Int, timeout: TimeInterval) throws -> TimeInterval {
         calls.append("warm-up \(port)")
         #expect(FileManager.default.fileExists(atPath: config.path))
+        try duringWarmUp()
         if warmUpFails { throw ResolverFailure("no answer on 127.0.0.1:\(port)") }
         return 4
     }
@@ -261,14 +264,73 @@ struct ScriptMachine {
         let stuck = machine.layout.etc.appendingPathComponent("stuck")
         try machine.write("x", stuck)
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: machine.layout.etc.path)
-        #expect(throws: ResolverFailure.self) { _ = try migration.run(settings: settings, at: Date()) }
+        #expect {
+            _ = try migration.run(settings: settings, at: Date())
+        } throws: { error in
+            // The script's files are still there, so the daemon's guard won't finish: a new run will.
+            "\(error)".hasSuffix("; " + ScriptMigration.finishedByMigrate)
+        }
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: machine.layout.etc.path)
+        #expect(system.scriptInstall() != nil)
         // Our resolver serves DNS meanwhile; nothing brought the script's back.
         #expect(system.port53 == daemonLabel && system.resolverAnswers())
         system.calls = []
         _ = try migration.run(settings: settings, at: Date())
         #expect(!system.calls.contains { $0.hasPrefix("load ") })
         #expect(system.scriptInstall() == nil && resolver.state == .running)
+    }
+
+    @Test func aFailureOnceTheScriptIsGoneIsLeftToTheGuard() throws {
+        let machine = ScriptMachine()
+        defer { try? FileManager.default.removeItem(at: machine.dir) }
+        try machine.install()
+        let system = FakeMigrationSystem(layout: machine.layout)
+        let (migration, resolver) = machine.migration(system)
+        // The daemon can't keep its policy files yet: a file where its folder goes.
+        let blocker = machine.policyPaths.directory
+        try machine.write("in the way", blocker)
+        #expect {
+            _ = try migration.run(settings: settings, at: Date())
+        } throws: { error in
+            let text = "\(error)"
+            return text.hasPrefix("can't keep the browser policies") && text.hasSuffix("; " + ScriptMigration.retriedByTheGuard)
+                && !text.contains("cornctl migrate")
+        }
+        // Nothing of the script is left, so a new migration has nothing to take over.
+        #expect(system.scriptInstall() == nil && system.port53 == daemonLabel)
+        let readiness = MigrationReadiness(scriptEvidence: system.scriptInstall(), lockEvidence: nil, root: true,
+                                           protectionEnforced: true, protectionWaiting: false, adultOn: true,
+                                           listsWithoutCopy: [], migrating: false)
+        #expect(readiness.refusal == "corn-control-macos.sh is not installed; there is nothing to take over")
+        // The guard's next passes do what the message says.
+        try FileManager.default.removeItem(at: blocker)
+        migration.policies.reconcile(protection: true)
+        resolver.reconcile(settings: settings, at: Date())
+        #expect(migration.policies.state == .applied && resolver.state == .running)
+        #expect(machine.managed("com.google.Chrome")?["DnsOverHttpsMode"] as? String == "off")
+    }
+
+    @Test func aScriptLockedDuringThePreparationIsLeftAlone() throws {
+        let machine = ScriptMachine()
+        defer { try? FileManager.default.removeItem(at: machine.dir) }
+        try machine.install()
+        let system = FakeMigrationSystem(layout: machine.layout)
+        let config = machine.layout.config
+        system.duringWarmUp = { try system.fakeFlags.setImmutable(config, true) }
+        let (migration, _) = machine.migration(system)
+        #expect {
+            _ = try migration.run(settings: settings, at: Date())
+        } throws: { error in
+            "\(error)" == "corn-control-macos.sh is locked (\(config.path) is immutable); run `sudo corn-control-unlock` first "
+                + "(30 minutes), then migrate; nothing was changed, the script's resolver serves DNS"
+        }
+        // Nothing of the script was touched: no job stopped, no anchor, no policy, no file.
+        #expect(system.calls == ["install", "check", "warm-up 10053"])
+        #expect(system.loaded == Set(ScriptInstall.labels) && system.port53 == ScriptLayout.resolverLabel)
+        #expect(system.anchors == [ScriptLayout.anchor])
+        #expect(machine.managed("com.google.Chrome")?["URLBlocklist"] != nil)
+        #expect(FileManager.default.fileExists(atPath: config.path))
+        #expect(system.fakeFlags.immutable.contains(config.path))
     }
 
     @Test func aLockedScriptIsFoundByItsMarkerOrAnImmutableFile() throws {
