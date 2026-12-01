@@ -14,7 +14,7 @@ export FAKE="$fake"
 
 # A pfctl that keeps pf in files: $FAKE/<anchor>.<what> (anchor "main" for the main ruleset; what: rules,
 # nat, dummynet, Tables), $FAKE/table.<anchor>.<name>, $FAKE/anchors, $FAKE/timeouts, $FAKE/memory,
-# $FAKE/on and $FAKE/tokens (enable references). It understands -s, -a, -t/-T show, -F rules|Tables,
+# $FAKE/on, $FAKE/loginterface and $FAKE/tokens (enable references). It understands -s, -a, -t/-T show, -F rules|Tables,
 # -R|-N -f FILE, -E, -X and -d. A file $FAKE/fail-<what> makes that call fail (what: a -s modifier,
 # load, or release).
 cat >"$bin/pfctl" <<'EOF'
@@ -49,7 +49,11 @@ elif [[ -n "$show" ]]; then
   [[ -e "$FAKE/fail-$show" ]] && exit 1
   case "$show" in
     info) case "$(cat "$FAKE/on")" in 1) echo "Status: Enabled for 0 days    Debug: Urgent" ;;
-            0) echo "Status: Disabled    Debug: Urgent" ;; *) echo "Debug: Urgent" ;; esac ;;
+            0) echo "Status: Disabled    Debug: Urgent" ;; *) echo "Debug: Urgent" ;; esac
+          if [[ -s "$FAKE/loginterface" ]]; then
+            # Counters that change on every call, like a live interface's.
+            printf '\nInterface Stats for %-16s %5s %16s\n  Bytes In  %20s %20s\n' "$(cat "$FAKE/loginterface")" IPv4 IPv6 "$RANDOM" 0
+          fi ;;
     Anchors) cat "$FAKE/anchors" ;;
     timeouts|memory) cat "$FAKE/$show" ;;
     Interfaces) printf 'lo0 (skip)\nen0\n' ;;
@@ -101,6 +105,8 @@ reset() {
   printf 'scrub-anchor "com.apple/*" all fragment reassemble\nanchor "com.apple/*" all\nblock drop in quick from <bad_hosts> to any\n' >"$fake/main.rules"
   printf 'nat-anchor "com.apple/*" all\nrdr-anchor "com.apple/*" all\n' >"$fake/main.nat"
   printf 'dummynet-anchor "com.apple/*" all\n' >"$fake/main.dummynet"
+  printf 'dummynet in on en0 all pipe 1\n' >"$fake/com.apple.dummynet"
+  echo en0 >"$fake/loginterface"
   printf 'bad_hosts\n' >"$fake/main.Tables"
   printf '192.0.2.1\n192.0.2.2\n' >"$fake/table.main.bad_hosts"
   printf 'anchor "250.ApplicationFirewall" all\n' >"$fake/com.apple.rules"
@@ -123,7 +129,8 @@ daemon_runs() {
   printf 'dns_ok\n' >"$fake/$anchor.Tables"
   printf '192.0.2.10\n' >"$fake/table.$anchor.dns_ok"
   printf '  com.apple\n  %s\n' "$anchor" >"$fake/anchors"
-  if [[ "$(cat "$fake/on")" == 0 ]]; then pfctl -E | sed -n 's/^Token : //p' >>"$tokens"; fi
+  # The daemon's file: "<token> <pid> <boot>" per line.
+  if [[ "$(cat "$fake/on")" == 0 ]]; then pfctl -E | sed -n 's/^Token : \(.*\)/\1 4321 1700000000/p' >>"$tokens"; fi
 }
 
 # Saving refuses when any part of pf can't be read.
@@ -139,7 +146,9 @@ reset; pf_save "$tmp/saved"
 check "the snapshot has table contents, anchors, dummynet and options" \
   'grep -qx "192.0.2.2" "$tmp/saved/pf-tables.txt" && grep -qx "== anchor com.apple" "$tmp/saved/pf-anchors.txt" \
    && grep -qx "10.0.0.1" "$tmp/saved/pf-anchors.txt" && grep -q "dummynet-anchor" "$tmp/saved/pf-dummynet.txt" \
-   && grep -q "tcp.first" "$tmp/saved/pf-options.txt" && grep -q "lo0 (skip)" "$tmp/saved/pf-options.txt"'
+   && grep -qx "dummynet in on en0 all pipe 1" "$tmp/saved/pf-anchors.txt" \
+   && grep -q "tcp.first" "$tmp/saved/pf-options.txt" && grep -q "lo0 (skip)" "$tmp/saved/pf-options.txt" \
+   && grep -qx "Interface Stats for en0" "$tmp/saved/pf-options.txt" && ! grep -q "Bytes" "$tmp/saved/pf-options.txt"'
 
 # pf off: what the daemon did is undone and pf is off again by releasing its reference, not by -d.
 reset
@@ -154,7 +163,7 @@ check "only our anchor is emptied and only filter rules are loaded" \
   '[[ "$(grep -E " -F | -f " "$fake/calls")" == "pfctl -q -a $anchor -F rules
 pfctl -q -a $anchor -F Tables
 pfctl -q -m -R -f $tmp/saved/pf-rules.conf" ]]'
-check "pf is turned off only by releasing the reference" 'grep -qx "pfctl -X 4242" "$fake/calls" && ! grep -qE "^pfctl (-q )?-(d|e)$" "$fake/calls"'
+check "pf is turned off only by releasing the reference (the line's token)" 'grep -qx "pfctl -X 4242" "$fake/calls" && ! grep -qE "^pfctl (-q )?-(d|e)$" "$fake/calls"'
 
 # pf on (someone else's): the daemon takes no reference and pf stays on.
 reset; echo 1 >"$fake/on"
@@ -170,6 +179,9 @@ for change in \
   'echo "pass all" >>"$fake/com.apple.rules"|anchors' \
   'echo "10.0.0.2" >>"$fake/table.com.apple.sharing"|anchors' \
   ': >"$fake/main.dummynet"|dummynet' \
+  ': >"$fake/com.apple.dummynet"|anchors' \
+  'echo en1 >"$fake/loginterface"|options' \
+  ': >"$fake/loginterface"|options' \
   ': >"$fake/main.nat"|nat' \
   'echo "tcp.first 60s" >"$fake/timeouts"|options' \
   'echo "states hard limit 5" >"$fake/memory"|options'; do
