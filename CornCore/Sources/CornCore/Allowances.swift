@@ -62,10 +62,11 @@ extension UsageLedger {
         return !stale.isEmpty
     }
 
-    /// Keeps consumption across an edit: when a block's period running at `now` gets a new key (a split
-    /// segment, another reset kind, a mode change), the new period starts with the most used in any period
-    /// of the block that ran before the edit, also one another segment keeps. An edit never hands out fresh
-    /// allowance for the period in progress.
+    /// Keeps consumption across an edit. The rule: a period running at `now` that, after the edit, counts a
+    /// minute of the week it didn't count before (a split segment, another reset kind, a mode change, a
+    /// segment moved onto a key another segment already uses) starts with the most used in any period of
+    /// the block that ran before the edit. Minutes that keep their period keep its use as it is. So an edit
+    /// never hands out fresh allowance for the period in progress.
     public mutating func carryOver(from old: Configuration, to new: Configuration, at now: Date, clock: WeekClock) {
         let oldBlocks = [UUID: Block](old.blocks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         for block in new.blocks {
@@ -76,10 +77,47 @@ extension UsageLedger {
             if let (p, _) = before.allowancePeriod(at: now, clock: clock) { oldActive.insert(p) }
             if let (p, _) = block.allowancePeriod(at: now, clock: clock) { newActive.insert(p) }
             let sources = oldRunning.union(oldActive)
-            let targets = newRunning.subtracting(oldRunning).union(newActive.subtracting(oldActive))
+            var targets = newRunning.subtracting(oldRunning).union(newActive.subtracting(oldActive))
+            targets.formUnion(block.periodsGainingMinutes(from: before, running: newRunning.union(newActive), at: now, clock: clock))
             let used = sources.map { self[$0] ?? 0 }.max() ?? 0
             guard used > 0 else { continue }
             for period in targets where (self[period] ?? 0) < used { self[period] = used }
+        }
+    }
+}
+
+/// The period a minute of the week counts towards, without dates: the reset kind and the minute of the
+/// week its period starts (the segment's start, the day's midnight, or Monday 00:00).
+struct PeriodLabel: Hashable {
+    var reset: AllowanceReset
+    var start: Int
+}
+
+extension Block {
+    /// The period label of every minute of the week (`nil` without an allowance); `nil` when a segment lies
+    /// outside the week.
+    func periodLabels() -> [PeriodLabel?]? {
+        guard let rules = ChangeClassifier.minuteRules(self) else { return nil }
+        return rules.enumerated().map { m, r in
+            guard let r, case let .allowance(_, reset) = r.rule else { return nil }
+            return PeriodLabel(reset: reset, start: ((m - r.periodAge) % minutesPerWeek + minutesPerWeek) % minutesPerWeek)
+        }
+    }
+
+    /// Of the periods in `running` (this block's at `now`), those counting a minute after the edit from
+    /// `old` that they didn't count before. All of them when either schedule can't be laid on the week.
+    func periodsGainingMinutes(from old: Block, running: Set<AllowancePeriod>, at now: Date, clock: WeekClock) -> Set<AllowancePeriod> {
+        guard let before = old.periodLabels(), let after = periodLabels() else { return running }
+        var gained = Set<PeriodLabel>()
+        for m in 0..<minutesPerWeek { if let l = after[m], l != before[m] { gained.insert(l) } }
+        let nowMinute = clock.minuteOfWeek(now)
+        return running.filter { p in
+            switch p.reset {
+            case .week: gained.contains { $0.reset == .week }
+            case .day: gained.contains(PeriodLabel(reset: .day, start: nowMinute - nowMinute % minutesPerDay))
+            // A segment period runs only while its segment is active, so it is the one labelling this minute.
+            case .segment: after[nowMinute].map(gained.contains) ?? true
+            }
         }
     }
 }

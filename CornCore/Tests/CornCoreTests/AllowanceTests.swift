@@ -258,6 +258,36 @@ import Testing
         #expect(c.policy(at: evening).isBlocked(url: "https://video.example/"))
     }
 
+    /// The same edit when another segment already uses the weekly key: the evening starts counting a period
+    /// that exists (no new key), and it must still start at the use the morning left.
+    @Test func resetEditCarriesUseIntoAKeyAnotherSegmentAlreadyUses() throws {
+        let perDay = Break.allowance(minutes: 5, reset: .day)
+        let locked = Block(name: "Video", mode: .scheduled, web: ["video.example"],
+                           segments: [Segment(day: 1, startMinute: 9 * 60, endMinute: 10 * 60, breakRule: perDay),
+                                      Segment(day: 1, startMinute: 13 * 60, endMinute: 14 * 60, breakRule: .allowance(minutes: 5, reset: .week)),
+                                      Segment(day: 1, startMinute: 17 * 60, endMinute: 23 * 60, breakRule: perDay)],
+                           lock: .delay(minutes: 60))
+        let morning = local(2026, 12, 1, 9, 30), noon = local(2026, 12, 1, 12, 0), evening = local(2026, 12, 1, 18, 0)
+        let day = try #require(locked.allowancePeriod(at: morning, clock: warsaw)).period
+        var weekly = locked
+        weekly.segments[2].breakRule = .allowance(minutes: 5, reset: .week)
+        #expect(ChangeClassifier.isTightening(from: locked, to: weekly))
+
+        var c = controller([locked], usage: [day: 300], reported: noon)
+        #expect(c.handle(.saveBlock(weekly), at: noon) == .done("saved Video"))
+        #expect(c.state.usage[AllowancePeriod(blockID: locked.id, reset: .week, start: warsaw.startOfWeek(noon))] == 300)
+        _ = c.handle(report([:], at: evening), at: evening)
+        #expect(c.status(at: evening).blocks[0].activity == .allowanceUsedUp)
+        #expect(c.policy(at: evening).isBlocked(url: "https://video.example/"))
+
+        // An edit that leaves every minute on the period it counted before moves nothing (here: fewer minutes).
+        var fewer = locked
+        fewer.segments[1].breakRule = .allowance(minutes: 3, reset: .week)
+        var c2 = controller([locked], usage: [day: 300], reported: noon)
+        #expect(c2.handle(.saveBlock(fewer), at: noon) == .done("saved Video"))
+        #expect(c2.state.usage == [day: 300])
+    }
+
     /// A report whose save fails is rolled back with the cap's watermark, so the agent's retry (the same
     /// seconds plus new ones) is capped from the last saved report and nothing is lost.
     @Test func failedSaveKeepsTheCapWatermark() {
