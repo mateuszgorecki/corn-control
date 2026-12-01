@@ -9,6 +9,8 @@ public protocol ResolverSystem: AnyObject {
     func binaryVersion(_ binary: URL) -> String?
     /// Downloads, verifies and installs the binary (root-owned); returns its version.
     func installBinary(_ binary: URL) throws -> String
+    /// Lets the binary check its config (`-check`); throws with its complaint.
+    func checkConfig(binary: URL, config: URL) throws
     func serviceLoaded(_ label: String) -> Bool
     func loadService(_ label: String, plist: URL) throws
     func restartService(_ label: String) throws
@@ -117,7 +119,9 @@ public final class ResolverGuard {
         }
         for f in paths.lockedFiles { try system.flags.setImmutable(f, true) }
         let label = paths.names.label
-        if !system.serviceLoaded(label) {
+        let loaded = system.serviceLoaded(label)
+        if !loaded || changed { try system.checkConfig(binary: paths.binary, config: paths.config) }
+        if !loaded {
             try system.loadService(label, plist: paths.plist)
         } else if changed || restart {
             try system.restartService(label)

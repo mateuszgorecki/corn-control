@@ -22,6 +22,11 @@ final class SystemResolver: ResolverSystem, @unchecked Sendable {
         try DnscryptRelease.install(to: binary, flags: flags)
     }
 
+    func checkConfig(binary: URL, config: URL) throws {
+        let r = run(binary.path, "-config", config.path, "-check")
+        guard r.status == 0 else { throw SystemError("dnscrypt-proxy rejected its config: \(r.output)") }
+    }
+
     func serviceLoaded(_ label: String) -> Bool {
         run("/bin/launchctl", "print", "system/\(label)").status == 0
     }

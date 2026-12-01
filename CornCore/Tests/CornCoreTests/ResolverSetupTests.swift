@@ -245,6 +245,11 @@ final class FakeResolverSystem: ResolverSystem, @unchecked Sendable {
         version = "2.1.21"
         return "2.1.21"
     }
+    var configRejected = false
+    func checkConfig(binary: URL, config: URL) throws {
+        calls.append("check")
+        if configRejected { throw Minisign.Failure(description: "bad config") }
+    }
     func serviceLoaded(_ label: String) -> Bool { loaded }
     func loadService(_ label: String, plist: URL) throws { calls.append("load \(label)"); loaded = true }
     func restartService(_ label: String) throws { calls.append("restart") }
@@ -310,7 +315,7 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         let system = FakeResolverSystem()
         let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
         g.reconcile(settings: settings, at: Date())
-        #expect(system.calls == ["install", "load pl.mateusz.corncontrol.dnscrypt-proxy"])
+        #expect(system.calls == ["install", "check", "load pl.mateusz.corncontrol.dnscrypt-proxy"])
         #expect(g.state == .starting)
         system.answers = true
         g.reconcile(settings: settings, at: Date())
@@ -341,7 +346,14 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         system.calls = []
         g.reconcile(settings: moved, at: Date())
         g.reconcile(settings: moved, at: Date())
-        #expect(system.calls == ["restart", "anchor corn_controld"])
+        #expect(system.calls == ["check", "restart", "anchor corn_controld"])
+        // A config the binary rejects is never loaded.
+        moved.bootstrap = ["192.0.2.100"]
+        system.configRejected = true
+        system.calls = []
+        g.reconcile(settings: moved, at: Date())
+        #expect(system.calls == ["check"])
+        #expect(g.state == .failed("bad config"))
     }
 
     @Test func pfAndTheServiceGoOnlyWhenNoEnforcedFilterHasResolverSettings() {

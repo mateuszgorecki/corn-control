@@ -5,9 +5,14 @@
 #   2. a block scheduled for the next minute: its domain appears when the minute tick starts it and
 #      disappears when the next one ends it;
 #   3. a filter whose list comes from a local fixture server (127.0.0.1) is switched on: its domains appear
-#      in blocked-names.txt, its allowlisted one doesn't; a refresh is answered "not modified"; with the
-#      server gone a refresh keeps the last good copy; switched off: its domains disappear.
-# No system setting changes and no internet access. Takes up to 2.5 minutes. Needs a user launchd session.
+#      in blocked-names.txt (and in the merged file the resolver reads), its allowlisted one doesn't; a
+#      refresh is answered "not modified"; with the server gone a refresh keeps the last good copy;
+#      switched off: its domains stay for the cooldown (shortened to 4 s by the Debug switch --cooldown)
+#      and then disappear;
+#   4. dev mode generates the resolver's config, pf rules and launchd plist for a filter with resolver
+#      settings and runs nothing (`cornctl status` says so).
+# No system setting changes and no internet access. Takes up to 2.5 minutes. Needs a user launchd session
+# and a Debug build of the daemon (for --cooldown).
 #
 #   [PRODUCTS=dir] Daemon/Tests/filters-live.sh [CORN_CONTROLD] [CORNCTL]
 #
@@ -86,12 +91,17 @@ cat >"$work/config.json" <<EOF
       "id": "F17E0000-0000-4000-8000-0000000000F1", "name": "Fixture", "enabled": false,
       "sources": [{ "url": "http://127.0.0.1:$port/hosts.txt", "format": "hosts" }],
       "allowlist": ["fixture-two.example"]
+    },
+    {
+      "id": "F17E0000-0000-4000-8000-0000000000F2", "name": "Fixture resolver", "enabled": true,
+      "extraDomains": ["canary.example"],
+      "resolver": { "upstream": "fixture-upstream", "bootstrap": ["192.0.2.53"], "safeSearch": false }
     }
   ]
 }
 EOF
 
-"$daemon" --dev "$store" >>"$work/daemon.out" 2>&1 &
+"$daemon" --dev "$store" --cooldown 4 >>"$work/daemon.out" 2>&1 &
 pid=$!
 for _ in $(seq 50); do ctl status >/dev/null 2>&1 && break; sleep 0.2; done
 ctl status >/dev/null || fail "daemon did not answer"
@@ -102,9 +112,23 @@ for f in blocked-names.txt allowed-names.txt block-domains.txt cloaking-rules.tx
 done
 listed live-block.example block-domains.txt && fail "a disabled block's domain is in block-domains.txt"
 
+echo "4. dev mode generates the resolver's setup and runs nothing"
+for f in dnscrypt-proxy.toml corn_controld.pf pl.mateusz.corncontrol.dnscrypt-proxy.plist; do
+  for _ in $(seq 50); do [[ -f "$resolver/$f" ]] && break; sleep 0.1; done
+  [[ -f "$resolver/$f" ]] || fail "no $f in $resolver"
+done
+grep -qE 'blocked_names_file = ".*/resolver/resolver-blocked-names.txt"' "$resolver/dnscrypt-proxy.toml" \
+  || fail "the config does not read the merged blocked-names file"
+grep -q "table <dns_ok> const { 192.0.2.53 }" "$resolver/corn_controld.pf" || fail "the pf rules miss the bootstrap address"
+plutil -lint -s "$resolver/pl.mateusz.corncontrol.dnscrypt-proxy.plist" || fail "the launchd plist is invalid"
+for _ in $(seq 50); do ctl status | grep -q "resolver: files only" && break; sleep 0.1; done
+ctl status | grep -q "resolver: files only" || fail "cornctl status does not report the dev resolver: $(ctl status)"
+listed canary.example resolver-blocked-names.txt || fail "the resolver filter's domain is not in the merged file"
+
 echo "1. block switched on and off"
 ctl enable Live
 appears live-block.example block-domains.txt || fail "live-block.example did not appear within 5 s"
+listed live-block.example resolver-blocked-names.txt || fail "live-block.example is not in the merged file the resolver reads"
 listed live-path.example block-domains.txt && fail "a path rule's domain went to DNS"
 ctl disable Live
 gone live-block.example block-domains.txt || fail "live-block.example did not disappear within 5 s"
@@ -123,7 +147,10 @@ ctl filters refresh
 logged "hosts.txt: .*keeping the last good copy" || fail "a failed refresh was not logged as keeping the last good copy"
 listed fixture-one.example blocked-names.txt || fail "a failed refresh lost the last good copy"
 ctl filters disable Fixture
-gone fixture-one.example blocked-names.txt || fail "fixture-one.example did not disappear within 5 s"
+listed fixture-one.example blocked-names.txt || fail "switching a filter off applied before its cooldown"
+ctl status | grep -q "Fixture: loosening change applies at" || fail "cornctl status does not show the waiting change: $(ctl status)"
+gone fixture-one.example blocked-names.txt 10 || fail "fixture-one.example did not disappear after the cooldown"
+listed fixture-one.example resolver-blocked-names.txt && fail "fixture-one.example stayed in the merged file"
 
 echo "2. scheduled block (waits for the next two minute ticks)"
 appears scheduled-block.example block-domains.txt 75 || fail "scheduled-block.example did not appear when its segment started"
