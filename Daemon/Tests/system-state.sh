@@ -6,8 +6,8 @@
 # restore undoes exactly that: it empties the anchor, loads the saved filter rules back (-R) and releases
 # those tokens (-X). It never loads NAT, tables, options or pf.conf. The snapshot it then compares covers
 # everything a load could have touched: filter, NAT and dummynet rules, every anchor with its rules, NAT
-# rules and tables, table contents, options (timeouts, limits, skipped interfaces, debug level) and
-# whether pf is on.
+# rules, dummynet rules and tables, table contents, options (timeouts, limits, skipped interfaces, debug
+# level, the log interface without its counters) and whether pf is on.
 
 # pf_snapshot DIR: pf's state as pfctl shows it, into DIR/pf-*.txt. Fails when any of it can't be read.
 pf_snapshot() {
@@ -25,6 +25,7 @@ pf_snapshot() {
       echo "== anchor $a"
       pfctl -a "$a" -s rules 2>/dev/null || return 1
       pfctl -a "$a" -s nat 2>/dev/null || return 1
+      pfctl -a "$a" -s dummynet 2>/dev/null || return 1
       pf_tables "$a" || return 1
     } >>"$dir/pf-anchors.txt" || return 1
   done <<<"$anchors"
@@ -36,6 +37,8 @@ pf_snapshot() {
     # Only the skip flags: interfaces coming and going (VPNs, bridges) are not pf's state.
     grep 'skip' <<<"$ifaces" || true
     grep -o 'Debug: [A-Za-z]*' <<<"$info" || true
+    # The configured loginterface names itself in the stats header; its counters keep changing.
+    grep -o 'Interface Stats for [^[:space:]]*' <<<"$info" || true
   } >"$dir/pf-options.txt" || return 1
   if grep -q 'Status: Enabled' <<<"$info"; then on=1
   elif grep -q 'Status: Disabled' <<<"$info"; then on=0
@@ -67,7 +70,8 @@ pf_save() {
 }
 
 # pf_restore DIR ANCHOR TOKENS: empties ANCHOR (its rules and tables, nothing global), loads the saved
-# filter rules back, releases the enable references listed in the file TOKENS (if it exists), then
+# filter rules back, releases the enable references listed in the file TOKENS (if it exists; the token is
+# each line's first field), then
 # compares pf with the saved snapshot. Prints every problem and fails if there is one.
 pf_restore() {
   local dir=$1 anchor=$2 tokens=$3 problems="" after token part
@@ -75,7 +79,7 @@ pf_restore() {
   pfctl -q -a "$anchor" -F Tables 2>/dev/null || problems+="emptying the anchor $anchor's tables failed"$'\n'
   pfctl -q -m -R -f "$dir/pf-rules.conf" 2>/dev/null || problems+="loading the saved filter rules failed"$'\n'
   if [[ -f "$tokens" ]]; then
-    while IFS= read -r token; do
+    while read -r token _; do
       [[ -n "$token" ]] || continue
       pfctl -X "$token" >/dev/null 2>&1 || problems+="releasing the pf enable reference $token failed"$'\n'
     done <"$tokens"

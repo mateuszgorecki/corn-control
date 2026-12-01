@@ -31,8 +31,8 @@ public struct ResolverPaths: Hashable, Sendable {
     public var resolverCache: URL
     /// The filters the resolver enforces while a loosening change waits out its cooldown.
     public var cooldownState: URL
-    /// The tokens of the pf enable references the daemon took (`pfctl -E`), one per line, so a later
-    /// daemon can release them (`pfctl -X`) when the resolver goes.
+    /// The pf enable references the daemon took (`pfctl -E`), one per line (`PFEnableReferences`), so
+    /// a later daemon can release them (`pfctl -X`) when the resolver goes.
     public var pfTokens: URL
 
     public init(store: URL, names: ResolverNames = .production) {
