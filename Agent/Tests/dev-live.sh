@@ -10,9 +10,9 @@
 # one is printed). LIVE_BROWSERS="safari firefox" limits the run to some of them.
 # What a browser shows is read through Accessibility by Agent/Tests/browser-front.swift, so the process
 # running this check needs the Accessibility permission too. Every tab the check opens carries a
-# fragment unique to the run (#cornlive…), and only a front tab carrying it is ever closed: by the
-# check itself, and by the EXIT trap when an assertion fails (tabs that were open before are never
-# touched).
+# fragment unique to the run (#cornlive…), and only tabs carrying it are ever closed: by the check
+# itself, and by the EXIT trap when an assertion fails, which visits every tab of that browser's front
+# window to find them (tabs that were open before are never closed).
 # Needs Accessibility for CornControlAgent and the Automation grants "CornControlAgent -> Safari" and
 # "-> Google Chrome"; without them the agent closes the browser (tier 4) and its checks fail. Needs a
 # real Short (YouTube sends other IDs from /shorts/ to /watch at once; set SHORT_ID to another one if
@@ -45,8 +45,7 @@ cleanup() {
   pkill -f "$agent/Contents/MacOS/CornControlAgent" 2>/dev/null || true
   if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   if [[ -n "$owned" && -x "$work/browser-front" ]]; then
-    if "$work/browser-front" ${owned% *} close-if "${owned#* }" >/dev/null; then echo "cleanup: closed the test tab (${owned#* })" >&2
-    else echo "cleanup: the front tab of ${owned% *} is not the test tab (${owned#* }), left it" >&2; fi
+    echo "cleanup: ${owned% *}: $("$work/browser-front" ${owned% *} close-marked "$mark") of this run" >&2
   fi
   pkill -x Calculator 2>/dev/null || true
   # Keep the work dir only when the screenshots live in it.
@@ -123,7 +122,7 @@ check_short() {
   for _ in $(seq 30); do grep -qE "$pattern" "$store/agent.log" && break; sleep 0.1; done
   grep -E "$pattern" "$store/agent.log" || fail "$name: the block page was not reached via $tier"
   sleep 1
-  shoot "$app" "$out/$name-${tier// /}-shorts-blocked.png"
+  shoot "$app" "$out/$name-${tier// /}-blocked.png"
   front "$bundle" close-if "$tag" >/dev/null || fail "$name: could not close the block page tab"
   owned=""
 }

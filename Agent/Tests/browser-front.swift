@@ -7,6 +7,9 @@
 //   browser-front BUNDLE tabs            prints how many tabs the focused window has
 //   browser-front BUNDLE close-if TEXT   ⌘W to the browser when that URL contains TEXT; waits until
 //                                        the window has one tab less
+//   browser-front BUNDLE close-marked TEXT  selects each tab of the focused window in turn and closes
+//                                        those whose URL or address bar contains TEXT, wherever they
+//                                        are; then selects the tab that was selected before again
 //   browser-front BUNDLE dump [DEPTH]    prints the focused window's Accessibility tree (roles, titles,
 //                                        values, URLs), for finding out how a browser lays it out
 import AppKit
@@ -71,6 +74,29 @@ func tabCount(_ app: AXUIElement) -> Int {
     return count
 }
 
+func tabButtons(_ app: AXUIElement) -> [AXUIElement] {
+    var tabs: [AXUIElement] = []
+    walk(app) { e, role, _ in
+        if role == "AXRadioButton" || (value(e, kAXSubroleAttribute) as? String) == "AXTabButton" { tabs.append(e) }
+        return false
+    }
+    return tabs
+}
+
+/// ⌘W to the browser; true once the focused window has one tab less (or, for its last tab, shows
+/// something else than `before`).
+func closeFront(_ app: AXUIElement, pid: pid_t, before: String) -> Bool {
+    let tabs = tabCount(app)
+    for down in [true, false] {
+        let e = CGEvent(keyboardEventSource: nil, virtualKey: 0x0D, keyDown: down)!
+        e.flags = .maskCommand
+        e.postToPid(pid)
+    }
+    func closed() -> Bool { tabs > 1 ? tabCount(app) < tabs : frontURL(app) != before }
+    for _ in 0 ..< 20 where !closed() { usleep(100_000) }
+    return closed()
+}
+
 func dump(_ e: AXUIElement, depth: Int, max: Int) {
     let role = value(e, kAXRoleAttribute) as? String ?? "?"
     var line = String(repeating: "  ", count: depth) + role
@@ -91,7 +117,7 @@ guard AXIsProcessTrusted() else {
 }
 let args = CommandLine.arguments
 guard args.count > 2 else {
-    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | dump [DEPTH]\n".utf8))
+    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | close-marked TEXT | dump [DEPTH]\n".utf8))
     exit(64)
 }
 guard let browser = NSRunningApplication.runningApplications(withBundleIdentifier: args[1]).first else { exit(1) }
@@ -109,19 +135,32 @@ case "tabs":
 case "close-if" where args.count > 3:
     let before = frontURL(app)
     guard before.contains(args[3]) else { print("front tab is not \(args[3]): \(before)"); exit(1) }
-    let tabs = tabCount(app)
-    for down in [true, false] {
-        let e = CGEvent(keyboardEventSource: nil, virtualKey: 0x0D, keyDown: down)!
-        e.flags = .maskCommand
-        e.postToPid(browser.processIdentifier)
+    if !closeFront(app, pid: browser.processIdentifier, before: before) { print("tab not closed"); exit(1) }
+case "close-marked" where args.count > 3:
+    // Chromium takes ⌘W only while it is the active app.
+    browser.activate()
+    usleep(300_000)
+    let selected = tabButtons(app).first { (value($0, kAXValueAttribute) as? NSNumber)?.intValue == 1 }
+    var i = 0
+    var closed = 0
+    for _ in 0 ..< 200 {
+        let tabs = tabButtons(app)
+        guard i < tabs.count else { break }
+        AXUIElementPerformAction(tabs[i], kAXPressAction as CFString)
+        usleep(300_000)
+        let shown = frontURL(app)
+        if (shown + " " + barText(app)).contains(args[3]), closeFront(app, pid: browser.processIdentifier, before: shown) {
+            closed += 1
+        } else {
+            i += 1
+        }
     }
-    func closed() -> Bool { tabs > 1 ? tabCount(app) < tabs : frontURL(app) != before }
-    for _ in 0 ..< 20 where !closed() { usleep(100_000) }
-    if !closed() { print("tab not closed"); exit(1) }
+    if let selected { AXUIElementPerformAction(selected, kAXPressAction as CFString) }
+    print("closed \(closed) tab\(closed == 1 ? "" : "s")")
 case "dump":
     guard let w = value(app, kAXFocusedWindowAttribute) else { print("no focused window"); exit(1) }
     dump(w as! AXUIElement, depth: 0, max: args.count > 3 ? Int(args[3]) ?? 12 : 12)
 default:
-    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | dump [DEPTH]\n".utf8))
+    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | close-marked TEXT | dump [DEPTH]\n".utf8))
     exit(64)
 }
