@@ -8,11 +8,15 @@ public struct DaemonController: Sendable {
     /// When the agent last reported usage (kept in memory only). `nil` means never: allowances count as
     /// used up until the first report. The daemon starts with its start time, a grace period for the agent.
     public private(set) var lastUsageReport: Date?
+    /// Up to when reported use has been accounted for: the cap of the next report starts here. Moves with
+    /// the ledger, so a report whose save fails leaves it where it was (unlike the heartbeat above).
+    private var meteredUntil: Date?
 
     public init(state: DaemonState = DaemonState(), engine: LockEngine = LockEngine(), lastUsageReport: Date? = nil) {
         self.state = state
         self.engine = engine
         self.lastUsageReport = lastUsageReport
+        meteredUntil = lastUsageReport
     }
 
     public var clock: WeekClock { engine.clock }
@@ -54,8 +58,9 @@ public struct DaemonController: Sendable {
     /// Adds the agent's report to the ledger (capped by the wall-clock time since the previous report)
     /// and marks the agent alive. A clock that went back caps the report to nothing.
     mutating func record(_ report: UsageReport, at now: Date) {
-        let cap = lastUsageReport.map { now.timeIntervalSince($0) } ?? 0
+        let cap = meteredUntil.map { now.timeIntervalSince($0) } ?? 0
         lastUsageReport = now
+        meteredUntil = now
         _ = state.usage.record(report, cap: cap, policy: policy(at: now))
     }
 
@@ -95,18 +100,21 @@ public struct DaemonController: Sendable {
         return handle(request, at: now, rng: &rng)
     }
 
-    /// Applies one request and hands a changed state to `persist`. If `persist` throws, the state is
-    /// rolled back, so memory keeps matching what was last saved. `changed` tells whether it was saved.
+    /// Applies one request and hands a changed state to `persist`. If `persist` throws, the state (and the
+    /// metering watermark) is rolled back, so memory keeps matching what was last saved and the agent's
+    /// retried report is capped from the last saved one. `changed` tells whether it was saved.
     public mutating func handle<R: RandomNumberGenerator>(
         _ request: DaemonRequest, at now: Date, rng: inout R, persist: (DaemonState) throws -> Void
     ) -> (reply: DaemonReply, changed: Bool) {
         let before = state
+        let metered = meteredUntil
         let reply = handle(request, at: now, rng: &rng)
         guard state != before else { return (reply, false) }
         do {
             try persist(state)
         } catch {
             state = before
+            meteredUntil = metered
             return (.failed("the daemon could not save the change: \(error)"), false)
         }
         return (reply, true)

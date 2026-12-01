@@ -63,8 +63,9 @@ extension UsageLedger {
     }
 
     /// Keeps consumption across an edit: when a block's period running at `now` gets a new key (a split
-    /// segment, another reset kind, a mode change), the new period starts with the most used in the periods
-    /// the edit left behind. An edit never hands out fresh allowance for the period in progress.
+    /// segment, another reset kind, a mode change), the new period starts with the most used in any period
+    /// of the block that ran before the edit, also one another segment keeps. An edit never hands out fresh
+    /// allowance for the period in progress.
     public mutating func carryOver(from old: Configuration, to new: Configuration, at now: Date, clock: WeekClock) {
         let oldBlocks = [UUID: Block](old.blocks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         for block in new.blocks {
@@ -74,7 +75,7 @@ extension UsageLedger {
             var oldActive = Set<AllowancePeriod>(), newActive = Set<AllowancePeriod>()
             if let (p, _) = before.allowancePeriod(at: now, clock: clock) { oldActive.insert(p) }
             if let (p, _) = block.allowancePeriod(at: now, clock: clock) { newActive.insert(p) }
-            let sources = oldRunning.subtracting(newRunning).union(oldActive.subtracting(newActive))
+            let sources = oldRunning.union(oldActive)
             let targets = newRunning.subtracting(oldRunning).union(newActive.subtracting(oldActive))
             let used = sources.map { self[$0] ?? 0 }.max() ?? 0
             guard used > 0 else { continue }
@@ -115,14 +116,21 @@ public struct UsageMeter: Sendable {
     public init() {}
 
     /// Counts `elapsed` seconds (at most `Metering.maxTick`) for the blocks that catch what is in front.
-    /// Returns the blocks that were counted.
+    /// `tabUnreadable` means the frontmost app is a browser whose active tab couldn't be read: then every
+    /// block counting an allowance with web rules is counted (fail closed), so denying the agent access to
+    /// the browser never stops the allowance from running out. Returns the blocks that were counted.
     @discardableResult
-    public mutating func tick(elapsed: TimeInterval, idle: TimeInterval, app: AppIdentity?, url: String?, policy: EffectivePolicy) -> Set<UUID> {
+    public mutating func tick(elapsed: TimeInterval, idle: TimeInterval, app: AppIdentity?, url: String?,
+                              tabUnreadable: Bool = false, policy: EffectivePolicy) -> Set<UUID> {
         guard elapsed > 0, idle < Metering.idleLimit else { return [] }
         let seconds = min(elapsed, Metering.maxTick)
         var hit: Set<UUID> = []
         for a in app.map(policy.blocks(catching:)) ?? [] where !a.isBlocking { hit.insert(a.block.id) }
-        for a in url.map(policy.blocks(catching:)) ?? [] where !a.isBlocking { hit.insert(a.block.id) }
+        if tabUnreadable {
+            for a in policy.active where !a.isBlocking && a.block.web.contains(where: \.isWebRule) { hit.insert(a.block.id) }
+        } else {
+            for a in url.map(policy.blocks(catching:)) ?? [] where !a.isBlocking { hit.insert(a.block.id) }
+        }
         for id in hit { pending[id, default: 0] += seconds }
         return hit
     }

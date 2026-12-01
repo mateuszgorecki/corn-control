@@ -236,7 +236,64 @@ import Testing
         #expect(c3.state.usage == [period: 120])
     }
 
+    /// A reset edit the classifier allows (per day → per week for the evening, while no segment is active)
+    /// must not replenish an allowance used up in the morning, even though the morning segment keeps the
+    /// daily key the use is stored under.
+    @Test func resetEditKeepsUseStoredUnderAKeyAnotherSegmentKeeps() throws {
+        let perDay = Break.allowance(minutes: 5, reset: .day)
+        let locked = Block(name: "Video", mode: .scheduled, web: ["video.example"],
+                           segments: [Segment(day: 1, startMinute: 9 * 60, endMinute: 10 * 60, breakRule: perDay),
+                                      Segment(day: 1, startMinute: 17 * 60, endMinute: 23 * 60, breakRule: perDay)],
+                           lock: .delay(minutes: 60))
+        let morning = local(2026, 12, 1, 9, 30), noon = local(2026, 12, 1, 12, 0), evening = local(2026, 12, 1, 18, 0)
+        let day = try #require(locked.allowancePeriod(at: morning, clock: warsaw)).period
+        var weekly = locked
+        weekly.segments[1].breakRule = .allowance(minutes: 5, reset: .week)
+        #expect(ChangeClassifier.isTightening(from: locked, to: weekly))
+
+        var c = controller([locked], usage: [day: 300], reported: noon)
+        #expect(c.handle(.saveBlock(weekly), at: noon) == .done("saved Video"))
+        _ = c.handle(report([:], at: evening), at: evening)
+        #expect(c.status(at: evening).blocks[0].activity == .allowanceUsedUp)
+        #expect(c.policy(at: evening).isBlocked(url: "https://video.example/"))
+    }
+
+    /// A report whose save fails is rolled back with the cap's watermark, so the agent's retry (the same
+    /// seconds plus new ones) is capped from the last saved report and nothing is lost.
+    @Test func failedSaveKeepsTheCapWatermark() {
+        let video = evening()
+        let period = AllowancePeriod(blockID: video.id, reset: .segment, start: local(2026, 12, 1, 17, 0))
+        var c = controller([video], reported: t0)
+        var rng = SystemRandomNumberGenerator()
+        struct DiskFull: Error {}
+        let failed = c.handle(report([video.id: 5], at: t0 + 5), at: t0 + 5, rng: &rng) { _ in throw DiskFull() }
+        guard case .failed = failed.reply else { Issue.record("a failed save is reported to the agent"); return }
+        #expect(c.state.usage.isEmpty && c.lastUsageReport == t0 + 5)  // the agent still counts as alive
+        let retried = c.handle(report([video.id: 10], at: t0 + 10), at: t0 + 10, rng: &rng) { _ in }
+        #expect(retried.changed)
+        #expect(c.state.usage[period] == 10)
+    }
+
     // MARK: Agent meter
+
+    /// A frontmost browser whose tab can't be read counts against every web allowance (fail closed), so
+    /// denying the agent access to the browser can't keep an allowance from running out.
+    @Test func unreadableBrowserTabCountsAgainstEveryWebAllowance() {
+        let news = Block(name: "News", web: ["news.example/feed"], continuousBreak: .allowance(minutes: 10, reset: .day))
+        let video = Block(name: "Video", web: ["video.example"], continuousBreak: .allowance(minutes: 10, reset: .day))
+        let calc = Block(name: "Calc", apps: [.bundle(id: "com.example.calc", path: "")], continuousBreak: .allowance(minutes: 10, reset: .day))
+        let hard = Block(name: "Hard", web: ["hard.example"])
+        let policy = EffectivePolicy(configuration: Configuration(blocks: [news, video, calc, hard]), at: t0, clock: warsaw)
+        let browser = AppIdentity(bundleID: "com.example.browser", path: "/Applications/Browser.app")
+        var meter = UsageMeter()
+        #expect(meter.tick(elapsed: 1, idle: 0, app: browser, url: nil, tabUnreadable: true, policy: policy) == [news.id, video.id])
+        // A tab read as showing nothing (or an unrelated page) counts nothing.
+        #expect(meter.tick(elapsed: 1, idle: 0, app: browser, url: nil, policy: policy).isEmpty)
+        #expect(meter.tick(elapsed: 1, idle: 0, app: browser, url: "https://other.example/", policy: policy).isEmpty)
+        // Idle still counts nothing.
+        #expect(meter.tick(elapsed: 1, idle: 200, app: browser, url: nil, tabUnreadable: true, policy: policy).isEmpty)
+        #expect(meter.pending == [news.id: 1, video.id: 1])
+    }
 
     @Test func meterCountsWhatIsInFrontWhileTheUserIsActive() {
         let news = Block(name: "News", web: ["news.example"], continuousBreak: .allowance(minutes: 10, reset: .day))

@@ -14,6 +14,8 @@ struct ScanResult: Sendable {
     var acceptedPage: Int?
     /// The URL the front tab of the front window showed when it was read (for metering).
     var frontURL: String?
+    /// Whether the front tab was read at all (`frontURL` is `nil` for an empty tab too).
+    var frontRead = false
 }
 
 /// Tier 1 for one running browser process. Apple Events go to its PID (never to a bundle ID, so a second
@@ -56,11 +58,15 @@ final class BrowserSession: @unchecked Sendable {
                         tabs.append(EventTab(events: events, specifier: events.tab(t + 1, ofWindow: w + 1)))
                     }
                 }
-                result.frontURL = try? EventTab(events: events, specifier: events.visibleTab()).url()
+                if let front = try? EventTab(events: events, specifier: events.visibleTab()).url() {
+                    result.frontURL = front
+                    result.frontRead = true
+                }
             } else {
                 let front = EventTab(events: events, specifier: events.visibleTab())
                 let url = try front.url()
                 result.frontURL = url
+                result.frontRead = true
                 if let url, redirector.block(for: url) != nil { tabs.append(front) }
             }
             var first = firstPage
@@ -84,8 +90,10 @@ final class BrowserSession: @unchecked Sendable {
             case let .gone(why): return ScanResult(outcome: nil, detail: why)
             }
         } catch {
-            // Anything else (no window, a tab closed meanwhile) means the browser answered.
+            // Anything else (no window, a tab closed meanwhile) means the browser answered: no page in front.
             result.detail = "\(error)"
+            result.frontURL = nil
+            result.frontRead = true
         }
         return result
     }

@@ -45,8 +45,9 @@ final class PolicyFeed: @unchecked Sendable {
     }
 
     /// Counts one meter tick (see `UsageMeter.tick`); returns the blocks counted.
-    func meter(elapsed: TimeInterval, idle: TimeInterval, app: AppIdentity?, url: String?, policy: EffectivePolicy) -> Set<UUID> {
-        lock.withLock { meter.tick(elapsed: elapsed, idle: idle, app: app, url: url, policy: policy) }
+    func meter(elapsed: TimeInterval, idle: TimeInterval, app: AppIdentity?, url: String?, tabUnreadable: Bool,
+               policy: EffectivePolicy) -> Set<UUID> {
+        lock.withLock { meter.tick(elapsed: elapsed, idle: idle, app: app, url: url, tabUnreadable: tabUnreadable, policy: policy) }
     }
 
     private func fetch() {
@@ -71,8 +72,8 @@ final class PolicyFeed: @unchecked Sendable {
             guard case let .snapshot(s) = try client.send(.reportUsage(UsageReport(seconds: seconds, at: Date()))) else {
                 throw UnexpectedReply()
             }
-            lock.withLock { inFlight = [:] }
-            update(s)
+            // One lock section: no tick may see the seconds gone from `inFlight` but not yet in the ledger.
+            update(s) { inFlight = [:] }
             if reportsFailing { AgentLog.say("usage reports reach the daemon again") }
             reportsFailing = false
         } catch {
@@ -85,8 +86,10 @@ final class PolicyFeed: @unchecked Sendable {
         }
     }
 
-    private func update(_ s: DaemonState) {
+    /// Takes the daemon's state; `alongside` runs in the same lock section.
+    private func update(_ s: DaemonState, alongside: () -> Void = {}) {
         let changed = lock.withLock { () -> Bool in
+            alongside()
             defer { state = s }
             return state?.configuration != s.configuration || state?.locks != s.locks
         }

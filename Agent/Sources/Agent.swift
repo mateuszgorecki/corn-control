@@ -113,15 +113,21 @@ final class Agent {
         let idle = assumeActive ? 0 : anyInput.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) } ?? 0
         var app: AppIdentity?
         var url: String?
+        var unreadable = false
         if let front = NSWorkspace.shared.frontmostApplication, let bundle = front.bundleURL {
             app = AppIdentity(bundleID: front.bundleIdentifier, path: bundle.path, executablePath: front.executableURL?.path)
-            if let b = browsers[front.processIdentifier], now.timeIntervalSince(b.frontURLRead) <= frontURLMaxAge { url = b.frontURL }
+            if let b = browsers[front.processIdentifier] {
+                // A browser whose front tab wasn't read lately (no tier reads it, or reads failed) counts
+                // against every web allowance: fail closed.
+                if now.timeIntervalSince(b.frontURLRead) <= frontURLMaxAge { url = b.frontURL } else { unreadable = true }
+            }
         }
-        let counted = feed.meter(elapsed: elapsed, idle: idle, app: app, url: url, policy: policy)
+        let counted = feed.meter(elapsed: elapsed, idle: idle, app: app, url: url, tabUnreadable: unreadable, policy: policy)
         guard counted != counting else { return }
         counting = counted
         let names = policy.active.filter { counted.contains($0.block.id) }.map(\.block.name)
-        AgentLog.say(names.isEmpty ? "counting no allowance" : "counting allowance of \(names.joined(separator: ", "))")
+        let why = unreadable ? " (front browser tab unreadable)" : ""
+        AgentLog.say(names.isEmpty ? "counting no allowance" : "counting allowance of \(names.joined(separator: ", "))\(why)")
     }
 
     // MARK: Apps and unreadable browsers
@@ -215,7 +221,7 @@ final class Agent {
     private func finished(pid: pid_t, tier: Tier, _ result: ScanResult) {
         guard var b = browsers[pid] else { return }
         b.scanning = false
-        if result.outcome == .answered {
+        if result.frontRead {
             b.frontURL = result.frontURL
             b.frontURLRead = Date()
         }
