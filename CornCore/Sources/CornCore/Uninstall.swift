@@ -68,7 +68,7 @@ public enum Uninstall {
             guard fm.fileExists(atPath: item.path, isDirectory: &isDirectory) else { continue }
             if let flags {
                 let files = isDirectory.boolValue
-                    ? (fm.enumerator(at: item, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []) : [item]
+                    ? (fm.subpaths(atPath: item.path) ?? []).map { item.appendingPathComponent($0) } : [item]
                 for f in files { try flags.setImmutable(f, false) }
             }
             try fm.removeItem(at: item)

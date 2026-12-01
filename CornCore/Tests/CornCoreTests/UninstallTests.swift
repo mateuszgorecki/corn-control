@@ -164,4 +164,49 @@ import Testing
         let waiting = StatusReport(at: t0, blocks: [], uninstall: .waiting(until: t0))
         #expect(try JSONDecoder().decode(StatusReport.self, from: JSONEncoder().encode(waiting)) == waiting)
     }
+
+    @Test func theResolverCountsAsDownOnlyWhenServicePfAndItsReferencesAreGone() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-control-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.answers = true
+        system.pfOn = false
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        #expect(g.isDown)
+        g.reconcile(settings: Filter.protection.resolver, at: t0)
+        #expect(!g.isDown)
+        // A pf reference that can't be released keeps it up, though the service and the anchor went.
+        system.releaseFails = true
+        g.reconcile(settings: nil, at: t0)
+        #expect(!system.loaded && !system.anchor)
+        #expect(!g.isDown)
+        system.releaseFails = false
+        g.reconcile(settings: nil, at: t0)
+        #expect(g.isDown)
+        #expect(ResolverGuard(paths: ResolverPaths(store: dir), system: nil).isDown)
+    }
+
+    @Test func theStoreKeepsOnlyTheTombstoneAndTheClock() throws {
+        let fm = FileManager.default
+        let store = fm.temporaryDirectory.appendingPathComponent("corn-control-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: store) }
+        let paths = ResolverPaths(store: store)
+        for dir in [paths.directory, paths.binary.deletingLastPathComponent(), store.appendingPathComponent("lists"),
+                    PolicyPaths(store: store).originals] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        for file in [paths.config, paths.binary, paths.cooldownState, store.appendingPathComponent("lists/a.txt"),
+                     PolicyPaths(store: store).original("org.example"), store.appendingPathComponent("state.json"),
+                     store.appendingPathComponent("clock.json")] {
+            try Data("x".utf8).write(to: file)
+        }
+        let flags = FakeFlags()
+        try flags.setImmutable(paths.config, true)
+        try flags.setImmutable(paths.binary, true)
+        try Uninstall.remove(Uninstall.storeItems(store, resolver: paths), flags: flags)
+        #expect(flags.immutable.isEmpty)
+        #expect(try fm.contentsOfDirectory(atPath: store.path).sorted() == ["clock.json", "state.json"])
+        // Running it again finds nothing to remove.
+        try Uninstall.remove(Uninstall.storeItems(store, resolver: paths), flags: flags)
+    }
 }

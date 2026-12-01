@@ -126,7 +126,34 @@ Stage 0 is in place: the shared `CornCore` package (data model, rule matching, w
 2. The app registers its two background services: the root daemon `corn-controld` (the single source of truth for blocks and locks) and the user agent that watches browsers and apps. macOS asks you to allow them: open **System Settings → General → Login Items & Extensions** (the app's **Open Login Items…** button goes there) and turn corn-control on under "Allow in the Background".
 3. Back in the app, each service shows `running`. Until then the window says which one is still waiting for approval.
 
-There is no uninstall button on purpose: removing the daemon would bypass the locks.
+### Uninstall
+
+Choose **Uninstall…** in the app's toolbar (or run `cornctl uninstall`). The daemon decides, the same way it decides every change:
+
+- While a block is active under a closed lock, uninstalling is not possible. The sheet says which block stands in the way; uninstall once it ends or after unlocking it.
+- Otherwise it starts right away. Protection goes the way it goes when it is switched off: after its 30-minute cooldown, which a restart doesn't shorten. Until then you can cancel (**Cancel Uninstalling**, or `cornctl uninstall --cancel`) and everything stays as it was.
+- Then the daemon stops enforcing blocks, takes down the resolver, pf, the DNS settings and the browser policies, removes its files and leaves a tombstone, so it sets nothing up again. Only then does the app unregister the daemon and the agent (if the app isn't running, the next time you open it). Move `CornControl.app` to the Trash afterwards.
+
+What stays: the tombstone and the daemon's clock in `/Library/Application Support/corn-control`, pf switched on if it was on before, the agent's notices and logs in your Library, and the Automation and Accessibility permissions (remove them in **System Settings → Privacy & Security**). To use corn-control again, open the app and choose **Uninstall… → Set Up Again**.
+
+If the app goes to the Trash without uninstalling, the daemon's files stay locked on disk and its resolver keeps running until the next restart. After that restart no name resolves, because DNS still points at 127.0.0.1. To recover:
+
+1. In **System Settings → Network**, open each network service, then **Details… → DNS**, and remove `127.0.0.1`. Or in Terminal:
+
+   ```bash
+   networksetup -listallnetworkservices | tail -n +2 | sed 's/^\*//' |
+     while IFS= read -r s; do sudo networksetup -setdnsservers "$s" empty; done
+   ```
+
+2. Remove corn-control in **System Settings → General → Login Items & Extensions**.
+3. Remove the daemon's files and the browser policies it wrote. First copy any `.plist.orig` from `/Library/Application Support/corn-control/policies/originals` back into `/Library/Managed Preferences` (without the `.orig`):
+
+   ```bash
+   sudo chflags -R nouchg "/Library/Application Support/corn-control"
+   sudo rm -rf "/Library/Application Support/corn-control"
+   ```
+
+   The browser policy files the daemon wrote in `/Library/Managed Preferences` are locked too: unlock each one with `sudo chflags nouchg FILE` before you delete it.
 
 ### Build a release
 
