@@ -227,7 +227,7 @@ final class ResolverService: @unchecked Sendable {
             resolverGuard.reconcile(settings: nil, at: now())
             policyGuard?.reconcile(protection: false)
             let removed: Bool
-            if resolverGuard.isDown && policyGuard.map({ $0.state == .off }) ?? true {
+            if resolverGuard.isDown && policiesDown {
                 do {
                     try Uninstall.remove(Uninstall.storeItems(store, resolver: paths), flags: system?.flags)
                     removed = true
@@ -257,6 +257,14 @@ final class ResolverService: @unchecked Sendable {
     }
 
     private var takingDown = false
+
+    /// The browser policies are restored, or left to the script; true without a writer (dev mode). Call on
+    /// the guard's queue.
+    private var policiesDown: Bool {
+        guard let policyGuard else { return true }
+        if case .scriptInstall = policyGuard.state { return true }
+        return policyGuard.state == .off
+    }
 
     /// Fetches due sources (every source that is on when `refreshAll`) and rewrites the files if the
     /// enforced filters, a list or the block domains changed. Uninstalled, it only takes everything down
@@ -330,10 +338,7 @@ final class ResolverService: @unchecked Sendable {
                 policyGuard.reconcile(protection: settings != nil)
                 if policyGuard.state != before { say("browser policies: \(policyGuard.state.summary)") }
             }
-            let down = settings == nil && resolverGuard.isDown && policyGuard.map {
-                if case .scriptInstall = $0.state { return true }
-                return $0.state == .off
-            } ?? true
+            let down = settings == nil && resolverGuard.isDown && policiesDown
             queue.async { [self] in
                 guardState = state
                 systemDown = down

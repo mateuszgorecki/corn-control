@@ -178,6 +178,9 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     /// Refuses or starts the migration from `corn-control-macos.sh`: imports its names and pages (step 2
     /// of `ScriptMigration`, through the lock rules), then hands the rest to the resolver's queue.
     private func migrateFromScript() -> DaemonReply {
+        if controller.state.uninstall != nil {
+            return .refused("corn-control is being uninstalled or is uninstalled; it doesn't take over from corn-control-macos.sh")
+        }
         guard let resolver, resolver.canMigrate else {
             return .refused("this daemon runs no resolver (dev mode), so it can't take over from corn-control-macos.sh")
         }

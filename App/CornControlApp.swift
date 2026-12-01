@@ -28,7 +28,8 @@ struct CornControlApp: App {
         // Unregister once the daemon is uninstalled, unless this launch registered the services again: then
         // the user decides in the uninstall sheet (unregister, or set up again).
         model.onUninstalled = { [weak services] in
-            guard let services, !services.registeredThisLaunch else { return }
+            // A failed attempt isn't repeated on every refresh; the sheet offers to try again.
+            guard let services, !services.registeredThisLaunch, services.unregisterProblems.isEmpty else { return }
             services.unregisterAfterUninstall()
         }
         _model = State(initialValue: model)
