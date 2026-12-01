@@ -33,6 +33,10 @@ final class Agent {
     private let forceTier2: Set<String>
     private let finder = BrowserFinder()
     private let terminator: Terminator
+    /// Closes System Settings and the guarded panes' extensions, forcing them after `paneGrace` seconds.
+    private let settingsTerminator: Terminator
+    private let paneTerminator: Terminator
+    private static let paneGrace: TimeInterval = 0.5
     private let ownBundleID = Bundle.main.bundleIdentifier
     private var browsers: [pid_t: Browser] = [:]
     private var timer: Timer?
@@ -69,9 +73,12 @@ final class Agent {
         self.pages = pages
         self.forceTier2 = forceTier2
         self.assumeActive = assumeActive
-        terminator = Terminator(control: WorkspaceProcesses()) { delay, work in
+        let later: (TimeInterval, @escaping @MainActor () -> Void) -> Void = { delay, work in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { work() } }
         }
+        terminator = Terminator(control: WorkspaceProcesses(), after: later)
+        settingsTerminator = Terminator(control: WorkspaceProcesses(), grace: Self.paneGrace, after: later)
+        paneTerminator = Terminator(control: SignalProcesses(), grace: Self.paneGrace, after: later)
     }
 
     func start() {
@@ -97,6 +104,7 @@ final class Agent {
         tier2Timer = Timer.scheduledTimer(withTimeInterval: tier2Interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let policy = self.feed.policy(at: self.feed.now()) else { return }
+                self.guardSettings(policy)
                 self.scanTabs(policy, tier: .accessibility)
             }
         }
@@ -187,6 +195,28 @@ final class Agent {
             }
             notify(order.message)
         }
+    }
+
+    /// Closes System Settings while it shows the Date & Time or Login Items pane and a locked block is blocking
+    /// (every `tier2Interval` seconds, so it closes within 2 s of opening).
+    private func guardSettings(_ policy: EffectivePolicy) {
+        let engine = LockEngine(clock: WeekClock.system())
+        let locks = feed.lockStates()
+        guard SettingsGuard.guardingBlock(policy: policy, locks: locks, engine: engine) != nil else { return }
+        let settings = NSRunningApplication.runningApplications(withBundleIdentifier: SettingsGuard.settingsBundleID)
+            .filter { !$0.isTerminated }.map(\.processIdentifier)
+        guard !settings.isEmpty, let order = SettingsGuard.order(processes: SessionProcesses.list(), settingsPIDs: settings,
+                                                                 policy: policy, locks: locks, engine: engine)
+        else { return }
+        var started = false
+        for pid in order.pids {
+            let closing = settings.contains(pid) ? settingsTerminator.close(pid: pid) : paneTerminator.close(pid: pid)
+            started = started || closing
+        }
+        guard started else { return }
+        AgentLog.say("closing System Settings (pids \(order.pids.map(String.init).joined(separator: ", "))): "
+            + "\(order.panes.map(\.title).joined(separator: ", ")) open while \(order.block) is locked")
+        notify(order.message)
     }
 
     /// Checks the Accessibility permission, and asks for it once when a browser needs tier 2.
