@@ -301,6 +301,8 @@ for _ in $(seq $(( cooldown + 90 ))); do ctl status | grep -q "^uninstalled at "
 ctl status | grep -q "^uninstalled at " || fail "the uninstall did not finish $((SECONDS - asked)) s after it was asked for: $(ctl status)"
 took=$((SECONDS - asked))
 (( took >= cooldown - 1 )) || fail "the uninstall finished after $took s, before the cooldown"
+# The status flips a moment before the daemon writes its last line, so wait for it.
+for _ in $(seq 50); do grep -q "uninstalled: the services can be unregistered" "$work/daemon.out" && break; sleep 0.1; done
 grep -q "uninstalled: the services can be unregistered" "$work/daemon.out" || fail "the daemon didn't log the end of the uninstall"
 echo "   uninstalled after $took s"
 
