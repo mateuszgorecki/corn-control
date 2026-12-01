@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end check of the dev daemon over XPC: import, status, lock refusal, unlock delay, restart, outage record,
+# End-to-end check of the dev daemon over XPC: import, status, lock refusal, unlock delay, restart, outage record, uninstall,
 # clock tampering.
 # Takes up to 2 min (the fixture's delay lock is 1 minute, then the next minute tick). Needs a GUI or user launchd session.
 #
@@ -43,6 +43,10 @@ grep -q "Never · no lock" <<<"$out" || fail "Never should be inactive"
 # A dev daemon runs no resolver, so it refuses to take over from the script and says why.
 if out="$(ctl migrate 2>&1)"; then fail "migrate on a dev daemon succeeded: $out"; fi
 grep -q "refused.*dev mode" <<<"$out" || fail "migrate should be refused for dev mode: $out"
+# Uninstalling is refused while Social is active under its closed lock, and the reason names it.
+if out="$(ctl uninstall 2>&1)"; then fail "uninstall under a locked active block succeeded: $out"; fi
+grep -q "refused: Social is active and locked" <<<"$out" || fail "uninstall should be refused naming Social: $out"
+ctl status | grep -q "uninstalling is not possible now: Social is active and locked" || fail "status should say why"
 
 if ctl remove-site Social social.example 2>"$work/err"; then fail "remove-site on a locked block succeeded"; fi
 grep -q "refused" "$work/err" || fail "remove-site should be refused: $(cat "$work/err")"
@@ -69,6 +73,21 @@ for _ in $(seq 130); do grep -q "lock state advanced (minute)" "$work/daemon.out
 grep -q "lock state advanced (minute)" "$work/daemon.out" || fail "the minute tick did not end the delay"
 ctl remove-site Social social.example || fail "remove-site after the delay"
 ctl status
+
+# Uninstall: Social is unlocked now and no filter is on, so it goes at once and the state becomes a tombstone
+# that survives a restart; `uninstall --cancel` sets the daemon up again.
+ctl uninstall
+for _ in $(seq 20); do ctl status | grep -q "^uninstalled at " && break; sleep 0.5; done
+ctl status | grep -q "^uninstalled at " || fail "the uninstall did not finish at once"
+[[ ! -e "$store/resolver" ]] || fail "the resolver's files should be gone after the uninstall"
+if ctl add-site Video new.example 2>"$work/err"; then fail "a change after the uninstall succeeded"; fi
+grep -q "refused: corn-control is uninstalled" "$work/err" || fail "changes should be refused: $(cat "$work/err")"
+stop
+start
+ctl status | grep -q "^uninstalled at " || fail "the tombstone did not survive a restart"
+ctl list | grep -q "^no blocks$" || fail "an uninstalled daemon should have no blocks"
+ctl uninstall --cancel | grep -q "set up again" || fail "uninstall --cancel should set the daemon up again"
+ctl import --from "$root/Daemon/Tests/blocks.json"
 
 # Clock tampering without touching the system clock: a saved clock from another boot whose wall clock ran
 # 2 h ahead of trusted time. The restarted daemon keeps that offset, so it ignores the system clock.

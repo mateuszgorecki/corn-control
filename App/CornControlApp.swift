@@ -8,8 +8,9 @@ import SwiftUI
 struct CornControlMain {
     static func main() {
         #if DEBUG
+        // The live test's cleanup only; Release builds unregister after the daemon's uninstall alone.
         if CommandLine.arguments.contains("--unregister-services") {
-            exit(MainActor.assumeIsolated { ServicesModel.unregisterAll() })
+            exit(MainActor.assumeIsolated { ServicesModel.unregisterAll().isEmpty ? 0 : 1 })
         }
         #endif
         CornControlApp.main()
@@ -17,9 +18,22 @@ struct CornControlMain {
 }
 
 struct CornControlApp: App {
-    @State private var model = DaemonModel()
+    @State private var model: DaemonModel
     /// Registers the daemon and the agent with `SMAppService`, except in dev mode.
-    @State private var services = ServicesModel(managed: DaemonModel.endpoint() == .production)
+    @State private var services: ServicesModel
+
+    init() {
+        let model = DaemonModel()
+        let services = ServicesModel(managed: DaemonModel.endpoint() == .production)
+        // Unregister once the daemon is uninstalled, unless this launch registered the services again: then
+        // the user decides in the uninstall sheet (unregister, or set up again).
+        model.onUninstalled = { [weak services] in
+            guard let services, !services.registeredThisLaunch else { return }
+            services.unregisterAfterUninstall()
+        }
+        _model = State(initialValue: model)
+        _services = State(initialValue: services)
+    }
 
     var body: some Scene {
         Window("corn-control", id: "main") {
@@ -45,6 +59,7 @@ struct MainView: View {
     let model: DaemonModel
     let services: ServicesModel
     @State private var section = Section.blocks
+    @State private var uninstalling = false
 
     enum Section: String, CaseIterable {
         case blocks = "Blocks"
@@ -56,6 +71,12 @@ struct MainView: View {
             if services.managed {
                 ServicesView(model: services)
                 Divider()
+            }
+            if let u = model.status?.uninstall, u.isUnderway {
+                Label(u.summary.prefix(1).uppercased() + u.summary.dropFirst(), systemImage: "trash")
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("uninstall.banner")
             }
             if let why = model.unreachable {
                 Label("corn-controld isn't running or can't be reached: \(why)", systemImage: "exclamationmark.triangle")
@@ -78,6 +99,22 @@ struct MainView: View {
                 .labelsHidden()
                 .accessibilityIdentifier("main.section")
             }
+            ToolbarItem(placement: .primaryAction) {
+                Button("Uninstall…") { uninstalling = true }
+                    .help(model.status?.uninstall?.summary ?? "Uninstall corn-control")
+                    .accessibilityIdentifier("main.uninstall")
+            }
+        }
+        .sheet(isPresented: $uninstalling) { UninstallSheet(model: model, services: services) }
+    }
+}
+
+extension UninstallStatus {
+    /// Asked for or done: the window says so.
+    var isUnderway: Bool {
+        switch self {
+        case .waiting, .done: true
+        case .available, .refused: false
         }
     }
 }

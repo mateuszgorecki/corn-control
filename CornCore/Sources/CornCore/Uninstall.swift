@@ -50,6 +50,30 @@ public enum Uninstall {
     public static func resolverGone(_ cooldown: ResolverCooldown, systemDown: Bool) -> Bool {
         systemDown && cooldown.pending.isEmpty && !(cooldown.enforced ?? []).contains(where: \.enabled)
     }
+
+    /// What an uninstall removes from the store once everything is down: the resolver's files and binary,
+    /// the list copies, the browser policies' copies and the cooldown. `state.json` (the tombstone) and
+    /// `clock.json` stay.
+    public static func storeItems(_ store: URL, resolver: ResolverPaths) -> [URL] {
+        [resolver.directory, resolver.binary.deletingLastPathComponent(), store.appendingPathComponent("lists", isDirectory: true),
+         PolicyPaths(store: store).directory, resolver.cooldownState]
+    }
+
+    /// Removes `items` (files or folders), clearing the immutable flag of every file in them first; a
+    /// missing item is skipped. Throws with the first item that can't be removed.
+    public static func remove(_ items: [URL], flags: (any FileFlags)?) throws {
+        let fm = FileManager.default
+        for item in items {
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: item.path, isDirectory: &isDirectory) else { continue }
+            if let flags {
+                let files = isDirectory.boolValue
+                    ? (fm.enumerator(at: item, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []) : [item]
+                for f in files { try flags.setImmutable(f, false) }
+            }
+            try fm.removeItem(at: item)
+        }
+    }
 }
 
 extension DaemonController {
@@ -110,7 +134,7 @@ extension DaemonController {
         tick(at: now)
         let before = state
         let refusal = uninstallRefusal(at: now)
-        if let refusal {
+        if refusal != nil {
             state.uninstall = nil
         } else {
             state = DaemonState(uninstall: .done(at: now))

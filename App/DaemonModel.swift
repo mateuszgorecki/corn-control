@@ -18,6 +18,8 @@ final class DaemonModel {
     var message: Message?
     /// The daemon's answer to the last change made from the filter list.
     var filterMessage: Message?
+    /// Called after each refresh while the daemon says it is uninstalled (the app unregisters the services).
+    var onUninstalled: (@MainActor () -> Void)?
 
     struct Message: Equatable {
         var text: String
@@ -66,6 +68,7 @@ final class DaemonModel {
     func refresh() async {
         if case let .status(report) = await send(.status, quiet: true) { status = report }
         if case let .snapshot(state) = await send(.snapshot, quiet: true) { configuration = state.configuration }
+        if case .done? = status?.uninstall { onUninstalled?() }
     }
 
     /// Sends one request off the main thread. A connection failure comes back as `.failed` and marks the
