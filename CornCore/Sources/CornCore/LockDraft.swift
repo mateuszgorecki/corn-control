@@ -18,6 +18,9 @@ public struct LockDraft: Hashable, Sendable {
     /// The lock the draft was read from. Kept as it is while the fields still say the same, so a lock the
     /// daemon accepted (e.g. a delay longer than the editor offers) never blocks an unrelated edit.
     private let original: Lock
+    /// The lock window the draft was read from, kept the same way: the daemon accepts windows the editor
+    /// would refuse (e.g. no days), and Protection's editor hides the window controls.
+    private let originalWindow: LockWindow?
 
     public init(_ lock: Lock, window lockWindow: LockWindow?) {
         kind = .none
@@ -27,6 +30,7 @@ public struct LockDraft: Hashable, Sendable {
         clearOnError = true
         delayMinutes = "15"
         original = lock
+        originalWindow = lockWindow
         switch lock {
         case .none:
             break
@@ -55,8 +59,8 @@ public struct LockDraft: Hashable, Sendable {
         }
     }
 
-    /// The lock and lock window; what can't be read is added to `problems`. The original lock is kept
-    /// unchecked while it is unchanged; a changed one must be in the editor's ranges.
+    /// The lock and lock window; what can't be read is added to `problems`. The original lock and window
+    /// are kept unchecked while they are unchanged; a changed one must be in the editor's ranges.
     func build(_ problems: inout [String]) -> (Lock, LockWindow?) {
         let lock: Lock
         switch kind {
@@ -68,6 +72,7 @@ public struct LockDraft: Hashable, Sendable {
         case .delay: lock = .delay(minutes: DraftField.number(delayMinutes, "delay", 1...10_080, &problems))
         }
         guard hasLockWindow else { return (lock, nil) }
+        if let originalWindow, window == LockWindowDraft(originalWindow) { return (lock, originalWindow) }
         if window.days.isEmpty { problems.append("the lock window needs at least one day") }
         let from = DraftField.time(window.from, "lock window start", &problems)
         let to = DraftField.time(window.to, "lock window end", &problems)

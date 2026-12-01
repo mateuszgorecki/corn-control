@@ -278,6 +278,18 @@ import Testing
         #expect(d.problems == ["text length must be a number from 1 to 500"])
     }
 
+    @Test func aLockWindowTheDaemonAcceptedIsKeptOnEdit() {
+        let window = LockWindow(kind: .lockedDuring, startMinute: 9 * 60, endMinute: 17 * 60, days: [])
+        var d = BlockDraft(Block(name: "Window", web: ["a.example"], lockWindow: window))
+        #expect(d.addRules("b.example").isEmpty)
+        #expect(d.problems.isEmpty)
+        #expect(d.block?.lockWindow == window)
+        d.lock.window.to = "18:00"
+        #expect(d.problems == ["the lock window needs at least one day"])
+        d.lock.window.to = "17:00"
+        #expect(d.problems.isEmpty)
+    }
+
     @Test func formProblems() {
         var d = BlockDraft()
         d.mode = .scheduled
