@@ -1,13 +1,15 @@
 import AppKit
 import CornCore
 
-/// What one scan of a browser's tabs found and did.
+/// What one scan of a browser's tabs (tier 1 or 2) found and did.
 struct ScanResult: Sendable {
     /// `nil` when the scan didn't reach the browser in a way that says anything (it quit meanwhile).
-    var outcome: Tier1Tracker.Outcome?
+    var outcome: TierTracker.Outcome?
     var detail: String?
     /// `(original, block page)` for every tab that left a blocked URL.
     var redirected: [(String, String)] = []
+    /// Blocked URLs whose tab was closed because no block page took (tier 2).
+    var closed: [String] = []
     /// The first block page this browser accepted, so later redirects start there.
     var acceptedPage: Int?
 }
@@ -64,21 +66,20 @@ final class BrowserSession: @unchecked Sendable {
                     result.redirected.append((original, target))
                     result.acceptedPage = page
                     first = page
-                case .moved:
+                case .moved, .closed:  // tier 1 never closes tabs
                     continue
                 case .refused:
                     return ScanResult(outcome: .refused, detail: "kept \(original)")
                 }
             }
-        } catch let error as EventError {
-            switch error.number {
-            case EventError.notPermitted: return ScanResult(outcome: .denied, detail: error.description)
-            case EventError.timedOut: return ScanResult(outcome: .timedOut, detail: error.description)
-            case EventError.noSuchProcess: return ScanResult(outcome: nil, detail: error.description)
-            // Anything else (no window, a tab closed meanwhile) means the browser answered.
-            default: result.detail = error.description
+        } catch let failure as TabFailure {
+            switch failure {
+            case let .denied(why): return ScanResult(outcome: .denied, detail: why)
+            case let .timedOut(why): return ScanResult(outcome: .timedOut, detail: why)
+            case let .gone(why): return ScanResult(outcome: nil, detail: why)
             }
         } catch {
+            // Anything else (no window, a tab closed meanwhile) means the browser answered.
             result.detail = "\(error)"
         }
         return result
@@ -168,10 +169,10 @@ struct Events {
         do {
             reply = try event.sendEvent(options: [.waitForReply, .canInteract], timeout: timeout)
         } catch {
-            throw EventError(number: (error as NSError).code, message: error.localizedDescription)
+            throw EventError(number: (error as NSError).code, message: error.localizedDescription).failure
         }
         if let n = reply.paramDescriptor(forKeyword: code("errn"))?.int32Value, n != 0 {
-            throw EventError(number: Int(n), message: reply.paramDescriptor(forKeyword: code("errs"))?.stringValue ?? "error \(n)")
+            throw EventError(number: Int(n), message: reply.paramDescriptor(forKeyword: code("errs"))?.stringValue ?? "error \(n)").failure
         }
         return reply.paramDescriptor(forKeyword: code("----")) ?? .null()
     }
@@ -182,6 +183,17 @@ struct EventError: Error, CustomStringConvertible {
     var message: String
 
     var description: String { "\(message) (\(number))" }
+
+    /// A `TabFailure` for errors that say the browser can't be reached (denied, timed out, gone), else
+    /// this error: the browser answered but rejected the request.
+    var failure: Error {
+        switch number {
+        case Self.notPermitted: TabFailure.denied(description)
+        case Self.timedOut: TabFailure.timedOut(description)
+        case Self.noSuchProcess: TabFailure.gone(description)
+        default: self
+        }
+    }
 
     /// errAEEventNotPermitted: the user denied Automation for this browser.
     static let notPermitted = -1743

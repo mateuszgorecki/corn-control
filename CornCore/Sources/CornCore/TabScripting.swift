@@ -32,7 +32,7 @@ public struct TabDictionary: Hashable, Sendable {
 
 /// Tier-1 capability detection from an app's scripting definition (`.sdef`).
 public enum ScriptingDictionary {
-    /// `nil` unless the dictionary has a `tab` class with a `URL` property and a window property
+    /// `nil` unless the dictionary has a `tab` class with a writable `URL` property and a window property
     /// `active tab` or `current tab`, all with four-character codes.
     public static func tabDictionary(sdef: Data) -> TabDictionary? {
         let reader = SdefReader()
@@ -40,7 +40,7 @@ public enum ScriptingDictionary {
         parser.shouldResolveExternalEntities = false
         parser.delegate = reader
         guard parser.parse() else { return nil }
-        guard let url = reader.properties["tab"]?["url"], let tabClass = reader.classCodes["tab"] else { return nil }
+        guard let url = reader.properties["tab"]?["url"], !reader.readOnly.contains("tab.url"), let tabClass = reader.classCodes["tab"] else { return nil }
         let window = reader.properties["window", default: [:]]
         let windowClass = reader.classCodes["window"] ?? "cwin"
         for access in [TabAccess.activeTab, .currentTab] {
@@ -60,6 +60,8 @@ public enum ScriptingDictionary {
 private final class SdefReader: NSObject, XMLParserDelegate {
     var properties: [String: [String: String]] = [:]
     var classCodes: [String: String] = [:]
+    /// `class.property` names declared `access="r"`.
+    var readOnly: Set<String> = []
     private var classStack: [String?] = []
 
     func parser(_ parser: XMLParser, didStartElement element: String, namespaceURI: String?, qualifiedName: String?,
@@ -75,6 +77,7 @@ private final class SdefReader: NSObject, XMLParserDelegate {
             if let cls = classStack.last ?? nil, let name = attributes["name"]?.lowercased(),
                let code = attributes["code"], code.utf8.count == 4 {
                 properties[cls, default: [:]][name] = code
+                if attributes["access"] == "r" { readOnly.insert("\(cls).\(name)") } else { readOnly.remove("\(cls).\(name)") }
             }
         default:
             break

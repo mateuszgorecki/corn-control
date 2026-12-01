@@ -139,6 +139,14 @@ import Testing
         </suite>
         """)
         #expect(ScriptingDictionary.tabAccess(sdef: noCodes) == nil)
+        // A read-only tab URL can't be set, so it is no tier 1 either.
+        let readOnly = sdef("""
+        <suite name="Example" code="exmp">
+          <class name="window" code="cwin"><property name="current tab" code="cTab" type="tab"/></class>
+          <class name="tab" code="bTab"><property name="URL" code="pURL" type="text" access="r"/></class>
+        </suite>
+        """)
+        #expect(ScriptingDictionary.tabAccess(sdef: readOnly) == nil)
     }
 }
 
@@ -213,8 +221,52 @@ import Testing
         #expect(moved.sets.isEmpty)
     }
 
-    @Test func refusalAndTimeoutsMakeTier1Unavailable() {
-        var t = Tier1Tracker()
+    /// A setter that throws is a refusal of that page, not an exit from the chain.
+    @Test func throwingSetterFallsThroughLikeARefusal() throws {
+        let r = redirector(policy)
+        let shortsURL = "https://video.example/shorts/1"
+        let block = try #require(r.block(for: shortsURL))
+
+        let noFiles = FakeTab(url: shortsURL, accepts: { _ in true }, throwsOn: { $0.hasPrefix("file:") })
+        #expect(try r.redirect(noFiles, original: shortsURL, block: block) == .redirected(to: served.url(for: shortsURL, block: "Shorts"), page: 1))
+        #expect(noFiles.sets.count == 2)
+
+        let readOnly = FakeTab(url: shortsURL, accepts: { _ in true }, throwsOn: { _ in true })
+        #expect(try r.redirect(readOnly, original: shortsURL, block: block) == .refused)
+        #expect(readOnly.sets.count == 2)
+
+        // Losing the browser altogether still ends the scan with its own failure.
+        let denied = FakeTab(url: shortsURL, accepts: { _ in true }, throwsOn: { _ in true }, error: TabFailure.denied("no"))
+        #expect(throws: TabFailure.denied("no")) { try r.redirect(denied, original: shortsURL, block: block) }
+        #expect(denied.sets.count == 1)
+    }
+
+    /// Tier 2 closes a tab that kept the blocked URL; a tab that survives that too means tier 4.
+    @Test func tier2ClosesTheTabWhenNoPageTakes() throws {
+        let r = redirector(policy)
+        let shortsURL = "https://video.example/shorts/1"
+        let block = try #require(r.block(for: shortsURL))
+
+        let taking = FakeTab(url: shortsURL, accepts: { _ in true })
+        #expect(try r.redirectOrClose(taking, original: shortsURL, block: block) == .redirected(to: page.url(for: shortsURL, block: "Shorts"), page: 0))
+        #expect(!taking.closed)
+
+        let closable = FakeTab(url: shortsURL, accepts: { _ in false }, next: "https://video.example/watch")
+        #expect(try r.redirectOrClose(closable, original: shortsURL, block: block) == .closed)
+        #expect(closable.sets.count == 2 && closable.closed)
+
+        let throwing = FakeTab(url: shortsURL, accepts: { _ in true }, throwsOn: { _ in true }, next: nil)
+        #expect(try r.redirectOrClose(throwing, original: shortsURL, block: block) == .closed)
+
+        let stubborn = FakeTab(url: shortsURL, accepts: { _ in false }, next: shortsURL)
+        #expect(try r.redirectOrClose(stubborn, original: shortsURL, block: block) == .refused)
+
+        let unclosable = FakeTab(url: shortsURL, accepts: { _ in false }, closeThrows: true)
+        #expect(try r.redirectOrClose(unclosable, original: shortsURL, block: block) == .refused)
+    }
+
+    @Test func trackerTimeoutsRefusalAndDenial() {
+        var t = TierTracker(tier: .appleEvents)
         #expect(t.firstContact)
         t.record(.timedOut)
         #expect(t.state == .pending && !t.firstContact)
@@ -227,16 +279,71 @@ import Testing
         t.record(.answered)  // unavailable is final for this process
         #expect(t.state != .working)
 
-        var refusing = Tier1Tracker(state: .working)
+        var refusing = TierTracker(tier: .appleEvents, state: .working)
         refusing.record(.refused)
         #expect(refusing.state == .unavailable("the browser refused every block page"))
-        var denied = Tier1Tracker()
+        var denied = TierTracker(tier: .accessibility)
         denied.record(.denied)
-        #expect(denied.state == .unavailable("Automation denied"))
+        #expect(denied.state == .unavailable("Accessibility denied"))
 
-        // The planner then closes it while a path rule is active.
-        let p = RunningProcess(pid: 3, name: "R", identity: AppIdentity(bundleID: "com.example.r", path: "/A/R.app"), browser: refusing.state)
+        // A few windows without an address are normal; a run of them means an unknown UI.
+        var ui = TierTracker(tier: .accessibility)
+        for _ in 1 ..< TierTracker.unreadableLimit { ui.record(.unreadable) }
+        ui.record(.answered)
+        #expect(ui.state == .working && ui.unreadable == 0)
+        for _ in 1 ... TierTracker.unreadableLimit { ui.record(.unreadable) }
+        #expect(ui.state == .unavailable("no URL in 10 focused windows in a row"))
+    }
+
+    /// Every way tier 1 fails hands the browser to tier 2, every way tier 2 fails to tier 4.
+    @Test func eachFailureKindMovesToTheNextTier() {
+        let tier1Failures: [[TierTracker.Outcome]] = [[.denied], [.refused], [.timedOut, .timedOut]]
+        for failure in tier1Failures {
+            var b = BrowserTiers(scriptable: true)
+            #expect(b.active(accessibilityTrusted: true) == .appleEvents)
+            for o in failure { b.record(o, for: .appleEvents) }
+            #expect(b.active(accessibilityTrusted: true) == .accessibility, "\(failure)")
+            #expect(b.state(accessibilityTrusted: true) == .pending)
+            // Without Accessibility the same browser goes straight to tier 4.
+            #expect(b.active(accessibilityTrusted: false) == .close)
+        }
+        let tier2Failures: [[TierTracker.Outcome]] = [[.denied], [.refused], [.timedOut, .timedOut],
+                                                     Array(repeating: .unreadable, count: TierTracker.unreadableLimit)]
+        for failure in tier2Failures {
+            var b = BrowserTiers(scriptable: false)
+            #expect(b.active(accessibilityTrusted: true) == .accessibility)
+            for o in failure { b.record(o, for: .accessibility) }
+            #expect(b.active(accessibilityTrusted: true) == .close, "\(failure)")
+            // Outcomes for a tier that isn't active anymore change nothing.
+            b.record(.answered, for: .accessibility)
+            #expect(b.active(accessibilityTrusted: true) == .close)
+        }
+    }
+
+    @Test func tierChoiceFromCapabilitiesAndPermission() {
+        // A scriptable browser stays on tier 1 whatever Accessibility says.
+        var scriptable = BrowserTiers(scriptable: true)
+        scriptable.record(.answered, for: .appleEvents)
+        #expect(scriptable.active(accessibilityTrusted: false) == .appleEvents)
+        #expect(scriptable.state(accessibilityTrusted: false) == .working)
+
+        // A browser without a tab URL starts on tier 2; without the permission it is closed while
+        // paths matter, and comes back to tier 2 once the permission is granted.
+        let plain = BrowserTiers(scriptable: false)
+        #expect(plain.active(accessibilityTrusted: true) == .accessibility)
+        #expect(plain.state(accessibilityTrusted: false)
+            == .unavailable("tier 1: no tab URL in its scripting dictionary; tier 2: Accessibility not granted"))
+        let p = RunningProcess(pid: 3, name: "R", identity: AppIdentity(bundleID: "com.example.r", path: "/A/R.app"),
+                               browser: plain.state(accessibilityTrusted: false))
         #expect(ClosePlanner.orders(for: [p], policy: policy).map(\.pid) == [3])
+        let readable = RunningProcess(pid: 3, name: "R", identity: p.identity, browser: plain.state(accessibilityTrusted: true))
+        #expect(ClosePlanner.orders(for: [readable], policy: policy).isEmpty)
+
+        var both = BrowserTiers(scriptable: true)
+        both.record(.denied, for: .appleEvents)
+        both.record(.refused, for: .accessibility)
+        #expect(both.state(accessibilityTrusted: true)
+            == .unavailable("tier 1: Automation denied; tier 2: the browser kept the blocked URL and its tab"))
     }
 
     @Test func appMatchingByBundleIDAndPath() {
@@ -269,22 +376,208 @@ import Testing
     }
 }
 
-/// A tab that keeps its URL unless `accepts` says the browser loads the new one.
-final class FakeTab: TabHandle {
+@Suite struct AddressBarTests {
+    @Test func hiddenSchemeGetsHTTPS() {
+        #expect(AddressBar.url(from: "youtube.com/shorts/abc") == "https://youtube.com/shorts/abc")
+        #expect(AddressBar.url(from: "  www.video.example  ") == "https://www.video.example")
+        #expect(AddressBar.url(from: "video.example:443/shorts?x=1") == "https://video.example:443/shorts?x=1")
+        #expect(AddressBar.url(from: "localhost:8080/a") == "https://localhost:8080/a")
+        #expect(AddressBar.url(from: "192.168.1.1/admin") == "https://192.168.1.1/admin")
+        #expect(AddressBar.url(from: "[::1]:8080/") == "https://[::1]:8080/")
+    }
+
+    @Test func schemesStay() {
+        #expect(AddressBar.url(from: "https://video.example/shorts/1") == "https://video.example/shorts/1")
+        #expect(AddressBar.url(from: "http://a.example") == "http://a.example")
+        #expect(AddressBar.url(from: "about:blank") == "about:blank")
+        #expect(AddressBar.url(from: "file:///tmp/blocked.html?url=x") == "file:///tmp/blocked.html?url=x")
+    }
+
+    @Test func searchTextAndEmptyBarAreNoURL() {
+        #expect(AddressBar.url(from: "") == nil)
+        #expect(AddressBar.url(from: "   ") == nil)
+        #expect(AddressBar.url(from: "cats") == nil)
+        #expect(AddressBar.url(from: "funny cat videos") == nil)
+        #expect(AddressBar.url(from: "what is video.example") == nil)
+        #expect(AddressBar.url(from: ".hidden") == nil)
+    }
+
+    @Test func parsedURLsMatchPathRules() {
+        let policy = EffectivePolicy(configuration: Configuration(blocks: [Block(name: "Shorts", web: ["video.example/shorts"])]), at: .now)
+        #expect(AddressBar.url(from: "video.example/shorts/abc").flatMap { policy.blockingBlock(for: $0) }?.name == "Shorts")
+        #expect(AddressBar.url(from: "video.example/watch?v=abc").flatMap { policy.blockingBlock(for: $0) } == nil)
+    }
+}
+
+@Suite struct FocusedTabReaderTests {
+    let shorts = "https://video.example/shorts/1"
+
+    @Test func webAreaURLComesFirst() {
+        var r = FocusedTabReader()
+        #expect(r.read(WindowSnapshot(window: nil)) == .none)
+        #expect(r.read(WindowSnapshot(window: 1, webArea: .url(shorts), addressBar: .init(focused: true, text: "typing"))) == .url(shorts))
+        #expect(r.read(WindowSnapshot(window: 1, webArea: .withoutURL, addressBar: .init(focused: false, text: "video.example/watch")))
+            == .url("https://video.example/watch"))
+    }
+
+    /// A web area without `AXURL` and no address bar is a UI tier 2 can't read, not "no page".
+    @Test func unreadableWebAreaIsUnknown() {
+        var r = FocusedTabReader()
+        #expect(r.read(WindowSnapshot(window: 1, webArea: .withoutURL)) == .unknown)
+        #expect(r.read(WindowSnapshot(window: 1, webArea: .withoutURL, otherWindowReadable: true)) == .unknown)
+        // A settings window next to readable browser windows is a known absence; alone it is unknown.
+        #expect(r.read(WindowSnapshot(window: 2, otherWindowReadable: true)) == .none)
+        #expect(r.read(WindowSnapshot(window: 2)) == .unknown)
+    }
+
+    @Test func addressBarText() {
+        var r = FocusedTabReader()
+        #expect(r.read(WindowSnapshot(window: 1, addressBar: .init(focused: false, text: ""))) == .none)
+        #expect(r.read(WindowSnapshot(window: 1, addressBar: .init(focused: false, text: "funny cats"))) == .none)
+        // Someone typing in the bar of a page not seen before.
+        #expect(r.read(WindowSnapshot(window: 1, title: "New Tab", addressBar: .init(focused: true, text: "video.example/sh"))) == .none)
+    }
+
+    /// A focused bar reads as the last URL seen only while the same window shows the same page.
+    @Test func focusedBarKeepsTheLastURLOfThatPage() {
+        var r = FocusedTabReader()
+        #expect(r.read(WindowSnapshot(window: 1, title: "Short", addressBar: .init(focused: false, text: "video.example/shorts/1"))) == .url(shorts))
+        #expect(r.read(WindowSnapshot(window: 1, title: "Short", addressBar: .init(focused: true, text: "file:///blocked.html"))) == .url(shorts))
+        #expect(r.read(WindowSnapshot(window: 1, title: "New Tab", addressBar: .init(focused: true, text: ""))) == .none)
+        #expect(r.read(WindowSnapshot(window: 2, title: "Short", addressBar: .init(focused: true, text: ""))) == .none)
+    }
+}
+
+/// Tier 2 over an address-bar-only browser, through the real reader.
+@Suite struct Tier2AddressBarTests {
+    let page = BlockPage(base: URL(fileURLWithPath: "/Applications/CornControl.app/Contents/Resources/blocked.html"))
+    let served = BlockPage(base: URL(string: "http://127.0.0.1:52123/blocked.html")!)
+    let shorts = "https://video.example/shorts/1"
+
+    var redirector: Redirector {
+        let policy = EffectivePolicy(configuration: Configuration(blocks: [Block(name: "Shorts", web: ["video.example/shorts"])]), at: .now)
+        return Redirector(pages: [page, served], policy: policy, emptyReadbackClears: false, settle: {})
+    }
+
+    var block: Block { Block(name: "Shorts", web: ["video.example/shorts"]) }
+
+    /// ⌘W that the browser ignores leaves the bar focused on the same page: that is no close.
+    @Test func ignoredCloseIsNoClose() throws {
+        let tab = FakeWindowTab(text: "video.example/shorts/1", loads: false, obeysClose: false)
+        #expect(try tab.url() == shorts)
+        #expect(try redirector.redirectOrClose(tab, original: shorts, block: block) == .refused)
+        #expect(tab.sets.count == 2 && tab.closes == 1)
+        // The next scan still sees the blocked page behind the focused bar.
+        #expect(try tab.url() == shorts)
+    }
+
+    @Test func closeThatTookIsAClose() throws {
+        let tab = FakeWindowTab(text: "video.example/shorts/1", loads: false, obeysClose: true)
+        #expect(try tab.url() == shorts)
+        #expect(try redirector.redirectOrClose(tab, original: shorts, block: block) == .closed)
+    }
+
+    @Test func blockPageThatLoadsIsARedirect() throws {
+        let tab = FakeWindowTab(text: "video.example/shorts/1", loads: true, obeysClose: true)
+        #expect(try tab.url() == shorts)
+        #expect(try redirector.redirectOrClose(tab, original: shorts, block: block) == .redirected(to: page.url(for: shorts, block: "Shorts"), page: 0))
+        #expect(tab.closes == 0)
+    }
+
+    /// Nothing readable right after a write (a page still loading) is not proof the tab left the URL.
+    @Test func emptyReadbackAfterAWriteIsNotCleared() throws {
+        let tab = FakeWindowTab(text: "video.example/shorts/1", loads: false, obeysClose: false, blankAfterWrite: true)
+        #expect(try tab.url() == shorts)
+        #expect(try redirector.redirect(tab, original: shorts, block: block) == .refused)
+        var tier1 = redirector
+        tier1.emptyReadbackClears = true
+        let other = FakeWindowTab(text: "video.example/shorts/1", loads: false, obeysClose: false, blankAfterWrite: true)
+        #expect(try other.url() == shorts)
+        #expect(try tier1.redirect(other, original: shorts, block: block) == .redirected(to: page.url(for: shorts, block: "Shorts"), page: 0))
+    }
+}
+
+/// One browser window as tier 2 sees it: an address bar and a web area without `AXURL`. A write
+/// focuses the bar and types into it; `loads` makes the browser go there, `obeysClose` makes ⌘W show
+/// a new tab with an empty focused bar, `blankAfterWrite` makes the bar unreadable after a write.
+final class FakeWindowTab: ClosableTab {
+    var snapshot: WindowSnapshot
+    var reader = FocusedTabReader()
+    var sets: [String] = []
+    var closes = 0
+    let loads: Bool
+    let obeysClose: Bool
+    let blankAfterWrite: Bool
+
+    init(text: String, loads: Bool, obeysClose: Bool, blankAfterWrite: Bool = false) {
+        snapshot = WindowSnapshot(window: 7, title: "Page", webArea: .withoutURL, addressBar: .init(focused: false, text: text))
+        self.loads = loads
+        self.obeysClose = obeysClose
+        self.blankAfterWrite = blankAfterWrite
+    }
+
+    func url() throws -> String? {
+        if case let .url(u) = reader.read(snapshot) { return u }
+        return nil
+    }
+
+    func setURL(_ url: String) throws {
+        sets.append(url)
+        if loads {
+            snapshot.title = "Blocked"
+            snapshot.addressBar = .init(focused: false, text: url)
+        } else if blankAfterWrite {
+            snapshot.title = "Loading"
+            snapshot.addressBar = .init(focused: true, text: url)
+        } else {
+            snapshot.addressBar = .init(focused: true, text: url)
+        }
+    }
+
+    func close() throws {
+        closes += 1
+        guard obeysClose else { return }
+        snapshot.title = "New Tab"
+        snapshot.addressBar = .init(focused: true, text: "")
+    }
+}
+
+/// A tab that keeps its URL unless `accepts` says the browser loads the new one; `throwsOn` makes the
+/// setter throw `error` instead (a browser error, or a `TabFailure`). Closing it shows `next`.
+final class FakeTab: ClosableTab {
+    struct Rejected: Error {}
+
     var current: String?
     var sets: [String] = []
+    var closed = false
     let accepts: (String) -> Bool
+    let throwsOn: (String) -> Bool
+    let error: Error
+    let next: String?
+    let closeThrows: Bool
 
-    init(url: String?, accepts: @escaping (String) -> Bool) {
+    init(url: String?, accepts: @escaping (String) -> Bool, throwsOn: @escaping (String) -> Bool = { _ in false },
+         error: Error = Rejected(), next: String? = nil, closeThrows: Bool = false) {
         current = url
         self.accepts = accepts
+        self.throwsOn = throwsOn
+        self.error = error
+        self.next = next
+        self.closeThrows = closeThrows
     }
 
     func url() throws -> String? { current }
 
     func setURL(_ url: String) throws {
         sets.append(url)
+        if throwsOn(url) { throw error }
         if accepts(url) { current = url }
+    }
+
+    func close() throws {
+        if closeThrows { throw Rejected() }
+        closed = true
+        current = next
     }
 }
 
