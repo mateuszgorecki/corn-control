@@ -33,6 +33,10 @@ public enum DaemonRequest: Codable, Hashable, Sendable {
     case requestUninstall
     /// Stops an uninstall that waits, or sets the daemon up again after one that is done.
     case cancelUninstall
+    /// Marks an app (bundle ID) as not a browser; refused while any block is locked, since it loosens them all.
+    case addNotBrowser(String)
+    /// Takes an app off the not-a-browser list (always allowed: it tightens every block).
+    case removeNotBrowser(String)
 }
 
 /// The daemon's answer.

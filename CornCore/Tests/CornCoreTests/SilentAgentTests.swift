@@ -209,14 +209,12 @@ import Testing
         more.notBrowsers = []
         #expect(c.handle(.importConfiguration(more), at: t0) == .done("imported 2 blocks"))
         // Without a locked block it is allowed.
-        var unlocked = Configuration(blocks: [open], notBrowsers: ["com.example.fox"])
+        let unlocked = Configuration(blocks: [open], notBrowsers: ["com.example.fox"])
         var free = DaemonController(state: DaemonState(configuration: Configuration(blocks: [open])),
                                     engine: LockEngine(clock: warsaw), lastUsageReport: t0)
         #expect(free.handle(.importConfiguration(unlocked), at: t0) == .done("imported 1 block"))
         #expect(free.state.configuration.notBrowsers == ["com.example.fox"])
-        // An empty entry is refused.
-        unlocked.notBrowsers = [" "]
-        #expect(unlocked.problems == ["the not-a-browser list has an empty bundle ID"])
+        // An empty entry: `NotBrowserTests.importingABlankEntryIsRefusedEndToEnd`.
     }
 
     @Test func theNotABrowserListIsOptionalOnDisk() throws {

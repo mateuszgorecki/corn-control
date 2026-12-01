@@ -10,6 +10,7 @@ final class Agent {
     /// One running browser process.
     private struct Browser {
         var name: String
+        var bundleID: String?
         /// `nil` when tier 1 isn't offered (no writable tab URL, or forced to tier 2).
         var session: BrowserSession?
         let ax: AXSession
@@ -104,6 +105,7 @@ final class Agent {
         tier2Timer = Timer.scheduledTimer(withTimeInterval: tier2Interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let policy = self.feed.policy(at: self.feed.now()) else { return }
+                self.useNotBrowsers(policy)
                 self.guardSettings(policy)
                 self.scanTabs(policy, tier: .accessibility)
             }
@@ -118,11 +120,19 @@ final class Agent {
         let now = feed.now()
         // One snapshot per tick: notices read the configuration the policy was worked out from.
         guard let policy = feed.policy(at: now) else { return }
+        useNotBrowsers(policy)
         meter(policy, at: now)
         checkPermission(at: now)
         postNotices(policy)
         enforceProcesses(policy)
         scanTabs(policy, tier: .appleEvents)
+    }
+
+    /// Applies the user's not-a-browser list from `policy`'s configuration: when it changed, the browser cache
+    /// is dropped and listed apps stop being tracked, so their tabs are no longer read or metered.
+    private func useNotBrowsers(_ policy: EffectivePolicy) {
+        guard finder.use(notBrowsers: policy.configuration.notBrowsers) else { return }
+        browsers = browsers.filter { !finder.isListed($0.value.bundleID) }
     }
 
     // MARK: Metering
@@ -162,21 +172,23 @@ final class Agent {
 
     private func enforceProcesses(_ given: EffectivePolicy? = nil) {
         guard let policy = given ?? feed.policy(at: feed.now()) else { return }
+        useNotBrowsers(policy)
         refreshTrust()
         var processes: [RunningProcess] = []
-        var alive = Set<pid_t>()
+        // Running apps classified as browsers now; a tracked one that quit or no longer is one drops out below.
+        var browsing = Set<pid_t>()
         for app in NSWorkspace.shared.runningApplications where !app.isTerminated {
             guard let url = app.bundleURL else { continue }
             let pid = app.processIdentifier
-            alive.insert(pid)
             let identity = AppIdentity(bundleID: app.bundleIdentifier, path: url.path, executablePath: app.executableURL?.path)
             var state: TierState?
             let verdict = finder.verdict(for: url, bundleID: app.bundleIdentifier)
             if verdict.isBrowser {
+                browsing.insert(pid)
                 if browsers[pid] == nil {
                     let forced = app.bundleIdentifier.map(forceTier2.contains) ?? false
                     let session = forced ? nil : verdict.tabs.map { BrowserSession(pid: pid, dictionary: $0) }
-                    browsers[pid] = Browser(name: "\(app.bundleIdentifier ?? url.path) (pid \(pid))", session: session,
+                    browsers[pid] = Browser(name: "\(app.bundleIdentifier ?? url.path) (pid \(pid))", bundleID: app.bundleIdentifier, session: session,
                                             ax: AXSession(pid: pid), tiers: BrowserTiers(scriptable: session != nil))
                 }
                 if var b = browsers[pid] {
@@ -187,7 +199,7 @@ final class Agent {
             }
             processes.append(RunningProcess(pid: pid, name: app.localizedName ?? url.lastPathComponent, identity: identity, browser: state))
         }
-        browsers = browsers.filter { alive.contains($0.key) }
+        browsers = browsers.filter { browsing.contains($0.key) }
         feed.setBrowsers(finder.browserIDs())
         for order in ClosePlanner.orders(for: processes, policy: policy, ownBundleID: ownBundleID) where terminator.close(pid: order.pid) {
             switch order.reason {

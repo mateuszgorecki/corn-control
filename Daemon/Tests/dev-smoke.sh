@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end check of the dev daemon over XPC: import, status, lock refusal, unlock delay, restart, outage record, uninstall,
-# clock tampering.
+# End-to-end check of the dev daemon over XPC: import, status, lock refusal, not-a-browser list, unlock delay, restart,
+# outage record, uninstall, clock tampering.
 # Takes up to 2 min (the fixture's delay lock is 1 minute, then the next minute tick). Needs a GUI or user launchd session.
 #
 #   Daemon/Tests/dev-smoke.sh [CORN_CONTROLD] [CORNCTL]
@@ -48,6 +48,16 @@ if out="$(ctl uninstall 2>&1)"; then fail "uninstall under a locked active block
 grep -q "refused: Social is active and locked" <<<"$out" || fail "uninstall should be refused naming Social: $out"
 ctl status | grep -q "uninstalling is not possible now: Social is active and locked" || fail "status should say why"
 
+# Marking an app as not a browser spares it from every block: refused under Social's lock. A blank entry in an
+# imported file is refused too, and neither changes the list.
+if ctl not-browsers add com.example.notes 2>"$work/err"; then fail "not-browsers add under a lock succeeded"; fi
+grep -q "refused: marking an app as not a browser loosens locked blocks: Social" "$work/err" \
+  || fail "not-browsers add should be refused naming Social: $(cat "$work/err")"
+echo '{"version": 1, "blocks": [], "notBrowsers": [" "]}' >"$work/blank.json"
+if ctl import --from "$work/blank.json" 2>"$work/err"; then fail "importing a blank not-a-browser entry succeeded"; fi
+grep -q "the not-a-browser list has an empty bundle ID" "$work/err" || fail "blank entry: $(cat "$work/err")"
+ctl not-browsers | grep -q "^no apps are marked as not a browser$" || fail "the not-a-browser list should be empty"
+
 if ctl remove-site Social social.example 2>"$work/err"; then fail "remove-site on a locked block succeeded"; fi
 grep -q "refused" "$work/err" || fail "remove-site should be refused: $(cat "$work/err")"
 ctl add-site Social more.example
@@ -72,6 +82,10 @@ echo "waiting for the 1-minute delay and the next minute tick…"
 for _ in $(seq 130); do grep -q "lock state advanced (minute)" "$work/daemon.out" && break; sleep 1; done
 grep -q "lock state advanced (minute)" "$work/daemon.out" || fail "the minute tick did not end the delay"
 ctl remove-site Social social.example || fail "remove-site after the delay"
+# Unlocked now: an app can be marked as not a browser, and taken off again.
+ctl not-browsers add com.example.notes | grep -q "marked com.example.notes as not a browser" || fail "not-browsers add after the delay"
+ctl not-browsers | grep -q "^com.example.notes$" || fail "the not-a-browser list should name com.example.notes"
+ctl not-browsers remove com.example.notes | grep -q "counts as a browser again" || fail "not-browsers remove"
 ctl status
 
 # Uninstall: Social is unlocked now and no filter is on, so it goes at once and the state becomes a tombstone

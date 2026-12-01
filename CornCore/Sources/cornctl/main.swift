@@ -22,6 +22,10 @@ let usage = """
                                    Switch a filter on (always allowed) or off (needs an unlock if it is locked).
       filters unlock FILTER [--text TEXT]
       filters refresh              Fetch the lists of the filters that are on now.
+      not-browsers                 Apps (bundle IDs) marked as not a browser: never read, metered or closed as one.
+      not-browsers add BUNDLE_ID   Mark an app as not a browser (refused while any block is locked).
+      not-browsers remove BUNDLE_ID
+                                   Take an app off the list (always allowed).
       migrate                      Take over from corn-control-macos.sh (needs the root daemon, the script
                                    unlocked, Protection and Adult on); waits until it is done.
       uninstall [--cancel]         Ask the daemon to take everything down (refused while a block is active,
@@ -242,6 +246,26 @@ func filters(_ args: inout [String], _ client: DaemonClient) throws {
     }
 }
 
+func notBrowsers(_ args: inout [String], _ client: DaemonClient) throws {
+    let sub = args.first ?? "list"
+    if !args.isEmpty { args.removeFirst() }
+    switch sub {
+    case "list":
+        try noMoreArguments(args)
+        let ids = try snapshot(client).configuration.notBrowsers
+        if ids.isEmpty { print("no apps are marked as not a browser") }
+        for id in ids { print(id) }
+    case "add":
+        let a = try positional(&args, "BUNDLE_ID")
+        printMessage(try send(.addNotBrowser(a[0]), client))
+    case "remove":
+        let a = try positional(&args, "BUNDLE_ID")
+        printMessage(try send(.removeNotBrowser(a[0]), client))
+    default:
+        throw Failure(description: "unknown not-browsers command \(sub)\n\n\(usage)")
+    }
+}
+
 func importConfiguration(_ args: inout [String], _ client: DaemonClient) throws {
     guard let path = try value(after: "--from", in: &args) else { throw Failure(description: "--from FILE is required") }
     try noMoreArguments(args)
@@ -317,6 +341,8 @@ do {
         try importConfiguration(&args, client)
     case "filters":
         try filters(&args, client)
+    case "not-browsers":
+        try notBrowsers(&args, client)
     case "migrate":
         try noMoreArguments(args)
         try migrate(client)
