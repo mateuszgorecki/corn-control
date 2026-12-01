@@ -15,12 +15,13 @@ public struct WindowSnapshot: Hashable, Sendable {
 
     /// The address bar text field.
     public struct Bar: Hashable, Sendable {
-        /// It has keyboard focus: the user (or the agent) is typing in it.
-        public var focused: Bool
+        /// It has keyboard focus: the user (or the agent) is typing in it. `nil` when `AXFocused` can't
+        /// be read, which counts as focused: the text may be typed, not loaded.
+        public var focused: Bool?
         /// Its `AXValue`; `nil` when the value is missing or not a string, which is not an empty bar.
         public var text: String?
 
-        public init(focused: Bool, text: String?) {
+        public init(focused: Bool?, text: String?) {
             self.focused = focused
             self.text = text
         }
@@ -76,15 +77,16 @@ public struct FocusedTabReader: Hashable, Sendable {
 
     public init() {}
 
-    /// The reading rule of tier 2, in order: the web area's `AXURL`, then the address bar; a missing
-    /// window, bar or value is `unreadable` unless something proves there is no page.
+    /// The reading rule of tier 2, in order: the web area's `AXURL`, then the address bar (its text only
+    /// when it is known not to be focused); a missing window, bar or value is `unreadable` unless
+    /// something proves there is no page.
     public mutating func read(_ s: WindowSnapshot) -> TabReading {
         guard let window = s.window else { return s.windowCount == 0 ? .absent : .unreadable }
         if case let .url(u) = s.webArea { return remember(u, in: s, window) }
         guard let bar = s.addressBar else {
             return s.webArea == .absent && s.otherWindowReadable ? .absent : .unreadable
         }
-        if bar.focused {
+        if bar.focused != false {
             if let seen, seen.window == window, seen.title == s.title { return .present(seen.url) }
             return s.webArea == .absent ? .absent : .unreadable
         }

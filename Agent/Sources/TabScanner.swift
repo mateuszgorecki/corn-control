@@ -16,6 +16,9 @@ struct ScanResult: Sendable {
     var frontURL: String?
     /// Whether the front tab was read at all (`frontURL` is `nil` for an empty tab too).
     var frontRead = false
+    /// What tier 1's front tab URL getter answered: "a https: URL" (the scheme only), "empty text",
+    /// "missing value" or an error number.
+    var frontAnswer: String?
 
     /// Records a tier-1 front tab reading: a URL or a confirmed empty front counts as read, an
     /// unreadable one doesn't.
@@ -68,9 +71,13 @@ final class BrowserSession: @unchecked Sendable {
                         tabs.append(EventTab(events: events, specifier: events.tab(t + 1, ofWindow: w + 1)))
                     }
                 }
-                if let front = try? FrontTab.read(FrontEvents(events: events)) { result.take(front) }
+                let source = FrontEvents(events: events)
+                if let front = try? FrontTab.read(source) { result.take(front) }
+                result.frontAnswer = source.answer
             } else {
-                let front = try FrontTab.read(FrontEvents(events: events))
+                let source = FrontEvents(events: events)
+                defer { result.frontAnswer = source.answer }
+                let front = try FrontTab.read(source)
                 result.take(front)
                 if case let .present(url) = front, redirector.block(for: url) != nil {
                     tabs.append(EventTab(events: events, specifier: events.visibleTab()))
@@ -116,11 +123,29 @@ struct EventTab: TabHandle {
     func setURL(_ url: String) throws { try events.set(events.property(events.codes.url, of: specifier), to: url) }
 }
 
-/// The front tab reads of `FrontTab.read` over one browser's events.
-struct FrontEvents: FrontTabSource {
+/// The front tab reads of `FrontTab.read` over one browser's events; keeps what the URL getter answered.
+final class FrontEvents: FrontTabSource {
     let events: Events
+    private(set) var answer: String?
 
-    func frontURL() throws -> String? { try EventTab(events: events, specifier: events.visibleTab()).url() }
+    init(events: Events) { self.events = events }
+
+    func frontURL() throws -> String? {
+        do {
+            let reply = try events.get(events.property(events.codes.url, of: events.visibleTab()))
+            let url = reply.stringValue
+            answer = switch (reply.descriptorType == code("msng"), url) {
+            case (true, _): "missing value"
+            case (_, nil): "no text"
+            case let (_, u?) where u.isEmpty: "empty text"
+            case let (_, u?): "a \(u.split(separator: ":", maxSplits: 1).first.map { "\($0):" } ?? "") URL"
+            }
+            return url
+        } catch let error as EventError {
+            answer = "error \(error.number)"
+            throw error
+        }
+    }
     func windowCount() throws -> Int { try events.windowCount() }
     func frontTabExists() throws -> Bool { try events.get(events.visibleTab()).descriptorType == code("obj ") }
 }
