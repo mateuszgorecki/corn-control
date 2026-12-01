@@ -14,6 +14,18 @@
       "lock": { "none": {} }
     },
     {
+      "id": "0E6C1D8A-0000-4000-8000-0000000000A3",
+      "name": "Live page",
+      "enabled": true,
+      "mode": "continuous",
+      "web": ["example.com/cornlive-blocked"],
+      "exceptions": [],
+      "apps": [],
+      "segments": [],
+      "continuousBreak": { "none": {} },
+      "lock": { "none": {} }
+    },
+    {
       "id": "0E6C1D8A-0000-4000-8000-0000000000A2",
       "name": "Calculator",
       "enabled": true,

@@ -498,6 +498,20 @@ import Testing
         #expect(found.complete)
     }
 
+    /// Regression: Chromium's address bar popup is a web area above the page in the tree; read first,
+    /// it hid the blocked page (and, after a write, looked like the tab had moved on).
+    @Test func browserUIWebAreaIsNoPage() throws {
+        let chromium = Tree(roles: ["w": "AXWindow", "tb": "AXToolbar", "bar": "AXTextField", "g": "AXGroup", "popup": "AXWebArea",
+                                    "h": "AXGroup", "page": "AXWebArea"],
+                            urls: ["popup": "chrome://omnibox-popup.top-chrome/", "page": "https://video.example/shorts/1"],
+                            children: ["w": ["tb", "popup", "g"], "tb": ["bar"], "g": ["h"], "h": ["page"]])
+        #expect(try WindowSearch(window: "w", in: chromium).webArea == .url("https://video.example/shorts/1"))
+        var popupOnly = chromium
+        popupOnly.children["h"] = []
+        let found = try WindowSearch(window: "w", in: popupOnly)
+        #expect(found.webArea == .withoutURL && found.addressBar == "bar")
+    }
+
     /// A window whose tree was read to the end and has no page: a settings window.
     @Test func readLeavesProveNoWebArea() throws {
         let settings = Tree(roles: ["w": "AXWindow", "g": "AXGroup", "b": "AXButton"], children: ["w": ["g"], "g": ["b"]])

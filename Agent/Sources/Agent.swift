@@ -22,6 +22,8 @@ final class Agent {
         var firstPage = 0
         /// The front tab's URL from the last scan that read it, and when (for metering).
         var front = FrontTabRecord()
+        /// The kind of answer tier 1's URL getter last gave, logged when it changes.
+        var frontAnswer: String?
     }
 
     private let feed: PolicyFeed
@@ -239,6 +241,10 @@ final class Agent {
         guard var b = browsers[pid] else { return }
         b.scanning = false
         b.front.record(read: result.frontRead, url: result.frontURL, at: Date())
+        if let answer = result.frontAnswer, answer != b.frontAnswer {
+            AgentLog.say("\(b.name) tier 1 front tab URL: \(answer)\(result.frontRead ? "" : " (unread)")")
+            b.frontAnswer = answer
+        }
         let before = b.tiers.active(accessibilityTrusted: trusted)
         if let outcome = result.outcome { b.tiers.record(outcome, for: tier) }
         if let page = result.acceptedPage, page != b.firstPage {
