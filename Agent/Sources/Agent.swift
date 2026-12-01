@@ -108,7 +108,9 @@ final class Agent {
     private func meter(_ policy: EffectivePolicy, at now: Date) {
         let elapsed = now.timeIntervalSince(lastMeterTick)
         lastMeterTick = now
-        let idle = assumeActive ? 0 : CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+        // `kCGAnyInputEventType` (~0); should it ever be refused, the user counts as active (counts more, not less).
+        let anyInput = CGEventType(rawValue: ~0)
+        let idle = assumeActive ? 0 : anyInput.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) } ?? 0
         var app: AppIdentity?
         var url: String?
         if let front = NSWorkspace.shared.frontmostApplication, let bundle = front.bundleURL {
