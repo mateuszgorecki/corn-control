@@ -111,16 +111,10 @@ final class AXTab: ClosableTab {
             return WindowSnapshot(window: nil, windowCount: (try AX.value(app, kAXWindowsAttribute) as? [AXUIElement])?.count)
         }
         let found = try AXWindowSearch(window: window)
-        var s = WindowSnapshot(window: Int(bitPattern: CFHash(window)), title: try AX.string(window, kAXTitleAttribute))
-        if let u = found.webAreaURL {
-            s.webArea = .url(u)
-        } else if found.hasWebArea {
-            s.webArea = .withoutURL
-        } else if !found.complete {
-            s.webArea = .unsearched
-        }
+        var s = WindowSnapshot(window: Int(bitPattern: CFHash(window)), title: try AX.string(window, kAXTitleAttribute),
+                               webArea: found.webArea)
         if let bar = found.addressBar {
-            s.addressBar = .init(focused: try AX.bool(bar, kAXFocusedAttribute) == true, text: try AX.string(bar, kAXValueAttribute))
+            s.addressBar = .init(focused: try AX.bool(bar, kAXFocusedAttribute), text: try AX.string(bar, kAXValueAttribute))
         }
         if s.webArea == .absent, s.addressBar == nil { s.otherWindowReadable = try otherWindowIsReadable(than: window) }
         return s
@@ -173,46 +167,17 @@ final class AXTab: ClosableTab {
     }
 }
 
-/// A breadth-first walk of one window that stops at web areas (their content is the page, not the
-/// browser) and looks for the page URL and the address bar.
-struct AXWindowSearch {
-    /// `AXURL` of the first web area that has one.
-    var webAreaURL: String?
-    var hasWebArea = false
-    /// The first text field or combo box inside a toolbar, else the first one anywhere outside web areas.
-    var addressBar: AXUIElement?
-    /// The walk covered the whole window (it didn't stop at `budget`).
-    var complete = true
+/// The window walk of `WindowSearch` over the live Accessibility tree.
+struct AXTree: WindowTree {
+    func role(_ node: AXUIElement) throws -> String? { try AX.string(node, kAXRoleAttribute) }
+    func url(_ node: AXUIElement) throws -> String? { try AX.url(node, kAXURLAttribute) }
+    func children(_ node: AXUIElement) throws -> [AXUIElement]? { try AX.children(node) }
+}
 
-    /// Nodes visited at most, so a huge or cyclic tree can't stall the scan.
-    static let budget = 3000
+typealias AXWindowSearch = WindowSearch<AXUIElement>
 
-    init(window: AXUIElement) throws {
-        var queue: [(AXUIElement, Bool)] = [(window, false)]
-        var visited = 0
-        var looseField: AXUIElement?
-        while !queue.isEmpty, visited < Self.budget {
-            let (node, inToolbar) = queue.removeFirst()
-            visited += 1
-            let role = try AX.string(node, kAXRoleAttribute) ?? ""
-            switch role {
-            case "AXWebArea":
-                hasWebArea = true
-                if webAreaURL == nil, let u = try AX.url(node, kAXURLAttribute) { webAreaURL = u }
-                continue
-            case kAXTextFieldRole, kAXComboBoxRole:
-                if inToolbar, addressBar == nil { addressBar = node }
-                if looseField == nil { looseField = node }
-                continue
-            default:
-                break
-            }
-            if webAreaURL != nil, addressBar != nil { break }
-            for child in try AX.children(node) { queue.append((child, inToolbar || role == kAXToolbarRole)) }
-        }
-        if !queue.isEmpty, webAreaURL == nil || addressBar == nil { complete = false }
-        if addressBar == nil { addressBar = looseField }
-    }
+extension WindowSearch where Node == AXUIElement {
+    init(window: AXUIElement) throws { try self.init(window: window, in: AXTree()) }
 }
 
 /// Thin wrappers over the AX C API that turn "can't reach the app" into `TabFailure`.
@@ -244,8 +209,17 @@ enum AX {
         return v as? String
     }
 
-    static func children(_ e: AXUIElement) throws -> [AXUIElement] {
-        (try value(e, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+    /// `[]` for a leaf (no value, or no such attribute); `nil` when the list can't be read or is no list.
+    static func children(_ e: AXUIElement) throws -> [AXUIElement]? {
+        var out: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &out)
+        switch err {
+        case .success: return out as? [AXUIElement]
+        case .noValue, .attributeUnsupported: return []
+        case .apiDisabled: throw TabFailure.denied("Accessibility is not allowed for the agent")
+        case .cannotComplete: throw TabFailure.timedOut("no Accessibility answer within \(AXClient.timeout) s")
+        default: return nil
+        }
     }
 
     /// Throws `TabFailure` for a lost app, `AXTab.Rejected` for anything else that failed.

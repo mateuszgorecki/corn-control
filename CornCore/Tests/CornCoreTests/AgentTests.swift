@@ -438,6 +438,9 @@ import Testing
         ("typing over a page", WindowSnapshot(window: 1, title: "New Tab", webArea: .withoutURL, addressBar: Bar(focused: true, text: "video.example/sh")), .unreadable),
         ("typing in a window without a page", WindowSnapshot(window: 1, title: "New Tab", addressBar: Bar(focused: true, text: "video.example/sh")), .absent),
         ("typing in a half-searched window", WindowSnapshot(window: 1, webArea: .unsearched, addressBar: Bar(focused: true, text: "")), .unreadable),
+        // A bar whose focus can't be read may hold typed text, so it counts as focused.
+        ("bar focus unknown over a page", WindowSnapshot(window: 1, title: "Page", webArea: .withoutURL, addressBar: Bar(focused: nil, text: "video.example/watch")), .unreadable),
+        ("bar focus unknown in a window without a page", WindowSnapshot(window: 1, addressBar: Bar(focused: nil, text: "video.example/sh")), .absent),
     ]
 
     @Test(arguments: table.indices) func readingRule(_ i: Int) {
@@ -467,6 +470,54 @@ import Testing
             tiers.record(.unreadable, for: .accessibility)
         }
         #expect(tiers.active(accessibilityTrusted: true) == .close)
+    }
+}
+
+/// The window walk of tier 2 over a fake accessibility tree.
+@Suite struct WindowSearchTests {
+    /// A tree of named nodes; `unreadable` nodes answer no child list.
+    struct Tree: WindowTree {
+        var roles: [String: String]
+        var urls: [String: String] = [:]
+        var children: [String: [String]]
+        var unreadable: Set<String> = []
+
+        func role(_ node: String) throws -> String? { roles[node] }
+        func url(_ node: String) throws -> String? { urls[node] }
+        func children(_ node: String) throws -> [String]? { unreadable.contains(node) ? nil : children[node] ?? [] }
+    }
+
+    static let browser = Tree(roles: ["w": "AXWindow", "tb": "AXToolbar", "bar": "AXComboBox", "g": "AXGroup", "page": "AXWebArea"],
+                              urls: ["page": "https://video.example/shorts/1"],
+                              children: ["w": ["tb", "g"], "tb": ["bar"], "g": ["page"]])
+
+    @Test func findsTheWebAreaURLAndTheToolbarBar() throws {
+        let found = try WindowSearch(window: "w", in: Self.browser)
+        #expect(found.webArea == .url("https://video.example/shorts/1"))
+        #expect(found.addressBar == "bar")
+        #expect(found.complete)
+    }
+
+    /// A window whose tree was read to the end and has no page: a settings window.
+    @Test func readLeavesProveNoWebArea() throws {
+        let settings = Tree(roles: ["w": "AXWindow", "g": "AXGroup", "b": "AXButton"], children: ["w": ["g"], "g": ["b"]])
+        let found = try WindowSearch(window: "w", in: settings)
+        #expect(found.webArea == .absent && found.addressBar == nil && found.complete)
+    }
+
+    /// Regression: a child list that can't be read is no exhausted tree. The window stays
+    /// "unsearched", so tier 2 reads it as unreadable even when another window is readable, instead
+    /// of "no page" (which reset the failure counters and could confirm a close that didn't happen).
+    @Test func unreadableChildListIsNoProofOfAbsence() throws {
+        var tree = Self.browser
+        tree.unreadable = ["g"]
+        var found = try WindowSearch(window: "w", in: tree)
+        #expect(found.webArea == .unsearched && !found.complete)
+        tree.unreadable = ["w"]
+        found = try WindowSearch(window: "w", in: tree)
+        #expect(found.webArea == .unsearched && found.addressBar == nil)
+        var r = FocusedTabReader()
+        #expect(r.read(WindowSnapshot(window: 1, webArea: found.webArea, otherWindowReadable: true)) == .unreadable)
     }
 }
 
@@ -516,6 +567,16 @@ import Testing
         #expect(tab.closes == 0)
     }
 
+    /// Regression: the agent typed the block page into the bar, the browser didn't go there and the
+    /// bar's `AXFocused` can't be read. The typed text is no loaded page, so there is no redirect.
+    @Test func typedTextUnderUnknownFocusIsNoRedirect() throws {
+        let tab = FakeWindowTab(text: "video.example/shorts/1", loads: false, obeysClose: false, focusAfterWrite: nil)
+        #expect(try tab.read() == .present(shorts))
+        #expect(try redirector.redirect(tab, original: shorts, block: block) == .refused)
+        #expect(try tab.read() == .present(shorts))
+        #expect(try redirector.redirectOrClose(tab, original: shorts, block: block) == .refused)
+    }
+
     /// Nothing readable right after a write (a page still loading) is not proof the tab left the URL.
     @Test func unreadableReadbackAfterAWriteIsNotCleared() throws {
         let tab = FakeWindowTab(text: "video.example/shorts/1", loads: false, obeysClose: false, blankAfterWrite: true)
@@ -553,16 +614,19 @@ final class FakeWindowTab: ClosableTab {
     let loads: Bool
     let obeysClose: Bool
     let blankAfterWrite: Bool
+    /// `AXFocused` of the bar after a write that didn't load (`nil`: it can't be read).
+    let focusAfterWrite: Bool?
 
     let afterClose: WindowSnapshot
 
-    init(text: String, loads: Bool, obeysClose: Bool, blankAfterWrite: Bool = false,
+    init(text: String, loads: Bool, obeysClose: Bool, blankAfterWrite: Bool = false, focusAfterWrite: Bool? = true,
          afterClose: WindowSnapshot = WindowSnapshot(window: 7, title: "Watch", webArea: .withoutURL,
                                                      addressBar: .init(focused: false, text: "video.example/watch"))) {
         snapshot = WindowSnapshot(window: 7, title: "Page", webArea: .withoutURL, addressBar: .init(focused: false, text: text))
         self.loads = loads
         self.obeysClose = obeysClose
         self.blankAfterWrite = blankAfterWrite
+        self.focusAfterWrite = focusAfterWrite
         self.afterClose = afterClose
     }
 
@@ -577,7 +641,7 @@ final class FakeWindowTab: ClosableTab {
             snapshot.title = "Loading"
             snapshot.addressBar = .init(focused: true, text: url)
         } else {
-            snapshot.addressBar = .init(focused: true, text: url)
+            snapshot.addressBar = .init(focused: focusAfterWrite, text: url)
         }
     }
 
