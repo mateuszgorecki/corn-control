@@ -50,8 +50,8 @@ blocked_site="blocked.html?url=https%3A%2F%2Fexample.com"
 cleanup() {
   pkill -f "$agent/Contents/MacOS/CornControlAgent" 2>/dev/null || true
   if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
-  if [[ -n "$owned" && -x "$work/safari-front" ]]; then
-    if "$work/safari-front" close-if "$owned" >/dev/null; then echo "cleanup: closed the test tab" >&2
+  if [[ -n "$owned" && -x "$work/browser-front" ]]; then
+    if "$work/browser-front" com.apple.Safari close-if "$owned" >/dev/null; then echo "cleanup: closed the test tab" >&2
     else echo "cleanup: Safari's front tab is not the test tab, left it" >&2; fi
   fi
   pkill -x Calculator 2>/dev/null || true
@@ -62,9 +62,9 @@ trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; echo "--- agent log" >&2; cat "$store/agent.log" >&2 || true; echo "--- daemon log" >&2; cat "$work/daemon.out" >&2 || true; exit 1; }
 ctl() { "$cornctl" --dev "$store" "$@"; }
 alive() { pgrep -x "$1" >/dev/null; }
-front() { "$work/safari-front" "$@"; }
+front() { "$work/browser-front" com.apple.Safari "$@"; }
 
-swiftc -O -o "$work/safari-front" "$root/Agent/Tests/safari-front.swift"
+swiftc -O -o "$work/browser-front" "$root/Agent/Tests/browser-front.swift"
 open -a Safari
 front url >/dev/null || fail "can't read Safari through Accessibility from this process"
 

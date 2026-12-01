@@ -98,6 +98,9 @@ final class AXTab: ClosableTab {
 
     /// How long a write waits for the browser to show a new address.
     static let changeWait: TimeInterval = 1.5
+    /// How long `AXConfirm` gets before Return is pressed too: some bars (Gecko) accept the action and
+    /// do nothing, and the block page must still show within 2 s.
+    static let confirmWait: TimeInterval = 0.3
 
     init(pid: pid_t, app: AXUIElement) {
         self.pid = pid
@@ -138,10 +141,21 @@ final class AXTab: ClosableTab {
               let bar = try AXWindowSearch(window: window).addressBar
         else { throw Rejected(description: "no address bar") }
         try AX.check(AXUIElementSetAttributeValue(bar, kAXFocusedAttribute as CFString, kCFBooleanTrue), "focus the address bar")
-        try AX.check(AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, url as CFString), "set the address bar")
-        if AXUIElementPerformAction(bar, kAXConfirmAction as CFString) == .success, try waitForChange(from: before, newURL: true) { return }
+        try type(url, into: bar)
+        if AXUIElementPerformAction(bar, kAXConfirmAction as CFString) == .success,
+           try waitForChange(from: before, newURL: true, within: Self.confirmWait) { return }
         Keys.post(Keys.returnKey, to: pid)
-        _ = try waitForChange(from: before, newURL: true)
+        _ = try waitForChange(from: before, newURL: true, within: Self.changeWait)
+    }
+
+    /// Sets the bar's value until it reads back as `url`: a Gecko bar that is still taking focus puts
+    /// its own text back over the first write.
+    private func type(_ url: String, into bar: AXUIElement) throws {
+        for attempt in 0 ..< 4 {
+            if attempt > 0 { usleep(30_000) }
+            try AX.check(AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, url as CFString), "set the address bar")
+            if try AX.string(bar, kAXValueAttribute) == url { return }
+        }
     }
 
     /// `⌘W` to this process only. What the reader saw stays: only a different URL, window or page
@@ -149,13 +163,13 @@ final class AXTab: ClosableTab {
     func close() throws {
         let before = try read()
         Keys.post(Keys.wKey, flags: .maskCommand, to: pid)
-        _ = try waitForChange(from: before, newURL: false)
+        _ = try waitForChange(from: before, newURL: false, within: Self.changeWait)
     }
 
     /// Waits until the window reads differently from `before`: a different URL after a write (a page
     /// in the middle of loading reads as nothing), anything readable after ⌘W (the window may be gone).
-    private func waitForChange(from before: TabReading, newURL: Bool) throws -> Bool {
-        let end = Date().addingTimeInterval(Self.changeWait)
+    private func waitForChange(from before: TabReading, newURL: Bool, within wait: TimeInterval) throws -> Bool {
+        let end = Date().addingTimeInterval(wait)
         while Date() < end {
             usleep(50_000)
             let now = try read()
