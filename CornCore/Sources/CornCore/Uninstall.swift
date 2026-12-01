@@ -1,0 +1,126 @@
+import Foundation
+
+/// Where an uninstall stands; kept in the daemon's state, so it survives a restart.
+///
+/// An uninstall is refused while a block is active under a closed lock. Otherwise the daemon aims the
+/// resolver at no filter at all: whatever was on (Protection above all) goes the way a filter switched
+/// off goes, through the resolver's cooldown (`ResolverCooldown`), which a restart keeps. With nothing
+/// left to wait for it takes everything down at once and the state becomes a tombstone: an empty
+/// configuration the daemon sets nothing up from, until the user sets it up again.
+public enum UninstallPhase: Codable, Hashable, Sendable {
+    /// Asked for at this time; the filters that were on are waiting out their cooldown.
+    case requested(at: Date)
+    /// Everything was taken down at this time; the app may unregister the services.
+    case done(at: Date)
+}
+
+/// The uninstall as clients see it in `StatusReport`.
+public enum UninstallStatus: Codable, Hashable, Sendable {
+    /// Nothing stands in the way: an uninstall would start now.
+    case available
+    /// A block is active under a closed lock (why, naming the blocks).
+    case refused(String)
+    /// Asked for; `until` is when the last filter's cooldown ends, `nil` once nothing waits.
+    case waiting(until: Date?)
+    /// Everything is down: the services can be unregistered.
+    case done(at: Date)
+
+    /// One line for `cornctl status` and the app.
+    public var summary: String {
+        switch self {
+        case .available: "uninstalling is possible now"
+        case let .refused(why): "uninstalling is not possible now: \(why)"
+        case let .waiting(until):
+            until.map { "uninstalling: Protection goes away at \($0.formatted(date: .omitted, time: .shortened))" }
+                ?? "uninstalling: taking everything down"
+        case let .done(at): "uninstalled at \(at.formatted(date: .abbreviated, time: .shortened))"
+        }
+    }
+}
+
+/// The pure decisions of an uninstall.
+public enum Uninstall {
+    /// The filters the resolver aims at: none while an uninstall is asked for or done.
+    public static func resolverFilters(_ configured: [Filter], phase: UninstallPhase?) -> [Filter] {
+        phase == nil ? configured : []
+    }
+
+    /// Whether the takedown can finish: the resolver enforces no filter that is on and none is waiting,
+    /// and the system side (service, pf, DNS, browser policies) is down.
+    public static func resolverGone(_ cooldown: ResolverCooldown, systemDown: Bool) -> Bool {
+        systemDown && cooldown.pending.isEmpty && !(cooldown.enforced ?? []).contains(where: \.enabled)
+    }
+}
+
+extension DaemonController {
+    /// Why an uninstall can't start now (the active blocks under a closed lock), or `nil`.
+    public func uninstallRefusal(at now: Date) -> String? {
+        let active = Set(policy(at: now).active.map(\.block.id))
+        let locked = state.configuration.blocks.filter {
+            active.contains($0.id) && engine.isLocked($0, state: state.lockState($0.id), at: now)
+        }
+        guard !locked.isEmpty else { return nil }
+        let names = locked.map(\.name).joined(separator: ", ")
+        return "\(names) \(locked.count == 1 ? "is" : "are") active and locked; uninstall once \(locked.count == 1 ? "it ends" : "they end") or after unlocking"
+    }
+
+    /// The uninstall for `StatusReport`; the daemon fills in when the cooldown ends.
+    public func uninstallStatus(at now: Date) -> UninstallStatus {
+        switch state.uninstall {
+        case let .done(at): return .done(at: at)
+        case .requested: return .waiting(until: nil)
+        case nil: return uninstallRefusal(at: now).map(UninstallStatus.refused) ?? .available
+        }
+    }
+
+    /// The built-in filters a start adds: none to a tombstone, so an uninstalled daemon sets nothing up.
+    public var presetsToAdd: [Filter] {
+        state.uninstall == nil ? Filter.missingPresets(in: state.configuration) : []
+    }
+
+    mutating func requestUninstall(at now: Date) -> DaemonReply {
+        switch state.uninstall {
+        case .done: return .done("already uninstalled")
+        case .requested: return .done("already uninstalling; `cornctl uninstall --cancel` stops it")
+        case nil: break
+        }
+        if let why = uninstallRefusal(at: now) { return .refused(why) }
+        state.uninstall = .requested(at: now)
+        return .done("uninstalling: filters that are on go away after their cooldown, then everything else")
+    }
+
+    /// Stops an uninstall that waits; after one that is done, sets the daemon up again from scratch.
+    mutating func cancelUninstall() -> DaemonReply {
+        switch state.uninstall {
+        case nil: return .done("no uninstall to cancel")
+        case .requested:
+            state.uninstall = nil
+            return .done("uninstalling cancelled; everything stays as it was")
+        case .done:
+            state = DaemonState()
+            return .done("set up again")
+        }
+    }
+
+    /// Ends an uninstall whose filters are gone: refused if a locked block became active meanwhile (the
+    /// uninstall is then dropped and the reason returned), else the state becomes the tombstone. Saved
+    /// through `persist`, rolled back if that throws. Returns the reason it didn't finish, `nil` when it did.
+    public mutating func finishUninstall(at now: Date, persist: (DaemonState) throws -> Void) -> String? {
+        guard case .requested = state.uninstall else { return "no uninstall is waiting" }
+        tick(at: now)
+        let before = state
+        let refusal = uninstallRefusal(at: now)
+        if let refusal {
+            state.uninstall = nil
+        } else {
+            state = DaemonState(uninstall: .done(at: now))
+        }
+        do {
+            try persist(state)
+        } catch {
+            state = before
+            return "the daemon could not save the change: \(error)"
+        }
+        return refusal.map { "uninstalling stopped: \($0)" }
+    }
+}

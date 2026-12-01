@@ -1,0 +1,167 @@
+import Foundation
+import Testing
+@testable import CornCore
+
+@Suite struct UninstallTests {
+    let t0 = local(2026, 12, 1, 18, 0)  // Tuesday
+    /// Tuesday 17:00–19:00: active at `t0`.
+    let evening = Segment(day: 1, startMinute: 17 * 60, endMinute: 19 * 60)
+    let cooldown = ResolverCooldown.standard
+
+    func controller(_ blocks: [Block], filters: [Filter] = []) -> DaemonController {
+        DaemonController(state: DaemonState(configuration: Configuration(blocks: blocks, filters: filters)),
+                         engine: LockEngine(clock: warsaw, unlockedDuration: 15 * 60), lastUsageReport: t0)
+    }
+
+    func uninstall(_ c: inout DaemonController) -> DaemonReply { c.handle(.requestUninstall, at: t0) }
+
+    @Test func refusedWhileABlockIsActiveUnderAClosedLock() {
+        let locked = Block(name: "Evening", mode: .scheduled, web: ["video.example"], segments: [evening], lock: .delay(minutes: 60))
+        var c = controller([locked])
+        let why = "Evening is active and locked; uninstall once it ends or after unlocking"
+        #expect(c.status(at: t0).uninstall == .refused(why))
+        #expect(uninstall(&c) == .refused(why))
+        #expect(c.state.uninstall == nil)
+        // Outside its schedule it doesn't stand in the way.
+        let later = t0.addingTimeInterval(2 * 3600)
+        #expect(c.status(at: later).uninstall == .available)
+        guard case .done = c.handle(.requestUninstall, at: later) else { Issue.record("uninstall after the block ended"); return }
+        #expect(c.state.uninstall == .requested(at: later))
+    }
+
+    @Test func activeBlocksWithoutAClosedLockDontStandInTheWay() {
+        let open = Block(name: "Open", web: ["a.example"])
+        let unlocked = Block(name: "Unlocked", web: ["b.example"], lock: .delay(minutes: 1))
+        let off = Block(name: "Off", enabled: false, web: ["c.example"], lock: .delay(minutes: 60))
+        var c = controller([open, unlocked, off])
+        guard case .done = c.handle(.unlock(block: "Unlocked", text: nil), at: t0) else { Issue.record("unlock"); return }
+        let now = t0.addingTimeInterval(60)
+        #expect(c.handle(.status, at: now) == .status(c.status(at: now)))
+        #expect(c.status(at: now).uninstall == .available)
+        guard case .done = c.handle(.requestUninstall, at: now) else { Issue.record("uninstall"); return }
+        #expect(c.status(at: now).uninstall == .waiting(until: nil))
+    }
+
+    @Test func immediateWhenNothingLockedRunsAndNoFilterIsOn() throws {
+        var c = controller([Block(name: "Open", web: ["a.example"])], filters: [Filter(name: "Off", enabled: false)])
+        guard case .done = uninstall(&c) else { Issue.record("uninstall"); return }
+        // The resolver aims at nothing; with no filter on, the cooldown has nothing to wait for.
+        var resolver = ResolverCooldown()
+        resolver.update(desired: c.state.configuration.filters, at: t0, cooldown: cooldown)
+        resolver.update(desired: Uninstall.resolverFilters(c.state.configuration.filters, phase: c.state.uninstall),
+                        at: t0, cooldown: cooldown)
+        #expect(Uninstall.resolverGone(resolver, systemDown: true))
+        #expect(!Uninstall.resolverGone(resolver, systemDown: false))
+        var saved: DaemonState?
+        #expect(c.finishUninstall(at: t0) { saved = $0 } == nil)
+        #expect(c.state == DaemonState(uninstall: .done(at: t0)))
+        #expect(saved == c.state)
+        #expect(c.status(at: t0).uninstall == .done(at: t0))
+    }
+
+    @Test func protectionGoesOnlyAfterItsCooldownWhichARestartKeepsAndCancelStops() throws {
+        let filters = [Filter.protection, Filter(name: "Adult", sources: [], extraDomains: ["x.example"])]
+        var c = controller([], filters: filters)
+        var resolver = ResolverCooldown()
+        resolver.update(desired: filters, at: t0, observed: 0, cooldown: cooldown)
+        guard case .done = uninstall(&c) else { Issue.record("uninstall"); return }
+        let aimed = { (c: DaemonController) in Uninstall.resolverFilters(c.state.configuration.filters, phase: c.state.uninstall) }
+        resolver.update(desired: aimed(c), at: t0, observed: 0, cooldown: cooldown)
+        #expect(resolver.appliesAt(cooldown: cooldown)[Filter.protectionID] == t0.addingTimeInterval(cooldown))
+        #expect(resolver.enforced?.contains { $0.id == Filter.protectionID && $0.enabled } == true)
+        #expect(!Uninstall.resolverGone(resolver, systemDown: true))
+
+        // A restart: the daemon's state and the cooldown come back from disk, the wait goes on.
+        let store = Store(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        try store.save(c.state)
+        c = DaemonController(state: try store.load(), engine: c.engine, lastUsageReport: t0)
+        #expect(c.state.uninstall == .requested(at: t0))
+        resolver = try JSONDecoder().decode(ResolverCooldown.self, from: JSONEncoder().encode(resolver))
+        let almost = t0.addingTimeInterval(cooldown - 60)
+        resolver.update(desired: aimed(c), at: almost, observed: cooldown - 60, cooldown: cooldown)
+        #expect(!Uninstall.resolverGone(resolver, systemDown: true))
+        // Moving the clock forward alone doesn't end it (observed time counts too).
+        let skipped = t0.addingTimeInterval(cooldown + 60)
+        resolver.update(desired: aimed(c), at: skipped, observed: cooldown - 30, cooldown: cooldown)
+        #expect(!Uninstall.resolverGone(resolver, systemDown: true))
+
+        // Cancel: the filters are wanted again and apply at once, nothing waits.
+        var cancelled = c
+        var back = resolver
+        #expect(cancelled.handle(.cancelUninstall, at: almost) == .done("uninstalling cancelled; everything stays as it was"))
+        #expect(cancelled.state.uninstall == nil)
+        back.update(desired: aimed(cancelled), at: almost, observed: cooldown - 60, cooldown: cooldown)
+        #expect(back.pending.isEmpty)
+        #expect(back.enforced == filters)
+
+        // Without a cancel it ends after the cooldown, and only then can the uninstall finish.
+        let end = t0.addingTimeInterval(cooldown)
+        resolver.update(desired: aimed(c), at: end, observed: cooldown, cooldown: cooldown)
+        #expect(Uninstall.resolverGone(resolver, systemDown: true))
+        #expect(c.finishUninstall(at: end) { _ in } == nil)
+        #expect(c.state.isTombstone)
+    }
+
+    @Test func finishingIsDroppedWhenALockedBlockBecameActiveMeanwhile() {
+        let locked = Block(name: "Evening", mode: .scheduled, web: ["video.example"], segments: [evening], lock: .delay(minutes: 60))
+        var c = controller([locked])
+        let before = t0.addingTimeInterval(-2 * 3600)  // 16:00, before the block starts
+        guard case .done = c.handle(.requestUninstall, at: before) else { Issue.record("uninstall"); return }
+        #expect(c.finishUninstall(at: t0) { _ in } == "uninstalling stopped: Evening is active and locked; uninstall once it ends or after unlocking")
+        #expect(c.state.uninstall == nil)
+        #expect(c.state.configuration.blocks == [locked])
+    }
+
+    @Test func aFailedSaveKeepsTheUninstallWaiting() {
+        struct Full: Error {}
+        var c = controller([Block(name: "Open")])
+        guard case .done = uninstall(&c) else { Issue.record("uninstall"); return }
+        #expect(c.finishUninstall(at: t0) { _ in throw Full() } != nil)
+        #expect(c.state.uninstall == .requested(at: t0))
+        #expect(c.state.configuration.blocks.count == 1)
+    }
+
+    @Test func theTombstoneStopsReinstallation() throws {
+        var c = controller([Block(name: "Open")], filters: Filter.presets)
+        guard case .done = uninstall(&c) else { Issue.record("uninstall"); return }
+        #expect(c.finishUninstall(at: t0) { _ in } == nil)
+        // A restart finds the tombstone: no built-in filters come back.
+        let store = Store(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        try store.save(c.state)
+        c = DaemonController(state: try store.load(), engine: c.engine, lastUsageReport: t0)
+        #expect(c.state.isTombstone)
+        #expect(c.presetsToAdd.isEmpty)
+        #expect(DaemonController().presetsToAdd == Filter.presets)
+        #expect(Uninstall.resolverFilters(Filter.presets, phase: c.state.uninstall).isEmpty)
+        // Nothing can be set up through requests either.
+        let refusal = DaemonReply.refused("corn-control is uninstalled; `cornctl uninstall --cancel` sets it up again")
+        #expect(c.handle(.saveFilter(Filter.protection), at: t0) == refusal)
+        #expect(c.handle(.saveBlock(Block(name: "New")), at: t0) == refusal)
+        #expect(c.handle(.importConfiguration(Configuration(filters: Filter.presets)), at: t0) == refusal)
+        #expect(c.handle(.setFilterEnabled(filter: "Protection", enabled: true), at: t0) == refusal)
+        // The agent, still running until the app unregisters it, gets the empty configuration and nothing is recorded.
+        let report = c.handle(.reportUsage(UsageReport(seconds: [:], at: t0)), at: t0)
+        #expect(report == .snapshot(DaemonState(uninstall: .done(at: t0))))
+        #expect(c.handle(.requestUninstall, at: t0) == .done("already uninstalled"))
+        // Setting it up again is the user's explicit step.
+        #expect(c.handle(.cancelUninstall, at: t0) == .done("set up again"))
+        #expect(c.state == DaemonState())
+        #expect(c.presetsToAdd == Filter.presets)
+    }
+
+    @Test func statusAndStateKeepOlderClientsWorking() throws {
+        // A state or status without the uninstall field (an older daemon) decodes with none.
+        let state = DaemonState(configuration: Configuration(blocks: [Block(name: "A")]))
+        var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(state)) as! [String: Any]
+        #expect(json["uninstall"] == nil)
+        json["uninstall"] = nil
+        #expect(try JSONDecoder().decode(DaemonState.self, from: JSONSerialization.data(withJSONObject: json)) == state)
+        let report = StatusReport(at: t0, blocks: [])
+        let decoded = try JSONDecoder().decode(StatusReport.self, from: JSONEncoder().encode(report))
+        #expect(decoded.uninstall == nil)
+        let waiting = StatusReport(at: t0, blocks: [], uninstall: .waiting(until: t0))
+        #expect(try JSONDecoder().decode(StatusReport.self, from: JSONEncoder().encode(waiting)) == waiting)
+    }
+}

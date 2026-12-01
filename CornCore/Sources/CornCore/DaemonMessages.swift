@@ -29,6 +29,10 @@ public enum DaemonRequest: Codable, Hashable, Sendable {
     case refreshFilters
     /// Takes over from `corn-control-macos.sh` (`ScriptMigration`); `status` follows its progress.
     case migrateFromScript
+    /// Starts uninstalling (`UninstallPhase`); refused while a block is active under a closed lock.
+    case requestUninstall
+    /// Stops an uninstall that waits, or sets the daemon up again after one that is done.
+    case cancelUninstall
 }
 
 /// The daemon's answer.
@@ -61,10 +65,12 @@ public struct StatusReport: Codable, Hashable, Sendable {
     public var browsersClosed: Bool
     /// The latest spans when the daemon was not running, oldest first.
     public var outages: [DaemonOutage]
+    /// Whether an uninstall is possible, waiting or done; `nil` from a daemon that doesn't say.
+    public var uninstall: UninstallStatus?
 
     public init(at: Date, blocks: [BlockStatus], usageReportsMissing: Bool = false, filters: [FilterStatus] = [],
                 resolver: ResolverStatus? = nil, clock: ClockTamper? = nil, agentSilentSince: Date? = nil,
-                browsersClosed: Bool = false, outages: [DaemonOutage] = []) {
+                browsersClosed: Bool = false, outages: [DaemonOutage] = [], uninstall: UninstallStatus? = nil) {
         self.at = at
         self.blocks = blocks
         self.usageReportsMissing = usageReportsMissing
@@ -74,10 +80,11 @@ public struct StatusReport: Codable, Hashable, Sendable {
         self.agentSilentSince = agentSilentSince
         self.browsersClosed = browsersClosed
         self.outages = outages
+        self.uninstall = uninstall
     }
 
     enum CodingKeys: String, CodingKey {
-        case at, blocks, usageReportsMissing, filters, resolver, clock, agentSilentSince, browsersClosed, outages
+        case at, blocks, usageReportsMissing, filters, resolver, clock, agentSilentSince, browsersClosed, outages, uninstall
     }
 
     /// A daemon that doesn't report the agent's silence or outages sends none.
@@ -92,6 +99,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
         agentSilentSince = try c.decodeIfPresent(Date.self, forKey: .agentSilentSince)
         browsersClosed = try c.decodeIfPresent(Bool.self, forKey: .browsersClosed) ?? false
         outages = try c.decodeIfPresent([DaemonOutage].self, forKey: .outages) ?? []
+        uninstall = try c.decodeIfPresent(UninstallStatus.self, forKey: .uninstall)
     }
 
     /// The lines about the agent's silence and the daemon's outages, for `cornctl status` and the app.

@@ -3,7 +3,7 @@ import Foundation
 /// The daemon's decisions without the system: applies requests to `DaemonState` through the lock rules
 /// and advances time-based locks. Time and randomness are passed in.
 public struct DaemonController: Sendable {
-    public private(set) var state: DaemonState
+    public internal(set) var state: DaemonState
     public var engine: LockEngine
     /// When the agent last reported usage (kept in memory only). `nil` means never: allowances count as
     /// used up until the first report. The daemon starts with its start time, a grace period for the agent.
@@ -129,7 +129,7 @@ public struct DaemonController: Sendable {
         }
         return StatusReport(at: now, blocks: blocks, usageReportsMissing: usageReportsMissing(at: now), filters: filters,
                             agentSilentSince: agentSilentSince(at: now), browsersClosed: browserBackstop(at: now) != nil,
-                            outages: outages)
+                            outages: outages, uninstall: uninstallStatus(at: now))
     }
 
     func lockStatus(_ b: some Lockable, at now: Date) -> BlockStatus.LockStatus {
@@ -180,6 +180,14 @@ public struct DaemonController: Sendable {
     /// Applies one request. Locks are advanced to `now` first, so an elapsed delay counts at once.
     public mutating func handle<R: RandomNumberGenerator>(_ request: DaemonRequest, at now: Date, rng: inout R) -> DaemonReply {
         tick(at: now)
+        if state.isTombstone {
+            switch request {
+            case .status, .snapshot, .requestUninstall, .cancelUninstall: break
+            // The agent may still run until the app unregisters it: it gets the empty configuration.
+            case .reportUsage: return .snapshot(redactedState)
+            default: return .refused("corn-control is uninstalled; `cornctl uninstall --cancel` sets it up again")
+            }
+        }
         switch request {
         case .status:
             return .status(status(at: now))
@@ -240,6 +248,10 @@ public struct DaemonController: Sendable {
         case .migrateFromScript:
             // The daemon's resolver side runs it (it needs the system); the state alone can't.
             return .failed("this daemon runs no resolver, so it can't take over from corn-control-macos.sh")
+        case .requestUninstall:
+            return requestUninstall(at: now)
+        case .cancelUninstall:
+            return cancelUninstall()
         }
     }
 
