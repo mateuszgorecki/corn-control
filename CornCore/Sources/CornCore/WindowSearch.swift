@@ -16,7 +16,7 @@ public protocol WindowTree {
 /// A breadth-first walk of one window that stops at web areas (their content is the page, not the
 /// browser) and looks for the page URL and the address bar.
 public struct WindowSearch<Node> {
-    /// `AXURL` of the first web area that has one and is no browser UI (`isBrowserUI`).
+    /// `AXURL` of the first web area that has one and is no browser overlay (`isBrowserUI`).
     public var webAreaURL: String?
     public var hasWebArea = false
     /// The first text field or combo box inside a toolbar, else the first one anywhere outside web areas.
@@ -57,10 +57,14 @@ public struct WindowSearch<Node> {
         if addressBar == nil { addressBar = looseField }
     }
 
-    /// A web area of the browser's own interface, not a page: `chrome:` URLs (Chromium's address bar
-    /// popup, Gecko's welcome dialogs). It can sit above the page in the tree, so it never counts as
-    /// the page URL; when nothing else has one, the address bar decides.
-    public static func isBrowserUI(_ url: String) -> Bool { url.lowercased().hasPrefix("chrome:") }
+    /// A web area of the browser's own interface laid over the page, not a page: Chromium's overlays
+    /// such as the address bar popup (`chrome://omnibox-popup.top-chrome/`). It can sit above the page in
+    /// the tree, so it never counts as the page URL. Internal pages shown in a tab
+    /// (`chrome://new-tab-page/`, `chrome://settings/`) stay readable as the page.
+    public static func isBrowserUI(_ url: String) -> Bool {
+        guard let u = URL(string: url), u.scheme?.lowercased() == "chrome", let host = u.host?.lowercased() else { return false }
+        return host.hasSuffix(".top-chrome")
+    }
 
     /// What the walk says about the page content, for `WindowSnapshot.webArea`.
     public var webArea: WindowSnapshot.WebArea {

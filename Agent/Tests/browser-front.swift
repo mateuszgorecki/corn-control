@@ -45,8 +45,9 @@ func walk(_ app: AXUIElement, _ visit: (AXUIElement, String?, _ inToolbar: Bool)
 func frontURL(_ app: AXUIElement) -> String {
     var page = ""
     walk(app) { e, role, _ in
-        // `chrome:` web areas are the browser's own interface (Chromium's address bar popup), not the page.
-        guard role == "AXWebArea", let u = urlString(value(e, kAXURLAttribute)), !u.lowercased().hasPrefix("chrome:") else { return false }
+        // Chromium's overlays (chrome://*.top-chrome/, e.g. the address bar popup) are no page.
+        guard role == "AXWebArea", let u = urlString(value(e, kAXURLAttribute)),
+              !(URL(string: u)?.host?.hasSuffix(".top-chrome") ?? false) else { return false }
         page = u
         return true
     }

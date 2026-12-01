@@ -512,6 +512,21 @@ import Testing
         #expect(found.webArea == .withoutURL && found.addressBar == "bar")
     }
 
+    /// Regression: a new tab in Chromium shows an internal page with a focused empty bar. Its web area
+    /// URL is the page, not browser UI, so it reads as present instead of unreadable (ten unreadable
+    /// scans would move the browser to tier 4 and close it under a path rule).
+    @Test func internalPageInATabIsThePage() throws {
+        let newTab = Tree(roles: ["w": "AXWindow", "tb": "AXToolbar", "bar": "AXTextField", "g": "AXGroup", "page": "AXWebArea"],
+                          urls: ["page": "chrome://new-tab-page/"],
+                          children: ["w": ["tb", "g"], "tb": ["bar"], "g": ["page"]])
+        let found = try WindowSearch(window: "w", in: newTab)
+        #expect(found.webArea == .url("chrome://new-tab-page/"))
+        var r = FocusedTabReader()
+        let snapshot = WindowSnapshot(window: 1, title: "New Tab", webArea: found.webArea, addressBar: .init(focused: true, text: ""))
+        #expect(r.read(snapshot) == .present("chrome://new-tab-page/"))
+        #expect(!WindowSearch<String>.isBrowserUI("chrome://settings/") && WindowSearch<String>.isBrowserUI("chrome://omnibox-popup.top-chrome/"))
+    }
+
     /// A window whose tree was read to the end and has no page: a settings window.
     @Test func readLeavesProveNoWebArea() throws {
         let settings = Tree(roles: ["w": "AXWindow", "g": "AXGroup", "b": "AXButton"], children: ["w": ["g"], "g": ["b"]])
