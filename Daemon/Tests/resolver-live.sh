@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# Root live check of the daemon's resolver. Run it in a test VM only: it installs dnscrypt-proxy, loads a
+# pf anchor and points every network service's DNS at 127.0.0.1, then puts all of that back.
+#
+# A Debug daemon runs in its root test mode (`--system`: the real resolver, pf and DNS settings, under the
+# test names pl.mateusz.corncontrol.dnscrypt-proxy.test and corn_controld_test, store in a temporary
+# directory) with a 20 s cooldown. It checks that:
+#   1. the daemon downloads and verifies dnscrypt-proxy, starts it and reports `resolver: running`;
+#   2. the config, the pf rules, the plist, the binary and the files the resolver reads are uchg, and even
+#      root can't write to them;
+#   3. the system's DNS goes through 127.0.0.1, plain DNS to another server is refused by pf, and the
+#      bootstrap address still answers;
+#   4. a block's domain gets the block answer (while an allowed name still resolves) within a few seconds
+#      of the block starting, and resolves normally again within a few seconds of it ending;
+#   5. switching a filter off waits out the cooldown: its domain stays blocked, `cornctl status` shows the
+#      waiting change, and it resolves once the cooldown is over;
+#   6. with the daemon killed, the resolver and pf keep blocking.
+# Needs internet access (GitHub, the filtering upstream). Takes about 2 minutes.
+#
+#   sudo [PRODUCTS=dir] Daemon/Tests/resolver-live.sh [CORN_CONTROLD] [CORNCTL]
+#
+# Defaults: the xcodebuild Debug product in .build/xcode and `swift build` of cornctl.
+set -euo pipefail
+[[ $EUID -eq 0 ]] || { echo "FAIL: run with sudo (this test changes pf and the DNS settings, then restores them)" >&2; exit 1; }
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+products="${PRODUCTS:-$root/.build/xcode/Build/Products/Debug}"
+daemon="$products/corn-controld"
+[[ -x "$daemon" ]] || daemon="$products/CornControl.app/Contents/MacOS/corn-controld"
+daemon="${1:-$daemon}"
+cornctl="${2:-${CORNCTL:-$root/CornCore/.build/debug/cornctl}}"
+[[ -x "$daemon" ]] || { echo "FAIL: no daemon at $daemon" >&2; exit 1; }
+[[ -x "$cornctl" ]] || { echo "FAIL: no cornctl at $cornctl" >&2; exit 1; }
+
+label=pl.mateusz.corncontrol.dnscrypt-proxy.test
+anchor=corn_controld_test
+cooldown=20
+block_domain=example.org     # blocked by the block "Live"
+filter_domain=example.net    # blocked by the filter "Loosen"
+bootstrap=185.228.168.10     # the Protection filter's first bootstrap address
+work="$(mktemp -d /private/var/tmp/corn-control-resolver.XXXXXX)"
+store="$work/store"
+resolver="$store/resolver"
+pid=""
+# Until the pre-flight checks pass nothing on the system has been touched, so only the work dir goes.
+trap 'rm -rf "$work"' EXIT
+
+services() { networksetup -listallnetworkservices | tail -n +2 | sed 's/^\*//'; }
+dns_of() { networksetup -getdnsservers "$1" 2>/dev/null | grep -v '^(' | grep -v "There aren't any" || true; }
+
+stop() { if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; pid=""; fi; }
+cleanup() {
+  set +e
+  stop
+  launchctl bootout "system/$label" 2>/dev/null
+  pfctl -q -a "$anchor" -F all 2>/dev/null
+  # The main ruleset as it was active before the test (not /etc/pf.conf, which may lack what others
+  # added at run time).
+  pfctl -q -f "$pf_saved" 2>/dev/null
+  (( pf_was_on )) || pfctl -q -d 2>/dev/null
+  while IFS=$'\t' read -r svc servers; do
+    [[ -n "$svc" ]] || continue
+    # shellcheck disable=SC2086 # one argument per saved server
+    if [[ -n "${servers// /}" ]]; then networksetup -setdnsservers "$svc" $servers; else networksetup -setdnsservers "$svc" Empty; fi
+  done <"$dns_saved"
+  dscacheutil -flushcache; killall -HUP mDNSResponder 2>/dev/null
+  chflags -R nouchg "$work" 2>/dev/null
+  rm -rf "$work"
+  # The daemon enables the job only when launchd has it disabled, so no override is left to remove.
+}
+fail() {
+  echo "FAIL: $*" >&2
+  echo "--- daemon log" >&2; cat "$work/daemon.out" >&2 || true
+  echo "--- dnscrypt-proxy log" >&2; tail -n 30 "$resolver/dnscrypt-proxy.log" >&2 || true
+  exit 1
+}
+ctl() { "$cornctl" --dev "$store" "$@"; }
+# A records SERVER NAME answers (empty when blocked or refused).
+dq() { dig +short +time=2 +tries=1 "@$1" "$2" A 2>/dev/null | grep -E '^[0-9]+(\.[0-9]+){3}$' || true; }
+resolves() { [[ -n "$(dq 127.0.0.1 "$1")" ]]; }
+# NAME gets dnscrypt-proxy's block answer at 127.0.0.1 (NOERROR with the "locally blocked" HINFO), while
+# an unrelated allowed name resolves at the same time, so a dead resolver doesn't pass for a block.
+is_blocked() {
+  local out
+  out="$(dig +time=2 +tries=1 @127.0.0.1 "$1" A 2>/dev/null)" || return 1
+  grep -q 'status: NOERROR' <<<"$out" && grep -q 'locally blocked' <<<"$out" && resolves apple.com
+}
+# Waits up to $2 seconds for NAME $1 to be blocked / to resolve at 127.0.0.1.
+becomes_blocked() { for _ in $(seq "$2"); do is_blocked "$1" && return 0; sleep 1; done; return 1; }
+becomes_resolvable() { for _ in $(seq "$2"); do resolves "$1" && return 0; sleep 1; done; return 1; }
+
+for f in /Library/LaunchDaemons/local.corn-control.dnscrypt-proxy.plist /usr/local/corn-control/etc/dnscrypt-proxy.toml; do
+  [[ -e "$f" ]] && fail "corn-control-macos.sh's resolver is installed ($f); run this on a machine without it"
+done
+if lsof -nP -iUDP:53 2>/dev/null | awk 'NR>1 && $9 ~ /:53$/' | grep -q .; then fail "something already listens on port 53"; fi
+[[ -n "$(dq 8.8.8.8 apple.com)" ]] || fail "plain DNS to 8.8.8.8 does not work before the test, so pf can't be checked"
+
+# From here on the system changes; cleanup puts back each network service's DNS servers, the active main
+# ruleset and whether pf was on.
+dns_saved="$work/dns-before.txt"
+: >"$dns_saved"
+while IFS= read -r svc; do
+  [[ -n "$svc" ]] || continue
+  printf '%s\t%s\n' "$svc" "$(dns_of "$svc" | tr '\n' ' ')" >>"$dns_saved"
+done < <(services)
+pf_was_on=0
+pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' && pf_was_on=1
+# pf wants scrub rules before translation (nat/rdr) before filter rules.
+pf_saved="$work/pf-before.conf"
+rules="$(pfctl -s rules 2>/dev/null || true)"
+{ grep -E '^scrub' <<<"$rules" || true; pfctl -s nat 2>/dev/null || true; grep -vE '^scrub' <<<"$rules" || true; } >"$pf_saved"
+trap cleanup EXIT
+
+cat >"$work/config.json" <<'EOF'
+{
+  "version": 1,
+  "blocks": [
+    {
+      "id": "5E5E0000-0000-4000-8000-0000000000B1", "name": "Live", "enabled": false, "mode": "continuous",
+      "web": ["example.org"], "exceptions": [], "apps": [], "segments": [],
+      "continuousBreak": { "none": {} }, "lock": { "none": {} }
+    }
+  ],
+  "filters": [
+    {
+      "id": "5E5E0000-0000-4000-8000-0000000000F1", "name": "Protection",
+      "extraDomains": ["use-application-dns.net"],
+      "resolver": { "upstream": "cleanbrowsing-adult", "bootstrap": ["185.228.168.10", "185.228.169.11"], "safeSearch": true }
+    },
+    { "id": "5E5E0000-0000-4000-8000-0000000000F2", "name": "Loosen", "extraDomains": ["example.net"] }
+  ]
+}
+EOF
+
+mkdir -p "$store"
+"$daemon" --dev "$store" --system --cooldown "$cooldown" --no-backstop >>"$work/daemon.out" 2>&1 &
+pid=$!
+for _ in $(seq 50); do ctl status >/dev/null 2>&1 && break; sleep 0.2; done
+ctl status >/dev/null || fail "daemon did not answer"
+ctl import --from "$work/config.json"
+
+echo "1. the daemon installs and starts dnscrypt-proxy"
+for _ in $(seq 120); do ctl status | grep -q "resolver: running" && break; sleep 1; done
+ctl status | grep -q "resolver: running" || fail "the resolver is not running after 2 minutes: $(ctl status | grep resolver)"
+"$store/bin/dnscrypt-proxy" -version
+[[ "$(stat -f %Su "$store/bin/dnscrypt-proxy")" == root ]] || fail "the binary is not root-owned"
+launchctl print "system/$label" >/dev/null || fail "the launchd job $label is not loaded"
+
+echo "2. the files are uchg"
+for f in "$resolver/dnscrypt-proxy.toml" "$resolver/$anchor.pf" "$resolver/$label.plist" "$store/bin/dnscrypt-proxy" \
+  "$resolver/resolver-blocked-names.txt" "$resolver/allowed-names.txt" "$resolver/cloaking-rules.txt"; do
+  [[ "$(stat -f %Sf "$f")" == *uchg* ]] || fail "$f is not uchg"
+  if (echo "# tampered" >>"$f") 2>/dev/null; then fail "root could append to $f"; fi
+done
+
+echo "3. DNS goes through the resolver; pf refuses plain DNS elsewhere"
+while IFS= read -r svc; do
+  [[ -n "$svc" ]] || continue
+  [[ "$(dns_of "$svc")" == 127.0.0.1 ]] || fail "$svc does not use 127.0.0.1"
+done < <(services)
+resolves apple.com || fail "apple.com does not resolve through 127.0.0.1"
+pfctl -a "$anchor" -s rules | grep -q "dns_ok" || fail "the anchor $anchor holds no DNS rules"
+[[ -z "$(dq 8.8.8.8 apple.com)" ]] || fail "plain DNS to 8.8.8.8 still works"
+[[ -n "$(dq "$bootstrap" apple.com)" ]] || fail "the bootstrap address $bootstrap does not answer"
+is_blocked "$filter_domain" || fail "$filter_domain (filter Loosen) does not get the block answer"
+
+echo "4. a block's domain follows the block within seconds"
+resolves "$block_domain" || fail "$block_domain does not resolve before its block starts"
+ctl enable Live
+start=$SECONDS
+becomes_blocked "$block_domain" 10 || fail "$block_domain still resolves 10 s after the block started"
+echo "   blocked after $((SECONDS - start)) s"
+ctl disable Live
+start=$SECONDS
+becomes_resolvable "$block_domain" 10 || fail "$block_domain is still blocked 10 s after the block ended"
+echo "   resolves again after $((SECONDS - start)) s"
+
+echo "5. switching a filter off waits for the cooldown ($cooldown s)"
+ctl filters disable Loosen
+start=$SECONDS
+sleep 5
+is_blocked "$filter_domain" || fail "$filter_domain is not blocked $((SECONDS - start)) s after its filter was switched off"
+ctl status | grep -q "Loosen: loosening change applies at" || fail "cornctl status does not show the waiting change"
+becomes_resolvable "$filter_domain" $((cooldown + 15)) || fail "$filter_domain is still blocked after the cooldown"
+(( SECONDS - start >= cooldown - 1 )) || fail "$filter_domain resolved after $((SECONDS - start)) s, before the cooldown"
+echo "   resolves after $((SECONDS - start)) s"
+
+echo "6. the resolver keeps blocking with the daemon gone"
+ctl enable Live
+becomes_blocked "$block_domain" 10 || fail "$block_domain is not blocked after the block started again"
+stop
+sleep 3
+is_blocked "$block_domain" || fail "$block_domain is not blocked with the daemon gone"
+[[ -z "$(dq 8.8.8.8 apple.com)" ]] || fail "plain DNS to 8.8.8.8 works with the daemon gone"
+
+echo "resolver-live: ok"

@@ -49,12 +49,16 @@ public struct StatusReport: Codable, Hashable, Sendable {
     /// The agent sent no usage report for `Metering.silenceLimit`, so every allowance counts as used up.
     public var usageReportsMissing: Bool
     public var filters: [FilterStatus]
+    /// What the daemon's resolver is doing; `nil` from a daemon that doesn't say.
+    public var resolver: ResolverStatus?
 
-    public init(at: Date, blocks: [BlockStatus], usageReportsMissing: Bool = false, filters: [FilterStatus] = []) {
+    public init(at: Date, blocks: [BlockStatus], usageReportsMissing: Bool = false, filters: [FilterStatus] = [],
+                resolver: ResolverStatus? = nil) {
         self.at = at
         self.blocks = blocks
         self.usageReportsMissing = usageReportsMissing
         self.filters = filters
+        self.resolver = resolver
     }
 
     /// The least allowance left among the active blocks counting one, `nil` when none counts.
@@ -127,4 +131,52 @@ public struct FilterStatus: Codable, Hashable, Sendable {
 public enum DaemonWire {
     public static func encode<T: Encodable>(_ value: T) throws -> Data { try JSONEncoder().encode(value) }
     public static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T { try JSONDecoder().decode(type, from: data) }
+}
+
+/// The daemon's resolver: whether it runs, and the loosening filter changes waiting out their cooldown.
+public struct ResolverStatus: Codable, Hashable, Sendable {
+    public enum State: Codable, Hashable, Sendable {
+        /// Dev mode: the files are generated, nothing runs.
+        case filesOnly
+        /// dnscrypt-proxy is loaded but doesn't answer yet; pf and the DNS settings wait for it.
+        case starting
+        /// dnscrypt-proxy answers, pf and the DNS settings are in place.
+        case running
+        /// No filter that is on carries resolver settings, so no resolver runs.
+        case noProtection
+        /// The resolver of `corn-control-macos.sh` is installed (the evidence); the daemon leaves it alone.
+        case scriptInstall(String)
+        case failed(String)
+    }
+
+    /// A filter change that loosens it and applies at `at`.
+    public struct Waiting: Codable, Hashable, Sendable {
+        public var filter: String
+        public var at: Date
+
+        public init(filter: String, at: Date) {
+            self.filter = filter
+            self.at = at
+        }
+    }
+
+    public var state: State
+    public var waiting: [Waiting]
+
+    public init(state: State, waiting: [Waiting] = []) {
+        self.state = state
+        self.waiting = waiting
+    }
+
+    /// One line for `cornctl status`.
+    public var summary: String {
+        switch state {
+        case .filesOnly: "files only (dev mode)"
+        case .starting: "starting"
+        case .running: "running"
+        case .noProtection: "off (no filter with resolver settings is on)"
+        case let .scriptInstall(why): "not started: corn-control-macos.sh's resolver is installed (\(why))"
+        case let .failed(why): "failed: \(why)"
+        }
+    }
 }

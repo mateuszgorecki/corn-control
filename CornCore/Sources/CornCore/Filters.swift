@@ -83,10 +83,10 @@ extension Filter {
     /// Built-in filters: the ones a fresh production store starts with.
     public static var presets: [Filter] { [adult, adsAndTrackers, malware, protection] }
 
-    public static let adultID = UUID(uuidString: "F17E0000-0000-4000-8000-000000000001")!
-    public static let adsID = UUID(uuidString: "F17E0000-0000-4000-8000-000000000002")!
-    public static let malwareID = UUID(uuidString: "F17E0000-0000-4000-8000-000000000003")!
-    public static let protectionID = UUID(uuidString: "F17E0000-0000-4000-8000-000000000004")!
+    public static let adultID = UUID(uuidString: "C0C00000-0000-4000-8000-000000000001")!
+    public static let adsID = UUID(uuidString: "C0C00000-0000-4000-8000-000000000002")!
+    public static let malwareID = UUID(uuidString: "C0C00000-0000-4000-8000-000000000003")!
+    public static let protectionID = UUID(uuidString: "C0C00000-0000-4000-8000-000000000004")!
 
     static let hagezi = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/"
 
@@ -138,6 +138,7 @@ extension Filter {
         for d in allowlist + extraDomains where DomainName.normalize(d) == nil {
             return "\(name): “\(d)” is not a domain"
         }
+        if let problem = resolver?.problem { return "\(name): \(problem)" }
         return nil
     }
 }

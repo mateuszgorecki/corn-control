@@ -146,6 +146,12 @@ import Testing
         // Unrelated exceptions leave it in; one on a subdomain keeps it out, as before.
         #expect(domains(["example.com"], ["elsewhere.example/ok"]) == ["example.com"])
         #expect(domains(["example.com"], ["a.example.com/ok"]).isEmpty)
+        // International names are compared in punycode, whichever side spells them out.
+        #expect(domains(["bücher.example", "other.example"], ["xn--bcher-kva.example/ok"]) == ["other.example"])
+        #expect(domains(["xn--bcher-kva.example", "other.example"], ["shop.bücher.example/ok"]) == ["other.example"])
+        #expect(domains(["BÜCHER.example"], ["bücher.example/ok"]).isEmpty)
+        // A wildcard label with international letters overlaps more, never less.
+        #expect(domains(["xn--bcher-kva.example"], ["*ücher.example/ok"]).isEmpty)
     }
 
     @Test func safeSearchFollowsProtection() {
@@ -177,17 +183,27 @@ import Testing
         defer { try? FileManager.default.removeItem(at: dir) }
         let writer = ResolverWriter(directory: dir.appendingPathComponent("resolver"))
         var files = ResolverFiles.render(filters: [Filter(name: "F", extraDomains: ["a.example"])], lists: { _ in nil }, blockDomains: [])
-        #expect(try writer.write(files).count == 4)
+        #expect(try writer.write(files).count == 5)
         #expect(try writer.write(files).isEmpty)
         files = ResolverFiles.render(filters: [Filter(name: "F", extraDomains: ["a.example"])], lists: { _ in nil }, blockDomains: ["b.example"])
-        #expect(try writer.write(files) == [ResolverFiles.blockDomainsFile])
+        // A block domain changes its own list and the one file the resolver reads.
+        #expect(try writer.write(files) == [ResolverFiles.blockDomainsFile, ResolverFiles.servedBlockedNamesFile])
         let url = writer.directory.appendingPathComponent(ResolverFiles.blockDomainsFile)
         #expect(try String(contentsOf: url, encoding: .utf8).hasSuffix("b.example\n"))
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
         #expect((attrs[.posixPermissions] as? Int) == 0o644)
         // No temporary file is left behind.
         #expect(try FileManager.default.contentsOfDirectory(atPath: writer.directory.path).sorted()
-            == ["allowed-names.txt", "block-domains.txt", "blocked-names.txt", "cloaking-rules.txt"])
+            == ["allowed-names.txt", "block-domains.txt", "blocked-names.txt", "cloaking-rules.txt", "resolver-blocked-names.txt"])
+    }
+
+    @Test func theResolverReadsFilterNamesAndBlockDomainsFromOneFile() {
+        let files = ResolverFiles.render(filters: [Filter(name: "F", extraDomains: ["a.example"]), Filter(name: "Off", enabled: false, extraDomains: ["off.example"])],
+                                         lists: { _ in nil }, blockDomains: ["b.example", "a.example"])
+        #expect(lines(files.servedBlockedNames) == ["a.example", "b.example"])
+        #expect(lines(files.blockedNames) == ["a.example"])
+        #expect(lines(files.blockDomains) == ["a.example", "b.example"])
+        #expect(ResolverFiles.servedFiles == ["resolver-blocked-names.txt", "allowed-names.txt", "cloaking-rules.txt"])
     }
 
     @Test func atomicWriteFailureLeavesTheOldFile() throws {
@@ -419,7 +435,7 @@ import Testing
             == ["filter ID \(block.id.uuidString) is used more than once"])
 
         let json = """
-            {"version": 1, "blocks": [], "filters": [{"id": "F17E0000-0000-4000-8000-0000000000AA", "name": "Fixture",
+            {"version": 1, "blocks": [], "filters": [{"id": "5E5E0000-0000-4000-8000-0000000000AA", "name": "Fixture",
              "sources": [{"url": "http://127.0.0.1:8000/hosts.txt", "format": "hosts"}]}]}
             """
         let config = try JSONDecoder().decode(Configuration.self, from: Data(json.utf8))

@@ -11,16 +11,22 @@ public struct ResolverFiles: Hashable, Sendable {
     public static let blockDomainsFile = "block-domains.txt"
     /// SafeSearch rewrites of the Protection filter (empty when it is off).
     public static let cloakingRulesFile = "cloaking-rules.txt"
+    /// What dnscrypt-proxy reads as its one `blocked_names_file`: the filters' names and the block domains.
+    public static let servedBlockedNamesFile = "resolver-blocked-names.txt"
+    /// The files dnscrypt-proxy reads; a change to any of them restarts it.
+    public static let servedFiles = [servedBlockedNamesFile, allowedNamesFile, cloakingRulesFile]
 
     public var blockedNames: String
     public var allowedNames: String
     public var blockDomains: String
     public var cloakingRules: String
+    public var servedBlockedNames: String
 
     /// File name and contents of every file.
     public var files: [(name: String, contents: String)] {
         [(Self.blockedNamesFile, blockedNames), (Self.allowedNamesFile, allowedNames),
-         (Self.blockDomainsFile, blockDomains), (Self.cloakingRulesFile, cloakingRules)]
+         (Self.blockDomainsFile, blockDomains), (Self.cloakingRulesFile, cloakingRules),
+         (Self.servedBlockedNamesFile, servedBlockedNames)]
     }
 
     static let header = "# Managed by corn-controld; edits are overwritten.\n"
@@ -76,7 +82,7 @@ public struct ResolverFiles: Hashable, Sendable {
         var cloaking = header
         if on.contains(where: { $0.resolver?.safeSearch == true }) { cloaking += safeSearchRules }
         return ResolverFiles(blockedNames: text(blocked), allowedNames: text(allowed), blockDomains: text(blocks),
-                             cloakingRules: cloaking)
+                             cloakingRules: cloaking, servedBlockedNames: text(blocked.union(blocks)))
     }
 
     /// Whether allowlist entry `allow` lets through everything list entry `entry` blocks, so the entry can
@@ -149,12 +155,38 @@ public struct AtomicFileError: Error, CustomStringConvertible {
     public var description: String { "can't write \(path): \(String(cString: strerror(code)))" }
 }
 
+/// Sets and clears the user-immutable flag (`chflags uchg`) of a file.
+public protocol FileFlags: Sendable {
+    /// Sets (`true`) or clears the flag; a missing file is not an error.
+    func setImmutable(_ url: URL, _ on: Bool) throws
+}
+
+/// Writes a file only when its contents change, atomically; with `flags`, the file is kept immutable and
+/// the flag is lifted only for the write.
+public enum GuardedFile {
+    /// Returns whether the file was written.
+    @discardableResult
+    public static func write(_ data: Data, to url: URL, mode: Int = 0o644, flags: (any FileFlags)?) throws -> Bool {
+        if (try? Data(contentsOf: url)) == data {
+            try flags?.setImmutable(url, true)
+            return false
+        }
+        try flags?.setImmutable(url, false)
+        try AtomicFile.write(data, to: url, mode: mode)
+        try flags?.setImmutable(url, true)
+        return true
+    }
+}
+
 /// Writes resolver files into one directory, each only when its contents changed.
 public struct ResolverWriter: Sendable {
     public let directory: URL
+    /// Keeps the files dnscrypt-proxy reads immutable (`nil`: no flags, as in dev mode).
+    public let flags: (any FileFlags)?
 
-    public init(directory: URL) {
+    public init(directory: URL, flags: (any FileFlags)? = nil) {
         self.directory = directory
+        self.flags = flags
     }
 
     /// Writes the files whose contents differ from what is on disk; returns the names written.
@@ -165,10 +197,8 @@ public struct ResolverWriter: Sendable {
         var written: [String] = []
         for (name, contents) in files.files {
             let url = directory.appendingPathComponent(name)
-            let data = Data(contents.utf8)
-            if (try? Data(contentsOf: url)) == data { continue }
-            try AtomicFile.write(data, to: url, mode: 0o644)
-            written.append(name)
+            let locked = ResolverFiles.servedFiles.contains(name) ? flags : nil
+            if try GuardedFile.write(Data(contents.utf8), to: url, flags: locked) { written.append(name) }
         }
         return written
     }
