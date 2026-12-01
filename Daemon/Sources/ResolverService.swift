@@ -5,7 +5,8 @@ import Foundation
 /// list sources when due (conditional requests, last good copy kept on failure) and rewrites the files in
 /// `<store>/resolver` when their contents change. A filter change that loosens what the resolver blocks
 /// waits out the cooldown first (`ResolverCooldown`). The resolver itself (config, service, pf) is kept up
-/// by a `ResolverGuard` on its own queue, since its system calls block. Everything else runs on `queue`.
+/// by a `ResolverGuard` on its own queue, since its system calls block, and so are the browser policies
+/// (`PolicyGuard`, after each guard pass). Everything else runs on `queue`.
 final class ResolverService: @unchecked Sendable {
     /// How often the block domains, due lists and waiting changes are checked.
     static let interval: TimeInterval = 2
@@ -29,6 +30,8 @@ final class ResolverService: @unchecked Sendable {
     private var cooldown: ResolverCooldown
     private let cooldownLength: TimeInterval
     private let resolverGuard: ResolverGuard
+    /// Writes the browser policies; `nil` in dev mode (no system).
+    private let policyGuard: PolicyGuard?
     private let guardQueue = DispatchQueue(label: "pl.mateusz.corncontrol.daemon.resolver")
     /// The guard's state, read on `queue` for status replies.
     private var guardState: ResolverStatus.State
@@ -36,9 +39,11 @@ final class ResolverService: @unchecked Sendable {
     /// The daemon's trusted time; safe to call from any queue.
     private let now: @Sendable () -> Date
 
-    /// `system` nil: dev mode, only files are written. `cooldown`: how long a loosening change waits.
-    init(queue: DispatchQueue, store: URL, names: ResolverNames = .production, system: (any ResolverSystem)?,
-         cooldown: TimeInterval = ResolverCooldown.standard, now: @escaping @Sendable () -> Date,
+    /// `system` nil: dev mode, only files are written and no browser policy. `policies`: the preference
+    /// domains written while Protection is on. `cooldown`: how long a loosening change waits.
+    init(queue: DispatchQueue, store: URL, names: ResolverNames = .production, system: (any ResolverSystem & PolicySystem)?,
+         policies: [DomainPolicy] = BrowserPolicies.production, cooldown: TimeInterval = ResolverCooldown.standard,
+         now: @escaping @Sendable () -> Date,
          inputs: @escaping () -> (filters: [Filter], blockDomains: Set<String>)) {
         self.queue = queue
         self.now = now
@@ -52,6 +57,8 @@ final class ResolverService: @unchecked Sendable {
         self.cooldown = Self.loadCooldown(paths.cooldownState)
         resolverGuard = ResolverGuard(paths: paths, system: system)
         resolverGuard.log = { say($0) }
+        policyGuard = system.map { PolicyGuard(paths: PolicyPaths(store: store), targets: policies, system: $0) }
+        policyGuard?.log = { say($0) }
         guardState = resolverGuard.state
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
@@ -155,6 +162,13 @@ final class ResolverService: @unchecked Sendable {
             resolverGuard.reconcile(settings: settings, reload: reload, at: now())
             let state = resolverGuard.state
             if state != before { say("resolver: \(ResolverStatus(state: state).summary)") }
+            // Protection on (its filter enforced, cooldown included) means the policies are kept; the
+            // 30-second pass also puts back files the system cleared at boot.
+            if let policyGuard {
+                let before = policyGuard.state
+                policyGuard.reconcile(protection: settings != nil)
+                if policyGuard.state != before { say("browser policies: \(policyGuard.state.summary)") }
+            }
             queue.async { [self] in
                 guardState = state
                 guardBusy = false
