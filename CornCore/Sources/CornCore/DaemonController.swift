@@ -11,15 +11,50 @@ public struct DaemonController: Sendable {
     /// Up to when reported use has been accounted for: the cap of the next report starts here. Moves with
     /// the ledger, so a report whose save fails leaves it where it was (unlike the heartbeat above).
     private var meteredUntil: Date?
+    /// When the agent's last report really arrived, kept across restarts through the heartbeat; `nil`
+    /// while none ever did.
+    public private(set) var agentHeardAt: Date?
+    /// Bundle IDs of the browsers the agent last reported, kept across restarts through the heartbeat.
+    public private(set) var reportedBrowsers: Set<String> = []
+    /// Spans when the daemon was not running, from the heartbeat.
+    public private(set) var outages: [DaemonOutage] = []
+    /// At most this many reported browser IDs are kept.
+    static let maxBrowsers = 500
 
-    public init(state: DaemonState = DaemonState(), engine: LockEngine = LockEngine(), lastUsageReport: Date? = nil) {
+    /// `heartbeat` is the one `Heartbeat.started` made at this start: it gives the outages, the agent's
+    /// last report and its browsers.
+    public init(state: DaemonState = DaemonState(), engine: LockEngine = LockEngine(), lastUsageReport: Date? = nil,
+                heartbeat: Heartbeat? = nil) {
         self.state = state
         self.engine = engine
         self.lastUsageReport = lastUsageReport
         meteredUntil = lastUsageReport
+        if let heartbeat {
+            agentHeardAt = heartbeat.agentHeardAt
+            reportedBrowsers = Set(heartbeat.browsers.prefix(Self.maxBrowsers))
+            outages = heartbeat.outages
+        }
     }
 
     public var clock: WeekClock { engine.clock }
+
+    /// The heartbeat to write at `now`.
+    public func heartbeat(at now: Date) -> Heartbeat {
+        Heartbeat(at: now, agentHeardAt: agentHeardAt, browsers: reportedBrowsers.sorted(), outages: outages)
+    }
+
+    /// Since when the agent has been silent, while it is (`usageReportsMissing`): its last report, or the
+    /// daemon's start when it never reported.
+    public func agentSilentSince(at now: Date) -> Date? {
+        guard usageReportsMissing(at: now) else { return nil }
+        return agentHeardAt ?? lastUsageReport
+    }
+
+    /// The browsers the backstop closes at `now`: in force while the agent is silent and a blocking block
+    /// needs to see paths or exceptions.
+    public func browserBackstop(at now: Date) -> BrowserBackstop? {
+        BrowserBackstop(agentSilent: usageReportsMissing(at: now), policy: policy(at: now), reportedIDs: reportedBrowsers)
+    }
 
     /// Whether the agent has been silent for longer than `Metering.silenceLimit` (fail closed).
     public func usageReportsMissing(at now: Date) -> Bool {
@@ -64,7 +99,9 @@ public struct DaemonController: Sendable {
         guard report.at <= now.addingTimeInterval(Metering.futureTolerance) else { return false }
         let since = meteredUntil ?? now
         lastUsageReport = now
+        agentHeardAt = now
         meteredUntil = now
+        if let browsers = report.browsers { reportedBrowsers = Set(browsers.prefix(Self.maxBrowsers)) }
         _ = state.usage.record(report, since: since, at: now, configuration: state.configuration, clock: clock)
         return true
     }
@@ -89,7 +126,9 @@ public struct DaemonController: Sendable {
         let filters = state.configuration.filters.map {
             FilterStatus(id: $0.id, name: $0.name, enabled: $0.enabled, lock: lockStatus($0, at: now))
         }
-        return StatusReport(at: now, blocks: blocks, usageReportsMissing: usageReportsMissing(at: now), filters: filters)
+        return StatusReport(at: now, blocks: blocks, usageReportsMissing: usageReportsMissing(at: now), filters: filters,
+                            agentSilentSince: agentSilentSince(at: now), browsersClosed: browserBackstop(at: now) != nil,
+                            outages: outages)
     }
 
     func lockStatus(_ b: some Lockable, at now: Date) -> BlockStatus.LockStatus {

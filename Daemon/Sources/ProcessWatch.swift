@@ -68,18 +68,20 @@ enum TeamSignature {
 final class ProcessWatch: @unchecked Sendable {
     private let queue: DispatchQueue
     private let interval: TimeInterval
-    private let policy: () -> EffectivePolicy
+    private let inputs: () -> (policy: EffectivePolicy, browsers: BrowserBackstop?)
     private let now: () -> Date
     private var backstop: ProcessBackstop
     private var timer: DispatchSourceTimer?
     private var bundleIDs = BundleIDReader()
+    private var engines = BrowserEngineReader()
 
+    /// `inputs` gives the policy and the browsers to close at each pass.
     init(queue: DispatchQueue, backstop: ProcessBackstop, interval: TimeInterval = 2, now: @escaping () -> Date,
-         policy: @escaping () -> EffectivePolicy) {
+         inputs: @escaping () -> (policy: EffectivePolicy, browsers: BrowserBackstop?)) {
         self.queue = queue
         self.now = now
         self.interval = interval
-        self.policy = policy
+        self.inputs = inputs
         self.backstop = backstop
     }
 
@@ -93,15 +95,16 @@ final class ProcessWatch: @unchecked Sendable {
 
     /// One pass. On `queue`.
     private func check() {
-        let policy = policy()
-        // Nothing to list while no blocking block has app rules.
-        let processes = policy.hasBlockingAppRules ? ProcessList.all() : []
-        let actions = backstop.step(processes: processes, policy: policy, bundleID: { bundleIDs.bundleID(of: $0) }, at: now())
+        let (policy, browsers) = inputs()
+        // Nothing to list while no blocking block has app rules and browsers are left alone.
+        let processes = ProcessBackstop.needsProcesses(policy: policy, browsers: browsers) ? ProcessList.all() : []
+        let actions = backstop.step(processes: processes, policy: policy, browsers: browsers,
+                                    bundleID: { bundleIDs.bundleID(of: $0) }, engine: { engines.engine(of: $0) }, at: now())
         for action in actions {
             let p = action.process
             // The pid read again right before the signal: same process, still blocked, not protected.
-            guard backstop.confirm(action, current: ProcessList.entry(p.pid), policy: policy,
-                                   bundleID: { bundleIDs.bundleID(of: $0) })
+            guard backstop.confirm(action, current: ProcessList.entry(p.pid), policy: policy, browsers: browsers,
+                                   bundleID: { bundleIDs.bundleID(of: $0) }, engine: { engines.engine(of: $0) })
             else { continue }
             switch action {
             case let .terminate(p, block):

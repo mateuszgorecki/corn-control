@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end check of the dev daemon over XPC: import, status, lock refusal, unlock delay, restart, clock tampering.
+# End-to-end check of the dev daemon over XPC: import, status, lock refusal, unlock delay, restart, outage record,
+# clock tampering.
 # Takes up to 2 min (the fixture's delay lock is 1 minute, then the next minute tick). Needs a GUI or user launchd session.
 #
 #   Daemon/Tests/dev-smoke.sh [CORN_CONTROLD] [CORNCTL]
@@ -46,10 +47,15 @@ ctl add-site Social more.example
 ctl unlock Social
 if ctl remove-site Social social.example 2>/dev/null; then fail "remove-site succeeded before the delay"; fi
 
-# Restart: config, the pending delay and the ledger survive.
+# Restart: config, the pending delay and the ledger survive. The heartbeat is set back 10 minutes, as if the
+# daemon had not been running since then: status shows the outage.
 stop
+cat >"$store/heartbeat.json" <<EOF
+{"at": $(($(date +%s) - 600))}
+EOF
 start
 out="$(ctl status)"; echo "$out"
+grep -q "the daemon was not running from " <<<"$out" || fail "status should show the outage"
 grep -q "Social: blocking · unlock pending" <<<"$out" || fail "pending unlock lost on restart"
 grep -q "Video: allowance, 7 min left" <<<"$out" || fail "ledger lost on restart"
 ctl list | grep -q "more.example" || fail "added site lost on restart"

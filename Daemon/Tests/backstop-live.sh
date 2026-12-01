@@ -10,8 +10,13 @@
 #      process and a second daemon from the copy (`--no-backstop`, launcher and served process) are never
 #      closed. The foreign executable is closed in a team-signed build (only our signature spares a
 #      process there) and spared in a dev build (ad-hoc signed: our paths are spared).
+#   4. a fake browser (a bundle with a Gecko engine file, running a copy of /bin/sleep) under a path rule
+#      ("Video paths"), with the agent running as a launchd job: it stays open while the agent reports, and
+#      is closed within about 65 s after `launchctl bootout` of the agent; status then says since when the
+#      agent is silent and that browsers are closed. Every other browser of this user that runs then is
+#      closed too (that is the feature), so quit the ones you need first.
 # The dev daemon runs unprivileged and may only close this user's processes; that is all this needs.
-# The script prints which kind of build the daemon's backstop runs as. Takes about 1.5 minutes.
+# The script prints which kind of build the daemon's backstop runs as. Takes about 4 minutes.
 #
 #   [PRODUCTS=dir] [CORNCTL=path] [REQUIRE_TEAM_SIGNED=1] Daemon/Tests/backstop-live.sh [CORN_CONTROLD] [CORNCTL]
 #
@@ -42,7 +47,9 @@ stop_second() {
   if [[ -n "$second" ]]; then kill -TERM "$second" 2>/dev/null || true; wait "$second" 2>/dev/null || true; second=""; fi
   pkill -f -- "--dev-serve .*$tag/second" 2>/dev/null || true
 }
-cleanup() { stop_second; stop; pkill -x Calculator 2>/dev/null || true; pkill -f "$tag/install/" 2>/dev/null || true; rm -rf "$work"; }
+agent_label="corn-control-backstop-agent.$tag"
+stop_agent() { launchctl bootout "gui/$(id -u)/$agent_label" 2>/dev/null || true; }
+cleanup() { stop_agent; stop_second; stop; pkill -x Calculator 2>/dev/null || true; pkill -f "$tag/install/" 2>/dev/null || true; rm -rf "$work"; }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; echo "--- daemon log" >&2; cat "$work"/daemon-*.out >&2 || true; exit 1; }
 ctl() { "$cornctl" --dev "$store" "$@"; }
@@ -152,5 +159,55 @@ fi
 kill "$foreign" 2>/dev/null || true
 wait "$foreign" 2>/dev/null || true
 stop_second
-grep -E "closing|force-killing|no usage reports" "$work"/daemon-*.out
+# 4. A path rule and the agent stopped: browsers are closed once the agent has been silent for 60 s.
+agent="$app/Contents/Library/LoginItems/CornControlAgent.app/Contents/MacOS/CornControlAgent"
+[[ -x "$agent" ]] || fail "no agent at $agent"
+browser="$work/browser/Fake Browser.app"
+mkdir -p "$browser/Contents/MacOS"
+cp /bin/sleep "$browser/Contents/MacOS/fake-browser"
+: >"$browser/Contents/MacOS/XUL"
+/usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string org.example.fake-browser" "$browser/Contents/Info.plist" >/dev/null
+start browsers "" "$root/Daemon/Tests/backstop-browsers.json"
+ctl enable "Video paths"
+cat >"$work/agent.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$agent_label</string>
+  <key>ProgramArguments</key><array><string>$agent</string><string>--dev</string><string>$store</string></array>
+  <key>KeepAlive</key><true/>
+  <key>RunAtLoad</key><true/>
+</dict></plist>
+EOF
+launchctl bootstrap "gui/$(id -u)" "$work/agent.plist" || fail "can't start the agent as a launchd job"
+for _ in $(seq 100); do grep -qs "connected to" "$store/agent.log" && break; sleep 0.2; done
+grep -qs "connected to" "$store/agent.log" || fail "the agent did not connect: $(cat "$store/agent.log" 2>/dev/null)"
+"$browser/Contents/MacOS/fake-browser" 600 &
+fake=$!
+fake_alive() { kill -0 "$fake" 2>/dev/null && [[ "$(ps -o comm= -p "$fake" 2>/dev/null)" == *fake-browser ]]; }
+# Longer than the silence limit counted from the daemon's start: reports keep the browser open.
+t0=$(now_ms)
+while (($(now_ms) - t0 < 70000)); do
+  fake_alive || fail "the fake browser was closed while the agent reported"
+  sleep 0.5
+done
+! ctl status | grep -q "the agent has been silent" || fail "status says the agent is silent while it reports: $(ctl status)"
+echo "browsers: the fake browser stays open for 70 s while the agent reports"
+stop_agent
+t0=$(now_ms)
+while (($(now_ms) - t0 < 75000)); do fake_alive || break; sleep 0.2; done
+! fake_alive || fail "the fake browser still runs 75 s after the agent was booted out"
+after=$((($(now_ms) - t0) / 1000))
+echo "browsers: the fake browser was closed ${after} s after the agent was booted out"
+((after >= 54 && after <= 67)) || fail "closed after ${after} s; expected about 60 s (the silence limit)"
+wait "$fake" 2>/dev/null || true
+logged "closing fake-browser \(pid $fake, .*\): blocked by Video paths" browsers || fail "the daemon did not log closing the fake browser"
+logged "the agent is silent and Video paths has paths or exceptions: closing browsers" browsers \
+  || fail "the daemon did not log that it closes browsers"
+out="$(ctl status)"
+grep -q "the agent has been silent since .*: browsers are closed while a block with paths or exceptions is active" <<<"$out" \
+  || fail "status: $out"
+stop
+
+grep -E "closing|force-killing|no usage reports|closing browsers" "$work"/daemon-*.out
 echo "backstop-live: ok ($kind)"

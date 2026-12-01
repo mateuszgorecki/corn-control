@@ -137,8 +137,36 @@ extension EffectivePolicy {
     }
 }
 
+/// Browsers as blocked apps while the agent is silent: no one reads their tabs then, so a block with a path
+/// rule or an exception (which DNS can't enforce) would be lifted by stopping the agent. A browser is an app
+/// whose bundle the agent last reported as one, or that embeds a browser engine
+/// (`BrowserClassifier.engine`), never one of `BrowserClassifier.nonBrowsers`.
+public struct BrowserBackstop: Hashable, Sendable {
+    /// The block browsers are closed for.
+    public var block: Block
+    /// Bundle IDs of the browsers the agent last reported.
+    public var reportedIDs: Set<String>
+
+    /// In force only while the agent is silent and a blocking block of `policy` needs to see paths or exceptions.
+    public init?(agentSilent: Bool, policy: EffectivePolicy, reportedIDs: Set<String>) {
+        guard agentSilent, let block = policy.urlVisibilityBlock else { return nil }
+        self.block = block
+        self.reportedIDs = reportedIDs
+    }
+
+    /// Whether a bundle with `bundleID` that embeds `engine` is a browser.
+    public func isBrowser(bundleID: String?, engine: BrowserEngine?) -> Bool {
+        if let id = bundleID?.lowercased(), BrowserClassifier.nonBrowsers.contains(where: { $0.lowercased() == id }) {
+            return false
+        }
+        if engine != nil { return true }
+        guard let bundleID else { return false }
+        return reportedIDs.contains(bundleID)
+    }
+}
+
 /// The daemon's process backstop: closes processes the policy's blocking app rules catch, so a blocked
-/// app is closed even when the agent is not running. SIGTERM first, SIGKILL after `grace` seconds if the
+/// app is closed even when the agent is not running; while a `BrowserBackstop` is in force, browsers too. SIGTERM first, SIGKILL after `grace` seconds if the
 /// same process is still there and still blocked. Pure: the daemon lists processes and sends the signals.
 public struct ProcessBackstop: Sendable {
     /// A signal to send, and why. The daemon `confirm`s it against a fresh read of the pid right before.
@@ -181,28 +209,46 @@ public struct ProcessBackstop: Sendable {
                                grace: grace, signedByUs: signedByUs ?? { _ in false })
     }
 
-    /// The blocking block that catches the process, unless it is protected.
-    public func block(for p: ProcessEntry, policy: EffectivePolicy, bundleID: (String) -> String?) -> Block? {
+    /// The blocking block that catches the process, unless it is protected. With `browsers` in force, a
+    /// process inside a browser bundle is caught by its block; `engine` reads the engine a bundle embeds.
+    public func block(for p: ProcessEntry, policy: EffectivePolicy, browsers: BrowserBackstop? = nil,
+                      bundleID: (String) -> String?, engine: (String) -> BrowserEngine? = { _ in nil }) -> Block? {
         if protected.protects(p) { return nil }
-        for identity in p.identities(bundleID: bundleID) {
+        let identities = p.identities(bundleID: bundleID)
+        for identity in identities {
             if let block = policy.blockingBlock(for: identity) { return signedByUs(p) ? nil : block }
+        }
+        // A bare executable (no bundle) is never a browser.
+        if let browsers, !p.bundlePaths.isEmpty {
+            for identity in identities {
+                if browsers.isBrowser(bundleID: identity.bundleID, engine: engine(identity.path)) {
+                    return signedByUs(p) ? nil : browsers.block
+                }
+            }
         }
         return nil
     }
 
+    /// Whether processes need to be listed at all: a blocking block has app rules, or browsers are closed.
+    public static func needsProcesses(policy: EffectivePolicy, browsers: BrowserBackstop?) -> Bool {
+        policy.hasBlockingAppRules || browsers != nil
+    }
+
     /// The signals to send now for `processes` under `policy` (the daemon's own, allowances suspended while
-    /// the agent is silent). A process is sent SIGTERM once, then SIGKILL every `grace` seconds while it
-    /// stays; one that quit or is no longer blocked is forgotten.
-    public mutating func step(processes: [ProcessEntry], policy: EffectivePolicy,
-                              bundleID: (String) -> String?, at now: Date) -> [Action] {
-        guard policy.hasBlockingAppRules else {
+    /// the agent is silent) and `browsers`. A process is sent SIGTERM once, then SIGKILL every `grace`
+    /// seconds while it stays; one that quit or is no longer blocked is forgotten.
+    public mutating func step(processes: [ProcessEntry], policy: EffectivePolicy, browsers: BrowserBackstop? = nil,
+                              bundleID: (String) -> String?, engine: (String) -> BrowserEngine? = { _ in nil },
+                              at now: Date) -> [Action] {
+        guard Self.needsProcesses(policy: policy, browsers: browsers) else {
             signalled = [:]
             return []
         }
         var actions: [Action] = []
         var still: [ProcessEntry.Generation: Date] = [:]
         for p in processes {
-            guard let block = block(for: p, policy: policy, bundleID: bundleID) else { continue }
+            guard let block = block(for: p, policy: policy, browsers: browsers, bundleID: bundleID, engine: engine)
+            else { continue }
             if let earlier = signalled[p.generation] {
                 // A clock that went back must not postpone the SIGKILL.
                 let waited = now.timeIntervalSince(earlier)
@@ -223,10 +269,39 @@ public struct ProcessBackstop: Sendable {
 
     /// Whether `action` may still be sent: `current` (the pid read again just before the signal) is the
     /// same process generation, and is still blocked and unprotected under `policy`.
-    public func confirm(_ action: Action, current: ProcessEntry?, policy: EffectivePolicy,
-                        bundleID: (String) -> String?) -> Bool {
+    public func confirm(_ action: Action, current: ProcessEntry?, policy: EffectivePolicy, browsers: BrowserBackstop? = nil,
+                        bundleID: (String) -> String?, engine: (String) -> BrowserEngine? = { _ in nil }) -> Bool {
         guard let current, current.generation == action.process.generation else { return false }
-        return block(for: current, policy: policy, bundleID: bundleID) != nil
+        return block(for: current, policy: policy, browsers: browsers, bundleID: bundleID, engine: engine) != nil
+    }
+}
+
+/// Reads which browser engine a bundle embeds for the backstop (`BrowserClassifier.engine`), cached per
+/// bundle while its `Contents/MacOS` and `Contents/Frameworks` folders are unchanged.
+public struct BrowserEngineReader {
+    struct Stamp: Hashable {
+        var device: Int64, inode: UInt64, modified: Int64, modifiedNanos: Int64
+    }
+
+    private var cache: [String: (stamps: [Stamp?], engine: BrowserEngine?)] = [:]
+
+    public init() {}
+
+    /// The engine the bundle at `bundlePath` embeds, if any.
+    public mutating func engine(of bundlePath: String) -> BrowserEngine? {
+        let stamps = BrowserClassifier.engineFolders.map { Self.stamp(bundlePath + "/" + $0) }
+        if let known = cache[bundlePath], known.stamps == stamps { return known.engine }
+        let engine = BrowserClassifier.engine(contents: BrowserClassifier.contents(ofBundle: bundlePath))
+        if cache.count > 2000 { cache = [:] }
+        cache[bundlePath] = (stamps, engine)
+        return engine
+    }
+
+    static func stamp(_ path: String) -> Stamp? {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return nil }
+        return Stamp(device: Int64(st.st_dev), inode: UInt64(st.st_ino),
+                     modified: Int64(st.st_mtimespec.tv_sec), modifiedNanos: Int64(st.st_mtimespec.tv_nsec))
     }
 }
 

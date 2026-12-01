@@ -61,10 +61,13 @@ public struct EffectivePolicy: Sendable {
     }
 
     /// Whether any blocking rule needs to see paths or exceptions, so browsers the agent can't read must be closed.
-    public var needsURLVisibility: Bool {
-        active.contains { a in
+    public var needsURLVisibility: Bool { urlVisibilityBlock != nil }
+
+    /// The first blocking block with a path rule or an exception (DNS can't enforce it), if any.
+    public var urlVisibilityBlock: Block? {
+        active.first { a in
             a.isBlocking && (a.block.web.contains { !$0.domainOnly } || !a.block.exceptions.isEmpty)
-        }
+        }?.block
     }
 
     /// Domains that can safely be blocked in DNS: domain-only rules of blocking blocks with no exception

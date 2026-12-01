@@ -20,6 +20,8 @@ final class PolicyFeed: @unchecked Sendable {
     private var reachable: Bool?
     private var reportsFailing = false
     private var timers: [DispatchSourceTimer] = []
+    /// Bundle IDs of the browsers the agent knows, sent with every report; every access holds `lock`.
+    private var browsers: [String] = []
 
     init(endpoint: DaemonEndpoint, interval: TimeInterval = 2, reportInterval: TimeInterval = 5) {
         client = DaemonClient(endpoint: endpoint, timeout: 5)
@@ -53,6 +55,12 @@ final class PolicyFeed: @unchecked Sendable {
     /// The lock state per block from the last known daemon state (empty before the first answer).
     func lockStates() -> [UUID: LockState] {
         lock.withLock { account.state?.locks ?? [:] }
+    }
+
+    /// The browsers to name in the next reports.
+    func setBrowsers(_ ids: Set<String>) {
+        let sorted = ids.sorted()
+        lock.withLock { browsers = sorted }
     }
 
     /// Counts one meter tick (see `UsageMeter.tick`); returns the blocks counted.
@@ -96,9 +104,9 @@ final class PolicyFeed: @unchecked Sendable {
             reportsFailing = true
             return
         }
-        let seconds = lock.withLock { account.takeReport() }
+        let (seconds, browsers) = lock.withLock { (account.takeReport(), browsers) }
         do {
-            let reply = try client.send(.reportUsage(UsageReport(seconds: seconds, at: now())))
+            let reply = try client.send(.reportUsage(UsageReport(seconds: seconds, at: now(), browsers: browsers)))
             if case let .failed(why) = reply {
                 // Not recorded: read the daemon's time again before the next try.
                 lock.withLock { anchorDoubted = true }

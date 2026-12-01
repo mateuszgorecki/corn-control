@@ -107,6 +107,9 @@ struct MenuBarContent: View {
                 Text("The agent isn't reporting use: allowances count as used up")
             }
         }
+        ForEach(model.status?.silenceLines ?? [], id: \.self) { line in
+            Text(line.prefix(1).uppercased() + line.dropFirst())
+        }
         Divider()
         Button("Open corn-control") {
             openWindow(id: "main")

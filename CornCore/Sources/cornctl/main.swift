@@ -103,6 +103,7 @@ func status(_ client: DaemonClient) throws {
     if let c = report.clock {
         print("clock tampering since \(c.since.formatted(date: .abbreviated, time: .shortened)): \(c.summary)")
     }
+    for line in report.silenceLines { print(line) }
     for b in active {
         let what: String
         switch b.activity {
