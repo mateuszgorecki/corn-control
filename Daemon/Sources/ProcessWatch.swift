@@ -40,9 +40,10 @@ enum ProcessList {
 
 /// Code-signature check of a running process against our team's requirement.
 enum TeamSignature {
-    /// `nil` when the daemon has no team (dev, ad-hoc): then nothing counts as signed by us.
-    static func checker(team: String?) -> @Sendable (ProcessEntry) -> Bool {
-        guard let team, ClientCheck.isTeamID(team) else { return { _ in false } }
+    /// `nil` when the daemon has no team (dev, ad-hoc). With a team whose requirement can't be built nothing
+    /// counts as signed by us (and nothing is protected by path either).
+    static func checker(team: String?) -> (@Sendable (ProcessEntry) -> Bool)? {
+        guard let team, ClientCheck.isTeamID(team) else { return nil }
         var requirement: SecRequirement?
         guard SecRequirementCreateWithString(ClientCheck.clientRequirement(team: team) as CFString, [], &requirement) == errSecSuccess,
               let requirement
@@ -121,13 +122,19 @@ final class ProcessWatch: @unchecked Sendable {
 }
 
 extension ProcessBackstop {
-    /// The backstop of this daemon: its pid and install, our team's signature, and `onlyUID` to limit the
-    /// dev daemon to its user's processes.
+    /// The backstop of this daemon: its pid, our team's signature in a team-signed build (its install by path
+    /// in a dev build), and `onlyUID` to limit the dev daemon to its user's processes.
     static func current(onlyUID: UInt32?) -> ProcessBackstop {
         let daemon = Bundle.main.executablePath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
             ?? CommandLine.arguments[0]
-        let protected = ProtectedProcesses(ownPID: getpid(), ownPaths: ProtectedProcesses.ownPaths(daemon: daemon),
-                                           onlyUID: onlyUID)
-        return ProcessBackstop(protected: protected, signedByUs: TeamSignature.checker(team: CodeSigning.ownTeamID()))
+        let signedByUs = TeamSignature.checker(team: CodeSigning.ownTeamID())
+        var backstop = ProcessBackstop.forDaemon(daemon, pid: getpid(), onlyUID: onlyUID, signedByUs: signedByUs)
+        // The kernel reports executables by their real path (`CornCore/.build/debug` is a symlink).
+        let paths = backstop.protected.ownPaths
+        backstop.protected.ownPaths.formUnion(paths.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path })
+        say(signedByUs == nil
+            ? "backstop: dev build, our own executables are spared by path"
+            : "backstop: team-signed build, our own executables are spared only for our team's signature")
+        return backstop
     }
 }

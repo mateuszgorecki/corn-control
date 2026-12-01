@@ -11,7 +11,7 @@ import Testing
         return times.map { t in
             let policy = EffectivePolicy(configuration: configuration, at: t, usage: usage, clock: warsaw)
             let due = planner.due(policy: policy, clock: warsaw)
-            for n in due { if refuse { planner.refused(n.key, at: t) } else { planner.delivered(n.key, at: t) } }
+            for n in due { if refuse { planner.refused(n.key, handedOut: t, at: t) } else { planner.delivered(n.key, at: t) } }
             return due.map(\.title)
         }
     }
@@ -41,7 +41,7 @@ import Testing
         #expect(first.map(\.title) == ["Video: allowance used up"])
         #expect(due(&p, t + 1).isEmpty)  // in flight
         #expect(p.posted.isEmpty)
-        p.refused(first[0].key, at: t + 1)
+        p.refused(first[0].key, handedOut: t, at: t + 1)
         #expect(due(&p, t + 30).isEmpty)
         #expect(NoticePlanner(posted: p.posted).posted.isEmpty)  // a restart now would try it again
         let retry = due(&p, t + 61)
@@ -73,14 +73,14 @@ import Testing
         var p = NoticePlanner()
         let key = try #require(due(&p, t).first).key
         #expect(p.refusals(of: key) == 0)
-        p.refused(key, at: t)
+        p.refused(key, handedOut: t, at: t)
         #expect(due(&p, t + 59).isEmpty)
         #expect(due(&p, t + 60).map(\.key) == [key])
         #expect(p.refusals(of: key) == 1)
-        p.refused(key, at: t + 60)
+        p.refused(key, handedOut: t + 60, at: t + 60)
         #expect(due(&p, t + 179).isEmpty)
         #expect(due(&p, t + 180).map(\.key) == [key])
-        p.refused(key, at: t + 180)
+        p.refused(key, handedOut: t + 180, at: t + 180)
         #expect(due(&p, t + 419).isEmpty)
         // Allowed in System Settings meanwhile: the next evaluation tries it again.
         p.permissionChanged(at: t + 200)
@@ -89,17 +89,17 @@ import Testing
         // The wait stops growing at an hour.
         var at = t + 201
         for _ in 0..<10 {
-            p.refused(key, at: at)
+            p.refused(key, handedOut: at, at: at)
             at = try #require(p.attempts[key]).until
             _ = due(&p, at)
         }
-        p.refused(key, at: at)
+        p.refused(key, handedOut: at, at: at)
         #expect(p.attempts[key]?.until == at + NoticeTiming.retryLimit)
         // A notice in flight isn't touched by a permission change.
         _ = due(&p, at + NoticeTiming.retryLimit)
         p.permissionChanged(at: at + NoticeTiming.retryLimit + 1)
         #expect(due(&p, at + NoticeTiming.retryLimit + 2).isEmpty)
-        p.refused(key, at: at + NoticeTiming.retryLimit + 2)
+        p.refused(key, handedOut: at + NoticeTiming.retryLimit, at: at + NoticeTiming.retryLimit + 2)
         // The allowance has time again (e.g. its use was corrected): the refused notice no longer applies and
         // is dropped; nothing of it is left to retry.
         #expect(due(&p, at + NoticeTiming.retryLimit + 3, used: 0).isEmpty)
@@ -130,6 +130,44 @@ import Testing
         p.delivered(key, at: t + 200)
         #expect(due(&p, t + 300).isEmpty)
         #expect(p.attempts.isEmpty)
+    }
+
+    /// A refusal answers one hand-out: one that comes back after the timeout already counted it, or after the
+    /// retry was handed out, changes nothing; the retry's own refusal still counts.
+    @Test func aLateRefusalDoesNotOverwriteARetryInFlight() throws {
+        let video = Block(name: "Video", web: ["video.example"], continuousBreak: .allowance(minutes: 30, reset: .week))
+        let t = local(2026, 12, 1, 18, 0)
+        let period = try #require(video.allowancePeriod(at: t, clock: warsaw)).period
+        let configuration = Configuration(blocks: [video])
+        func due(_ p: inout NoticePlanner, _ at: Date) -> [Notice] {
+            p.due(policy: EffectivePolicy(configuration: configuration, at: at, usage: [period: 1800], clock: warsaw), clock: warsaw)
+        }
+        var p = NoticePlanner()
+        let key = try #require(due(&p, t).first).key
+        // No answer by the timeout: counted as refused once.
+        #expect(due(&p, t + NoticeTiming.answerTimeout).isEmpty)
+        #expect(p.refusals(of: key) == 1)
+        let retryAt = try #require(p.attempts[key]).until
+        // The first post's refusal arrives late, before the retry: already counted.
+        p.refused(key, handedOut: t, at: t + NoticeTiming.answerTimeout + 5)
+        #expect(p.refusals(of: key) == 1)
+        #expect(p.attempts[key]?.until == retryAt)
+        // The retry is handed out; the first post's refusal arrives again, later still: the retry stays in flight.
+        #expect(due(&p, retryAt).map(\.key) == [key])
+        p.refused(key, handedOut: t, at: retryAt + 5)
+        #expect(p.attempts[key]?.until == .distantFuture)
+        #expect(p.refusals(of: key) == 1)
+        #expect(due(&p, retryAt + 10).isEmpty)
+        // The retry's own refusal counts.
+        p.refused(key, handedOut: retryAt, at: retryAt + 10)
+        #expect(p.refusals(of: key) == 2)
+        #expect(p.attempts[key]?.until == retryAt + 10 + 2 * NoticeTiming.retryAfter)
+        // After a delivery a refusal of an older hand-out changes nothing.
+        #expect(due(&p, retryAt + 10 + 2 * NoticeTiming.retryAfter).map(\.key) == [key])
+        p.delivered(key, at: retryAt + 300)
+        p.refused(key, handedOut: retryAt + 10 + 2 * NoticeTiming.retryAfter, at: retryAt + 301)
+        #expect(p.attempts.isEmpty)
+        #expect(due(&p, retryAt + 400).isEmpty)
     }
 
     /// The exact trace of a configuration edit landing between two reads: an unlocked continuous block blocks

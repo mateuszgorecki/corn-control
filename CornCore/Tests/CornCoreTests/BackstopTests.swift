@@ -100,8 +100,11 @@ import Testing
         #expect(backstop.block(for: entry(30, calculator), policy: everything, bundleID: bundleID)?.name == "All")
     }
 
-    @Test func neverClosesTheDaemonTheAgentTheAppOrCornctl() {
+    /// The executables of a dev build, which is ad-hoc signed, are spared by their exact paths.
+    @Test func devBuildSparesItsOwnExecutablesByPath() {
         let everything = policy([Block(name: "All", apps: [.folder(path: "/")])])
+        let installed = ProcessBackstop.forDaemon("/Applications/CornControl.app/Contents/MacOS/corn-controld", pid: 400,
+                                                  signedByUs: nil)
         let own = [
             entry(400, "/somewhere/else/corn-controld"),  // own pid
             entry(401, "/Applications/CornControl.app/Contents/MacOS/corn-controld"),  // own path, another pid
@@ -110,17 +113,61 @@ import Testing
             entry(404, "/Applications/CornControl.app/Contents/MacOS/cornctl"),
             entry(405, "/Applications/CornControl.app/Contents/Helpers/cornctl"),
         ]
-        let backstop = ProcessBackstop(protected: ours)
         for p in own {
+            #expect(installed.block(for: p, policy: everything, bundleID: bundleID) == nil, "\(p.path)")
+        }
+        // A dev daemon protects the app built next to it and, built in the checkout, `cornctl` from `swift build`.
+        let checkout = "/Users/someone/corn-control"
+        let dev = ProcessBackstop.forDaemon(checkout + "/.build/xcode/Build/Products/Debug/corn-controld", pid: 400,
+                                            signedByUs: nil)
+        for path in [
+            checkout + "/.build/xcode/Build/Products/Debug/CornControl.app/Contents/Library/LoginItems/CornControlAgent.app/Contents/MacOS/CornControlAgent",
+            checkout + "/CornCore/.build/debug/cornctl",
+            checkout + "/CornCore/.build/release/cornctl",
+        ] {
+            #expect(dev.block(for: entry(410, path), policy: everything, bundleID: bundleID) == nil, "\(path)")
+        }
+        #expect(dev.block(for: entry(411, checkout + "/CornCore/.build/debug/other"), policy: everything, bundleID: bundleID)?.name == "All")
+        #expect(ProtectedProcesses.ownPaths(daemon: "/Users/someone/Build/Debug/corn-controld")
+            .allSatisfy { !$0.contains("CornCore/.build") })
+    }
+
+    /// In a team-signed build only our team's signature on the running executable spares it (and the daemon's
+    /// own pid): a foreign executable put at a path inside the install is closed like any other.
+    @Test func teamSignedBuildSparesOnlyOurSignature() {
+        let everything = policy([Block(name: "All", apps: [.folder(path: "/")])])
+        let apps = policy([Block(name: "Apps", apps: [.folder(path: "/Applications")])])
+        let signed: Set<Int32> = [401, 402, 403, 404, 406]
+        let backstop = ProcessBackstop.forDaemon("/Applications/CornControl.app/Contents/MacOS/corn-controld", pid: 400,
+                                                 signedByUs: { signed.contains($0.pid) })
+        #expect(backstop.protected.ownPaths.isEmpty)
+        let ours = [
+            entry(400, "/Applications/CornControl.app/Contents/MacOS/corn-controld"),  // own pid
+            entry(401, "/Applications/CornControl.app/Contents/MacOS/corn-controld"),
+            entry(402, "/Applications/CornControl.app/Contents/MacOS/CornControl"),
+            entry(403, "/Applications/CornControl.app/Contents/Library/LoginItems/CornControlAgent.app/Contents/MacOS/CornControlAgent"),
+            entry(404, "/Applications/CornControl.app/Contents/Helpers/cornctl"),
+            entry(406, "/Users/someone/Tools/cornctl"),  // ours wherever it lives
+        ]
+        for p in ours {
             #expect(backstop.block(for: p, policy: everything, bundleID: bundleID) == nil, "\(p.path)")
         }
-        // A dev daemon protects the app built next to it.
-        let dev = ProtectedProcesses.ownPaths(daemon: "/Users/someone/Build/Debug/corn-controld")
-        #expect(dev.contains("/Users/someone/Build/Debug/CornControl.app/Contents/Library/LoginItems/CornControlAgent.app/Contents/MacOS/CornControlAgent"))
-        // Code signed by our team: protected wherever it lives, checked only for processes a rule catches.
-        let signed = ProcessBackstop(protected: ours, signedByUs: { $0.pid == 406 })
-        #expect(signed.block(for: entry(406, "/Users/someone/Tools/cornctl"), policy: everything, bundleID: bundleID) == nil)
-        #expect(signed.block(for: entry(407, "/Users/someone/Tools/cornctl"), policy: everything, bundleID: bundleID)?.name == "All")
+        // Foreign executables at our paths: not signed by us, so a matching rule closes them.
+        for path in [
+            "/Applications/CornControl.app/Contents/Helpers/cornctl",
+            "/Applications/CornControl.app/Contents/MacOS/cornctl",
+            "/Applications/CornControl.app/Contents/MacOS/corn-controld",
+            "/Applications/CornControl.app/Contents/Library/LoginItems/CornControlAgent.app/Contents/MacOS/CornControlAgent",
+        ] {
+            #expect(backstop.block(for: entry(420, path), policy: apps, bundleID: bundleID)?.name == "Apps", "\(path)")
+        }
+        #expect(backstop.block(for: entry(407, "/Users/someone/Tools/cornctl"), policy: everything, bundleID: bundleID)?.name == "All")
+        // A process the signature check doesn't recognize is signalled only after a fresh read confirms it.
+        var stepping = backstop
+        let foreign = entry(420, "/Applications/CornControl.app/Contents/Helpers/cornctl")
+        let actions = stepping.step(processes: [foreign], policy: apps, bundleID: bundleID, at: local(2026, 12, 1, 10, 0))
+        #expect(actions == [.terminate(foreign, block: "Apps")])
+        #expect(stepping.confirm(actions[0], current: foreign, policy: apps, bundleID: bundleID))
     }
 
     /// A wrapper bundle whose `Info.plist` claims our bundle ID protects nothing: neither the blocked app

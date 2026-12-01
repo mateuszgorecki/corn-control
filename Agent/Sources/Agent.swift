@@ -270,7 +270,7 @@ final class Agent {
                     notices.delivered(notice.key, at: Date())
                     savePosted()
                 } else {
-                    notices.refused(notice.key, at: Date())
+                    notices.refused(notice.key, handedOut: policy.at, at: Date())
                 }
             }
         }
