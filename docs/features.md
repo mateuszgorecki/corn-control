@@ -64,7 +64,7 @@ Later: lock the screen, log out or shut down for a set time or on a schedule, op
 
 ## Statistics and notifications
 
-- Notifications (MVP): block start and end, a warning N minutes ahead, allowance used up.
+- Notifications (MVP): block start and end, a warning N minutes ahead (default 5), a warning when N minutes of allowance are left, allowance used up; each posted once, also across agent restarts.
 - Later: local statistics (time per site and app, blocks hit, time in breaks) with charts and JSON export.
 
 ## Interfaces
