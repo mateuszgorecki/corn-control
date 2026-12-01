@@ -77,14 +77,15 @@ public struct NoticePlanner: Sendable {
                 }
             }
             guard let a = active[block.id], let (period, minutes) = block.allowancePeriod(at: now, clock: clock) else { continue }
+            let periodKey = "\(id)/\(period.reset.rawValue)/\(Int(period.start.timeIntervalSince1970))"
             switch a.state {
             case .blocking:
-                out.append(Notice(key: "out/\(period)", title: "\(block.name): allowance used up",
+                out.append(Notice(key: "out/\(periodKey)", title: "\(block.name): allowance used up",
                                   body: "Its rules block until the allowance resets."))
             case let .metering(_, remaining):
                 // An allowance no longer than the lead would warn the moment it starts: no warning then.
                 if remaining <= lead, TimeInterval(minutes * 60) > lead {
-                    out.append(Notice(key: "low/\(period)", title: "\(block.name): \(Int((remaining / 60).rounded(.up))) min left",
+                    out.append(Notice(key: "low/\(periodKey)", title: "\(block.name): \(Int((remaining / 60).rounded(.up))) min left",
                                       body: "Then its rules block until the allowance resets."))
                 }
             }

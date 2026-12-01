@@ -69,8 +69,10 @@ final class Agent {
 
     func start() {
         feed.start()
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
-            if !granted { AgentLog.say("notifications not allowed; closing apps silently") }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, error in
+            if !granted {
+                AgentLog.say("notifications not allowed; closing apps and changing blocks silently\(error.map { ": \($0.localizedDescription)" } ?? "")")
+            }
         }
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didActivateApplicationNotification] {

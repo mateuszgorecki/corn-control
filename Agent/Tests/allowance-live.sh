@@ -5,14 +5,16 @@
 #   2. a block with a 1-minute allowance on Calculator: it stays open while the allowance lasts and is
 #      closed after about a minute in front;
 #   3. `cornctl status` shows the minutes left, then "allowance used up";
-#   4. the agent posts an "allowance used up" notification for each block, the notification centre lists
-#      it as delivered (read back by the agent, see its log), and a restarted agent doesn't post it again.
+#   4. the agent posts an "allowance used up" notification for each block, once; the notification centre
+#      lists it as delivered (the agent reads it back and logs it); a restarted agent doesn't post it again.
+#      If notifications are not allowed for CornControlAgent (System Settings > Notifications), the check
+#      notes it and accepts the agent's refused post attempt instead, unless REQUIRE_NOTIFICATIONS=1.
 # The agent runs with the dev test switch `--assume-active`, so no input events are needed. The
 # allowances reset per week, so the check doesn't depend on midnight (Monday 00:00 still resets them).
 # Needs the same grants as dev-live.sh (Automation and Accessibility for CornControlAgent, Accessibility
 # for the process running the check). Takes about 3 minutes. Every tab it opens is closed again.
 #
-#   [AGENT_LOG=path] Agent/Tests/allowance-live.sh
+#   [AGENT_LOG=path] [REQUIRE_NOTIFICATIONS=1] Agent/Tests/allowance-live.sh
 #
 # AGENT_LOG keeps a copy of the agent's log (e.g. to see which tier read Safari when Automation for the
 # agent is denied: the site must run out the same way).
@@ -39,7 +41,7 @@ cleanup() {
     else echo "cleanup: Safari's front tab is not the test tab, left it" >&2; fi
   fi
   pkill -x Calculator 2>/dev/null || true
-  if [[ -n "${AGENT_LOG:-}" ]]; then cp "$store/agent.log" "$AGENT_LOG" 2>/dev/null || true; fi
+  if [[ -n "${AGENT_LOG:-}" ]]; then cat "$store/agent-before-restart.log" "$store/agent.log" >"$AGENT_LOG" 2>/dev/null || true; fi
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -112,14 +114,26 @@ for _ in $(seq 20); do ctl status >"$work/status"; grep -q "Calculator: blocking
 cat "$work/status"
 grep -q "Calculator: blocking, allowance used up" "$work/status" || fail "status should show Calculator's allowance used up"
 # 4. Notifications: posted once per used-up allowance and listed by the notification centre.
+denied=""
+if grep -q "notifications not allowed" "$store/agent.log"; then
+  [[ "${REQUIRE_NOTIFICATIONS:-}" != 1 ]] || fail "notifications are not allowed for CornControlAgent"
+  denied=1
+  echo "NOTE: notifications are not allowed for CornControlAgent here; checking the post attempts only" >&2
+fi
 for name in "Example site" Calculator; do
   grep -q "notice due: $name: allowance used up" "$store/agent.log" || fail "no notice for $name's used-up allowance"
-  for _ in $(seq 20); do grep -qE "notification out/[^ ]+ delivered: $name: allowance used up" "$store/agent.log" && break; sleep 0.5; done
-  grep -E "notification out/[^ ]+ [a-z ,]+: $name: allowance used up" "$store/agent.log" || fail "the agent didn't log posting the notice for $name"
-  grep -qE "notification out/[^ ]+ delivered: $name: allowance used up" "$store/agent.log" \
-    || fail "the notification centre doesn't list $name's notice (notifications allowed for CornControlAgent?)"
-  (($(grep -c "notice due: $name: allowance used up" "$store/agent.log") == 1)) || fail "$name's notice was posted twice"
+  (($(grep -c "notice due: $name: allowance used up" "$store/agent.log") == 1)) || fail "$name's notice was due twice"
+  if [[ -n "$denied" ]]; then
+    pattern="notification out/[^ ]+ not posted: .*UNErrorDomain error 1"
+  else
+    pattern="notification out/[^ ]+ delivered: $name: allowance used up"
+  fi
+  # The notice's key, from "notice due: … (key)"; the post result is logged under it.
+  key="$(grep "notice due: $name: allowance used up" "$store/agent.log" | sed -E 's/.*\((out\/[^)]+)\)$/\1/')"
+  for _ in $(seq 20); do grep -E "$pattern" "$store/agent.log" | grep -qF "notification $key " && break; sleep 0.5; done
+  grep -E "$pattern" "$store/agent.log" | grep -F "notification $key " || fail "no logged post result for $name's notice ($key)"
 done
+cp "$store/agent.log" "$store/agent-before-restart.log"
 pkill -f "$agent/Contents/MacOS/CornControlAgent"
 for _ in $(seq 50); do pgrep -f "$agent/Contents/MacOS/CornControlAgent" >/dev/null || break; sleep 0.1; done
 open -n "$agent" --args --dev "$store" --assume-active
@@ -127,5 +141,6 @@ for _ in $(seq 50); do grep -q "policy source updated" "$store/agent.log" 2>/dev
 grep -q "policy source updated" "$store/agent.log" || fail "the restarted agent didn't reach the daemon"
 sleep 4
 ! grep -q "notice due:" "$store/agent.log" || fail "the restarted agent posted a notice again: $(grep "notice due:" "$store/agent.log")"
-echo "notifications: posted once, delivered, not repeated after a restart"
+if [[ -n "$denied" ]]; then result="refused by the system (not allowed)"; else result="delivered"; fi
+echo "notifications: due once, $result, not repeated after a restart"
 echo "allowance-live: ok"

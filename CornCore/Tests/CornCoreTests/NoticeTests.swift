@@ -68,6 +68,16 @@ import Testing
         // The next day is a new period: both may come again.
         let tomorrow = try #require(video.allowancePeriod(at: t + 86400, clock: warsaw)).period
         #expect(run(&p, [video], usage: [tomorrow: 1800], at: [t + 86400]) == [["Video: allowance used up"]])
+        // Blocks whose IDs share a prefix each get their own notice.
+        let a = Block(id: UUID(uuidString: "0E6C1D8A-0000-4000-8000-0000000000B1")!, name: "A", web: ["a.example"],
+                      continuousBreak: .allowance(minutes: 1, reset: .week))
+        var b = a
+        b.id = UUID(uuidString: "0E6C1D8A-0000-4000-8000-0000000000B2")!
+        b.name = "B"
+        let used: UsageLedger = [try #require(a.allowancePeriod(at: t, clock: warsaw)).period: 60,
+                                 try #require(b.allowancePeriod(at: t, clock: warsaw)).period: 60]
+        var both = NoticePlanner()
+        #expect(run(&both, [a, b], usage: used, at: [t]) == [["A: allowance used up", "B: allowance used up"]])
         // An allowance no longer than the lead time doesn't warn the moment it starts.
         let short = Block(name: "Short", web: ["s.example"], continuousBreak: .allowance(minutes: 5, reset: .day))
         var q = NoticePlanner(leadMinutes: 5)
