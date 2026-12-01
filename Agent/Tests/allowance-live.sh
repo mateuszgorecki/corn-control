@@ -10,6 +10,7 @@
 #      If notifications are not allowed for CornControlAgent (System Settings > Notifications), the check
 #      notes it and checks instead that the refused notice is not counted as posted: a restarted agent
 #      tries it again. REQUIRE_NOTIFICATIONS=1 fails the check when notifications are not allowed.
+# Step 2 accepts the close from the agent or from the daemon's process backstop, whichever is first.
 # The agent runs with the dev test switch `--assume-active`, so no input events are needed. The
 # allowances reset per week, so the check doesn't depend on midnight (Monday 00:00 still resets them).
 # Needs the same grants as dev-live.sh (Automation and Accessibility for CornControlAgent, Accessibility
@@ -106,7 +107,16 @@ took=$(($(date +%s) - start))
 ! alive Calculator || fail "Calculator still runs $took s into its 1-minute allowance"
 echo "app: Calculator was closed ${took} s after it was opened"
 ((took >= 55)) || fail "Calculator was closed after ${took} s, before the minute was used"
-grep -qE "closing Calculator \(pid [0-9]+\): blocked by Calculator" "$store/agent.log" || fail "the agent did not log closing Calculator"
+# The agent and the daemon's backstop both close it: the daemon learns the use from the agent's 5 s reports
+# and may count the allowance as used up a moment before the agent's own tick, then close it first.
+closer=""
+for _ in $(seq 30); do
+  if grep -qE "closing Calculator \(pid [0-9]+\): blocked by Calculator" "$store/agent.log"; then closer=agent; break; fi
+  if grep -qE "closing Calculator \(pid [0-9]+, .*\): blocked by Calculator" "$store/daemon.log"; then closer=daemon; break; fi
+  sleep 0.1
+done
+[[ -n "$closer" ]] || fail "neither the agent nor the daemon logged closing Calculator"
+echo "app: closed by the $closer"
 open -a Calculator
 for _ in $(seq 50); do alive Calculator && break; sleep 0.1; done
 for _ in $(seq 50); do alive Calculator || break; sleep 0.1; done
