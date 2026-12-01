@@ -75,12 +75,12 @@ cat >"$work/config.json" <<EOF
   "version": 1,
   "blocks": [
     {
-      "id": "F17E0000-0000-4000-8000-0000000000B1", "name": "Live", "enabled": false, "mode": "continuous",
+      "id": "5E5E0000-0000-4000-8000-0000000000B1", "name": "Live", "enabled": false, "mode": "continuous",
       "web": ["live-block.example", "live-path.example/watch"], "exceptions": [], "apps": [], "segments": [],
       "continuousBreak": { "none": {} }, "lock": { "none": {} }
     },
     {
-      "id": "F17E0000-0000-4000-8000-0000000000B2", "name": "Scheduled", "enabled": true, "mode": "scheduled",
+      "id": "5E5E0000-0000-4000-8000-0000000000B2", "name": "Scheduled", "enabled": true, "mode": "scheduled",
       "web": ["scheduled-block.example"], "exceptions": [], "apps": [],
       "segments": [{ "start": $start, "end": $end, "breakRule": { "none": {} } }],
       "continuousBreak": { "none": {} }, "lock": { "none": {} }
@@ -88,12 +88,12 @@ cat >"$work/config.json" <<EOF
   ],
   "filters": [
     {
-      "id": "F17E0000-0000-4000-8000-0000000000F1", "name": "Fixture", "enabled": false,
+      "id": "5E5E0000-0000-4000-8000-0000000000F1", "name": "Fixture", "enabled": false,
       "sources": [{ "url": "http://127.0.0.1:$port/hosts.txt", "format": "hosts" }],
       "allowlist": ["fixture-two.example"]
     },
     {
-      "id": "F17E0000-0000-4000-8000-0000000000F2", "name": "Fixture resolver", "enabled": true,
+      "id": "5E5E0000-0000-4000-8000-0000000000F2", "name": "Fixture resolver", "enabled": true,
       "extraDomains": ["canary.example"],
       "resolver": { "upstream": "fixture-upstream", "bootstrap": ["192.0.2.53"], "safeSearch": false }
     }
