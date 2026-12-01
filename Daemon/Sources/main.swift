@@ -31,12 +31,9 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck) -> Neve
 let args = Array(CommandLine.arguments.dropFirst())
 switch args.first {
 case nil:
-    let clients: ClientCheck
-    if let team = CodeSigning.ownTeamID() {
-        clients = .requirement(CodeSigning.clientRequirement(team: team))
-    } else {
-        say("no Team ID in my signature: every XPC client will be refused (use --dev DIR for development)")
-        clients = .nobody
+    let clients = ClientCheck.production(team: CodeSigning.ownTeamID())
+    if clients == .nobody {
+        say("no usable Team ID in my signature: every XPC client will be refused (use --dev DIR for development)")
     }
     serve(store: Store(directory: Store.productionDirectory), endpoint: .production, clients: clients)
 case "--dev" where args.count == 2:

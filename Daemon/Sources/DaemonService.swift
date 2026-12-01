@@ -11,16 +11,6 @@ func say(_ message: String) {
     print(message)
 }
 
-/// Who may connect over XPC.
-enum ClientCheck: Sendable {
-    /// Dev mode: any process of the current user.
-    case anyone
-    /// Production: only code signed with this requirement.
-    case requirement(String)
-    /// Production without a Team ID of our own: refuse everyone rather than accept anyone.
-    case nobody
-}
-
 /// Owns the state: serves XPC requests, ticks the schedule and persists every change.
 /// All state is touched on `queue` only.
 final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unchecked Sendable {

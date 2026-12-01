@@ -119,6 +119,24 @@ sudo pfctl -a corn_control -s rules -v                               # counters 
 
 Stage 0 is in place: the shared `CornCore` package (data model, rule matching, weekly schedules, allowances, locks) with tests, the `cornctl` CLI, and an XcodeGen project with stub targets for the app, the user agent and the root daemon. Nothing is enforced yet.
 
+### Install
+
+1. Copy `CornControl.app` to `/Applications` and open it.
+2. The app registers its two background services: the root daemon `corn-controld` (the single source of truth for blocks and locks) and the user agent that watches browsers and apps. macOS asks you to allow them: open **System Settings → General → Login Items & Extensions** (the app's **Open Login Items…** button goes there) and turn corn-control on under "Allow in the Background".
+3. Back in the app, each service shows `running`. Until then the window says which one is still waiting for approval.
+
+There is no uninstall button on purpose: removing the daemon would bypass the locks.
+
+### Build a release
+
+```bash
+scripts/release.sh                       # Developer ID signed, hardened; notarization skipped
+NOTARY_KEY=… NOTARY_KEY_ID=… NOTARY_ISSUER=… scripts/release.sh   # also notarize and staple
+SIGN_IDENTITY=- scripts/release.sh       # ad-hoc, for a local check only
+```
+
+It needs XcodeGen and a `Developer ID Application` identity in the keychain (`SIGN_KEYCHAIN` for another keychain). The notary variables are an App Store Connect API key: its `.p8` path, key ID and issuer ID; keep them out of the repository. The app ends up in `.build/release/`. Forks set `BUNDLE_ID_PREFIX` and `DEVELOPMENT_TEAM` in `project.yml`.
+
 ```bash
 cd CornCore && swift test                         # unit tests
 swift run cornctl policy --config blocks.json --at 2026-12-01T19:30 --url https://youtube.com/shorts/x   # blocks.json: a Configuration (Model.swift) as JSON
