@@ -4,9 +4,8 @@ import SwiftUI
 /// The blocks with on/off switches, what is active now and how each one is locked.
 struct BlockListView: View {
     let model: DaemonModel
-    let services: ServicesModel
     @State private var editing: EditorRequest?
-    @State private var unlocking: UnlockRequest?
+    @State private var unlocking: LockTarget?
 
     struct EditorRequest: Identifiable {
         var id = UUID()
@@ -14,30 +13,15 @@ struct BlockListView: View {
         var isNew: Bool
     }
 
-    struct UnlockRequest: Identifiable {
-        var id: UUID
-    }
-
     var body: some View {
         VStack(spacing: 0) {
-            if services.managed {
-                ServicesView(model: services)
-                Divider()
-            }
-            if let why = model.unreachable {
-                Label("corn-controld isn't running or can't be reached: \(why)", systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityIdentifier("daemon.unreachable")
-            }
             if model.configuration.blocks.isEmpty {
                 ContentUnavailableView("No blocks", systemImage: "tray", description: Text("Add a block to start."))
             } else {
                 List(model.configuration.blocks) { block in
                     BlockRow(block: block, status: model.status(of: block.id), model: model,
                              edit: { editing = EditorRequest(draft: BlockDraft(block), isNew: false) },
-                             unlock: { unlocking = UnlockRequest(id: block.id) })
+                             unlock: { unlocking = .block(block.id) })
                 }
             }
             if let message = model.message {
@@ -46,8 +30,8 @@ struct BlockListView: View {
                         .foregroundStyle(message.isError ? .red : .secondary)
                         .accessibilityIdentifier("list.message")
                     Spacer()
-                    if let id = message.refusedBlock, model.block(id) != nil {
-                        Button("Unlock…") { unlocking = UnlockRequest(id: id) }
+                    if let target = message.refused, model.exists(target) {
+                        Button("Unlock…") { unlocking = target }
                             .accessibilityIdentifier("list.unlock")
                     }
                 }
@@ -63,8 +47,8 @@ struct BlockListView: View {
         .sheet(item: $editing) { request in
             BlockEditor(model: model, draft: request.draft, isNew: request.isNew)
         }
-        .sheet(item: $unlocking) { request in
-            UnlockSheet(model: model, blockID: request.id)
+        .sheet(item: $unlocking) { target in
+            UnlockSheet(model: model, target: target)
         }
     }
 }
@@ -81,7 +65,7 @@ struct BlockRow: View {
         HStack(alignment: .firstTextBaseline) {
             Toggle("", isOn: Binding(
                 get: { block.enabled },
-                set: { on in Task { await model.change(.setEnabled(block: block.id.uuidString, enabled: on), block: block.id) } }
+                set: { on in Task { await model.change(.setEnabled(block: block.id.uuidString, enabled: on), of: .block(block.id)) } }
             ))
             .toggleStyle(.switch)
             .labelsHidden()

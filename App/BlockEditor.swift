@@ -45,7 +45,7 @@ struct BlockEditor: View {
         }
         .frame(minWidth: 620, idealWidth: 660, minHeight: 460, idealHeight: 560)
         .sheet(isPresented: $unlocking) {
-            UnlockSheet(model: model, blockID: draft.id)
+            UnlockSheet(model: model, target: .block(draft.id))
         }
     }
 

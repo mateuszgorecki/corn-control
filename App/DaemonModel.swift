@@ -14,14 +14,16 @@ final class DaemonModel {
     var status: StatusReport?
     /// Why the daemon can't be reached, `nil` while it answers.
     var unreachable: String?
-    /// The daemon's answer to the last change made from the list (refusals included).
+    /// The daemon's answer to the last change made from the block list (refusals included).
     var message: Message?
+    /// The daemon's answer to the last change made from the filter list.
+    var filterMessage: Message?
 
     struct Message: Equatable {
         var text: String
         var isError: Bool
-        /// The block a lock refused a change to; the list offers to unlock it.
-        var refusedBlock: UUID? = nil
+        /// The block or filter a lock refused a change to; the list offers to unlock it.
+        var refused: LockTarget? = nil
     }
 
     /// `--dev DIR` in the launch arguments reaches a dev daemon, as in `cornctl`.
@@ -42,6 +44,16 @@ final class DaemonModel {
     func status(of id: UUID) -> BlockStatus? { status?.blocks.first { $0.id == id } }
 
     func block(_ id: UUID) -> Block? { configuration.blocks.first { $0.id == id } }
+
+    func filter(_ id: UUID) -> Filter? { configuration.filters.first { $0.id == id } }
+
+    func filterStatus(of id: UUID) -> FilterStatus? { status?.filters.first { $0.id == id } }
+
+    /// The download state of one list source, `nil` when the daemon has none.
+    func list(_ source: ListSource) -> ListStatus? { status?.resolver?.list(source) }
+
+    /// When a loosening change to filter `name` applies (the resolver's cooldown), `nil` when none waits.
+    func loosening(of name: String) -> Date? { status?.resolver?.waiting.first { $0.filter == name }?.at }
 
     private func poll() async {
         while true {
@@ -75,15 +87,64 @@ final class DaemonModel {
         return reply
     }
 
-    /// Sends a change to one block from the list and keeps the daemon's answer for display.
-    func change(_ request: DaemonRequest, block: UUID) async {
+    /// Sends a change to one block or filter from its list and keeps the daemon's answer for display.
+    func change(_ request: DaemonRequest, of target: LockTarget) async {
+        let answer: Message
         switch await send(request) {
-        case let .done(text): message = Message(text: text, isError: false)
-        case let .refused(text): message = Message(text: "Refused: \(text)", isError: true, refusedBlock: block)
-        case let .failed(text): message = Message(text: text, isError: true)
-        default: break
+        case let .done(text): answer = Message(text: text, isError: false)
+        case let .refused(text): answer = Message(text: "Refused: \(text)", isError: true, refused: target)
+        case let .failed(text): answer = Message(text: text, isError: true)
+        default: return
+        }
+        switch target {
+        case .block: message = answer
+        case .filter: filterMessage = answer
         }
     }
+
+    // MARK: Locks of blocks and filters
+
+    /// Whether `target` still exists.
+    func exists(_ target: LockTarget) -> Bool { name(of: target) != nil }
+
+    func name(of target: LockTarget) -> String? {
+        switch target {
+        case let .block(id): block(id)?.name
+        case let .filter(id): filter(id)?.name
+        }
+    }
+
+    /// The lock the user set on `target`.
+    func lock(of target: LockTarget) -> Lock? {
+        switch target {
+        case let .block(id): block(id)?.lock
+        case let .filter(id): filter(id)?.lock
+        }
+    }
+
+    /// How locked `target` is now, as the daemon says.
+    func lockStatus(of target: LockTarget) -> BlockStatus.LockStatus? {
+        switch target {
+        case let .block(id): status(of: id)?.lock
+        case let .filter(id): filterStatus(of: id)?.lock
+        }
+    }
+
+    /// Starts an unlock of `target`, or answers its challenge with `text`.
+    func unlock(_ target: LockTarget, text: String?) async -> DaemonReply {
+        switch target {
+        case let .block(id): await send(.unlock(block: id.uuidString, text: text))
+        case let .filter(id): await send(.unlockFilter(filter: id.uuidString, text: text))
+        }
+    }
+}
+
+/// Something with a lock the app can unlock: a block or a filter.
+enum LockTarget: Hashable, Identifiable {
+    case block(UUID)
+    case filter(UUID)
+
+    var id: Self { self }
 }
 
 extension DaemonReply {

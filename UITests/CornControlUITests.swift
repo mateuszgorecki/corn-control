@@ -3,7 +3,7 @@ import XCTest
 
 /// Drives CornControl.app against a dev daemon. Run through `UITests/ui-test.sh`, which starts the daemon
 /// and passes `CORN_DEV_DIR` (its store) and `CORNCTL_FEED`: a file the script rewrites every second with
-/// the output of `cornctl --dev DIR status` and `list` (the sandboxed test runner can read files but can't
+/// the output of `cornctl --dev DIR status`, `list` and `filters` (the sandboxed test runner can read files but can't
 /// reach the daemon itself). Screenshots are attachments; the script exports them.
 @MainActor
 final class CornControlUITests: XCTestCase {
@@ -253,6 +253,73 @@ final class CornControlUITests: XCTestCase {
         NSPasteboard.general.setString(text, forType: .string)
     }
 
+    /// Filters seeded by the script: Protection (always locked), "Ads & trackers" (off, no lock) and
+    /// "Custom" (on, random-text lock), each with a list from the script's local fixture server. A filter
+    /// without a lock goes on and off, gets an allowlist entry, and its list shows its entry count once
+    /// fetched; the locked ones say why they can't be loosened.
+    func testFiltersAreSwitchedAndAllowlistedThroughTheDaemon() throws {
+        press(app.radioGroups["main.section"].radioButtons["Filters"])
+        let ads = "Ads & trackers"
+        XCTAssertTrue(app.checkBoxes["filter.toggle.\(ads)"].waitForExistence(timeout: 5))
+
+        // Protection: always locked, says why, and switching it off is refused without an unlock offer.
+        XCTAssertTrue(wait { (self.app.staticTexts["filter.lock.Protection"].value as? String) == "always locked" })
+        XCTAssertTrue(app.staticTexts["filter.why.Protection"].exists)
+        XCTAssertFalse(app.buttons["filter.unlock.Protection"].exists)
+        press(app.checkBoxes["filter.toggle.Protection"])
+        let message = app.staticTexts["filters.message"]
+        XCTAssertTrue(wait { (message.value as? String) == "Refused: Protection stays locked; this change loosens it" },
+                      "\(message.value ?? "")")
+        XCTAssertFalse(app.buttons["filters.unlock"].exists)
+        // Its list (on since the start) shows the fixture's entry count and when it was fetched.
+        XCTAssertTrue(wait(timeout: 15) {
+            (self.app.staticTexts["filter.list.Protection.0"].value as? String ?? "").contains("2 entries · refreshed")
+        }, "\(app.staticTexts["filter.list.Protection.0"].value ?? "")")
+
+        // Ads & trackers: off and never fetched; on fetches its list; off again is allowed (no lock).
+        XCTAssertTrue((app.staticTexts["filter.list.\(ads).0"].value as? String ?? "").contains("not fetched yet"))
+        press(app.checkBoxes["filter.toggle.\(ads)"])
+        XCTAssertTrue(wait { self.cornctl().contains("\(ads): on") }, cornctl())
+        XCTAssertTrue(wait(timeout: 15) {
+            (self.app.staticTexts["filter.list.\(ads).0"].value as? String ?? "").contains("3 entries · refreshed")
+        }, "\(app.staticTexts["filter.list.\(ads).0"].value ?? "")")
+        XCTAssertTrue(wait { self.cornctl().contains("3 entries · refreshed") }, cornctl())
+        press(app.buttons["filters.refresh"])
+        XCTAssertTrue(wait { (message.value as? String ?? "").hasPrefix("refreshing the lists of 3 filters") },
+                      "\(message.value ?? "")")
+        press(app.checkBoxes["filter.toggle.\(ads)"])
+        XCTAssertTrue(wait { self.cornctl().contains("\(ads): off") }, cornctl())
+        XCTAssertEqual(app.staticTexts["filter.state.\(ads)"].value as? String, "off")
+
+        // An allowlist entry: a bad line is refused in the editor, a good one is saved through the daemon.
+        press(app.buttons["filter.edit.\(ads)"])
+        type("not a domain", into: app.textViews["allowlist.input"])
+        press(app.buttons["allowlist.add"])
+        XCTAssertTrue(app.staticTexts["allowlist.problem"].waitForExistence(timeout: 5))
+        replace(app.textViews["allowlist.input"], with: "Partner.Example")
+        press(app.buttons["allowlist.add"])
+        XCTAssertTrue(app.buttons["allowlist.remove.partner.example"].waitForExistence(timeout: 5))
+        shot("filter-editor", of: app.sheets.firstMatch)
+        press(app.buttons["editor.save"])
+        XCTAssertTrue(wait { !self.app.buttons["editor.save"].exists })
+        XCTAssertTrue(wait { self.cornctl().contains("allowlist: partner.example") }, cornctl())
+
+        // Custom is locked: switching it off is refused in the daemon's words, with the same unlock prompt
+        // as a block (a random-text challenge).
+        press(app.checkBoxes["filter.toggle.Custom"])
+        XCTAssertTrue(wait { (message.value as? String) == "Refused: Custom is locked and this change loosens it; unlock it first" },
+                      "\(message.value ?? "")")
+        XCTAssertTrue(wait { self.cornctl().contains("Custom: on") }, cornctl())
+        shot("filters", of: app.windows["corn-control"])
+        press(app.buttons["filters.unlock"])
+        let challenge = app.staticTexts["unlock.challenge"]
+        XCTAssertTrue(challenge.waitForExistence(timeout: 5))
+        XCTAssertEqual((challenge.value as? String)?.count, 6)
+        shot("filter-unlock", of: app.sheets.firstMatch)
+        press(app.buttons["unlock.close"])
+        XCTAssertTrue(wait { !challenge.exists })
+    }
+
     /// Scrolls the open sheet's form until `element` is inside it, then clicks it.
     func press(_ element: XCUIElement) {
         reveal(element)
@@ -312,7 +379,7 @@ final class CornControlUITests: XCTestCase {
         return condition()
     }
 
-    /// The latest `cornctl status` and `list` output from the script's feed.
+    /// The latest `cornctl status`, `list` and `filters` output from the script's feed.
     func cornctl() -> String {
         guard let path = env["CORNCTL_FEED"] else { return "CORNCTL_FEED is not set" }
         return (try? String(contentsOfFile: path, encoding: .utf8)) ?? "can't read \(path)"
