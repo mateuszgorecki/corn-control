@@ -44,27 +44,45 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         do { try store.saveHeartbeat(beat) } catch {
             log.error("can't save the heartbeat: \(String(describing: error), privacy: .public)")
         }
-        let missing = presets ? Filter.missingPresets(in: controller.state.configuration) : []
-        if !missing.isEmpty {
-            // One state change saved at once, so an interrupted start adds all of them or none, and the next
-            // start tries again.
-            var config = controller.state.configuration
-            config.filters += missing
-            var rng = SystemRandomNumberGenerator()
-            let (reply, _) = controller.handle(.importConfiguration(config), at: start.date, rng: &rng) { try store.save($0) }
-            if case .done = reply {
-                say("added the built-in filters: \(missing.map(\.name).joined(separator: ", "))")
-            } else {
-                // Better to run without them (and say so) than not to enforce anything at all.
-                say("can't add the built-in filters (\(reply)); running without them")
-            }
+        self.presets = presets
+        super.init()
+        if controller.state.isTombstone { say("uninstalled: setting nothing up (`cornctl uninstall --cancel` sets it up again)") }
+        addPresets(at: start.date)
+    }
+
+    /// Whether a store without filters gets the built-in ones.
+    private let presets: Bool
+
+    /// Adds the built-in filters that are missing (none to the tombstone).
+    private func addPresets(at now: Date) {
+        let missing = presets ? controller.presetsToAdd : []
+        guard !missing.isEmpty else { return }
+        // One state change saved at once, so an interrupted start adds all of them or none, and the next
+        // start tries again.
+        var config = controller.state.configuration
+        config.filters += missing
+        var rng = SystemRandomNumberGenerator()
+        let (reply, _) = controller.handle(.importConfiguration(config), at: now, rng: &rng) { [store] in try store.save($0) }
+        if case .done = reply {
+            say("added the built-in filters: \(missing.map(\.name).joined(separator: ", "))")
+        } else {
+            // Better to run without them (and say so) than not to enforce anything at all.
+            say("can't add the built-in filters (\(reply)); running without them")
         }
+    }
+
+    /// The daemon is uninstalled (its state is the tombstone). Call on `queue`.
+    var isUninstalled: Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return controller.state.isTombstone
     }
 
     /// The filters and the pure domains of the blocks blocking now, for the resolver. Call on `queue`.
     func resolverInputs() -> (filters: [Filter], blockDomains: Set<String>) {
         dispatchPrecondition(condition: .onQueue(queue))
-        return (controller.state.configuration.filters, controller.policy(at: now()).dnsDomains)
+        // An uninstall aims the resolver at no filter: those that were on wait out their cooldown.
+        return (Uninstall.resolverFilters(controller.state.configuration.filters, phase: controller.state.uninstall),
+                controller.policy(at: now()).dnsDomains)
     }
 
     // MARK: XPC
@@ -114,18 +132,55 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         if case var .status(report) = answer {
             report.resolver = resolver?.status()
             report.clock = time.tamper
+            if case .waiting(nil) = report.uninstall { report.uninstall = .waiting(until: resolver?.cooldownEnds) }
             return .status(report)
         }
         guard changed else { return answer }
+        if case .cancelUninstall = request, controller.state.uninstall == nil { addPresets(at: now()) }
         resolver?.sync()
         if case .done = answer { say("change: \(request.summary)") }
         report()
+        if case .requestUninstall = request { finishUninstallIfReady() }
         return answer
+    }
+
+    // MARK: Uninstall
+
+    /// An uninstall that waits is being finished (the resolver is taking everything down).
+    private var finishing = false
+
+    /// Finishes a waiting uninstall once the resolver enforces no filter any more and everything is down:
+    /// takes the rest down, removes the resolver's side of the store and writes the tombstone. A locked block
+    /// that became active meanwhile drops the uninstall instead. Call on `queue`.
+    func finishUninstallIfReady() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard case .requested = controller.state.uninstall, !finishing else { return }
+        guard controller.uninstallRefusal(at: now()) == nil, let resolver else { return finishUninstall() }
+        guard resolver.uninstallReady else { return }
+        finishing = true
+        say("uninstall: nothing is enforced any more; taking everything down")
+        resolver.takeDown { [self] removed in
+            finishing = false
+            if removed { finishUninstall() }
+        }
+    }
+
+    private func finishUninstall() {
+        if let why = controller.finishUninstall(at: now(), persist: { [store] in try store.save($0) }) {
+            say(why)
+            resolver?.sync()
+        } else {
+            say("uninstalled: the services can be unregistered")
+        }
+        report()
     }
 
     /// Refuses or starts the migration from `corn-control-macos.sh`: imports its names and pages (step 2
     /// of `ScriptMigration`, through the lock rules), then hands the rest to the resolver's queue.
     private func migrateFromScript() -> DaemonReply {
+        if controller.state.uninstall != nil {
+            return .refused("corn-control is being uninstalled or is uninstalled; it doesn't take over from corn-control-macos.sh")
+        }
         guard let resolver, resolver.canMigrate else {
             return .refused("this daemon runs no resolver (dev mode), so it can't take over from corn-control-macos.sh")
         }
@@ -223,6 +278,7 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         }
         report(reason: reason)
         resolver?.sync()
+        finishUninstallIfReady()
     }
 
     /// Logs blocks whose activity changed since the last report.

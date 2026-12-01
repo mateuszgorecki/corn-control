@@ -6,7 +6,8 @@ import SwiftUI
 /// The daemon and the agent as `SMAppService` services: registers them on launch when they aren't yet,
 /// and re-reads their state whenever the app becomes active (e.g. back from System Settings).
 /// Dev mode (`--dev DIR`) manages nothing: the dev daemon and agent are started by hand.
-/// There is deliberately no unregister: removing the daemon would bypass the locks.
+/// Both are unregistered only once the daemon says it is uninstalled (`UninstallStatus.done`): removing
+/// the daemon any earlier would bypass the locks.
 @MainActor @Observable
 final class ServicesModel {
     struct Service: Identifiable {
@@ -23,6 +24,13 @@ final class ServicesModel {
     let managed: Bool
     private(set) var services: [Service] = []
     private var didLogStates = false
+    /// This launch registered a service that wasn't registered: then a daemon that says it is uninstalled
+    /// is one the user started again, and the app waits for them instead of unregistering it at once.
+    private(set) var registeredThisLaunch = false
+    /// Why the last unregister failed, per service; empty after a success.
+    private(set) var unregisterProblems: [String] = []
+    /// Both services were unregistered after the uninstall.
+    private(set) var unregistered = false
 
     static let daemonPlist = "pl.mateusz.corncontrol.daemon.plist"
     static let agentPlist = "pl.mateusz.corncontrol.agent.plist"
@@ -67,6 +75,7 @@ final class ServicesModel {
         for i in services.indices where services[i].state.needsRegistration {
             do {
                 try services[i].service.register()
+                registeredThisLaunch = true
                 services[i].problem = nil
                 Self.note("registered \(services[i].id)")
             } catch {
@@ -78,26 +87,34 @@ final class ServicesModel {
         refresh()
     }
 
-    #if DEBUG
-    /// Debug builds only, for the live test (`App/Tests/services-live.sh`): unregisters both services.
-    /// Release builds have no way to unregister; removing the daemon would bypass the locks.
-    static func unregisterAll() -> Int32 {
-        var failed: Int32 = 0
+    /// Unregisters both services after the daemon said it is uninstalled (never call it before: removing
+    /// the daemon would bypass the locks).
+    func unregisterAfterUninstall() {
+        guard managed, !unregistered else { return }
+        unregisterProblems = Self.unregisterAll()
+        unregistered = unregisterProblems.isEmpty
+        refresh()
+    }
+
+    /// Unregisters the daemon and the agent; returns what failed, in words (empty when both went). Each
+    /// result is also written to stdout for the live test (`App/Tests/services-live.sh`).
+    static func unregisterAll() -> [String] {
+        var problems: [String] = []
         for (name, service) in [("daemon", SMAppService.daemon(plistName: daemonPlist)), ("agent", SMAppService.agent(plistName: agentPlist))] {
             do {
                 try service.unregister()
                 let after = ServiceState(rawStatus: service.status.rawValue)
-                print("unregister \(name): done; now \(after.summary)")
+                note("unregister \(name): done; now \(after.summary)")
                 // Still enabled or waiting for approval means macOS kept it registered.
-                if !after.needsRegistration { failed = 1 }
+                if !after.needsRegistration { problems.append("\(name): still \(after.summary)") }
             } catch {
-                print("unregister \(name): \(describe(error)) (\(error)); now \(ServiceState(rawStatus: service.status.rawValue).summary)")
-                failed = 1
+                note("unregister \(name): \(describe(error)) (\(error)); now \(ServiceState(rawStatus: service.status.rawValue).summary)",
+                     error: true)
+                problems.append("\(name): \(describe(error))")
             }
         }
-        return failed
+        return problems
     }
-    #endif
 
     /// Logs a service event, and writes it to stdout unbuffered (the live test reads it through `open --stdout`).
     static func note(_ text: String, error: Bool = false) {

@@ -241,6 +241,75 @@ import Testing
         #expect(!refused())
     }
 
+    // MARK: Uninstalling
+
+    /// A locked segment held across a forward reboot still stands in the way of an uninstall.
+    @Test func aHeldLockedSegmentRefusesTheUninstall() throws {
+        let locked = Block(name: "Work", mode: .scheduled, web: ["video.example"], segments: work.segments,
+                           lock: .delay(minutes: 60))
+        var m = Machine(t0)
+        var clock = TrustedClock(m.reading)
+        var c = controller([locked], at: t0)
+        clock = try reboot(clock, &m, after: 60, forward: 2 * 3600)
+        let booted = now(&clock, m, &c)
+        let why = "Work is active and locked; uninstall once it ends or after unlocking"
+        #expect(c.status(at: booted).uninstall == .refused(why))
+        #expect(c.handle(.requestUninstall, at: booted) == .refused(why))
+        #expect(c.state.uninstall == nil)
+        m.pass(3600 + 1)
+        let after = now(&clock, m, &c)
+        #expect(c.status(at: after).uninstall == .available)
+    }
+
+    /// The uninstall's wait for the filters' cooldown isn't shortened by a forward jump across a reboot.
+    @Test func aForwardRebootDoesNotShortenTheUninstallCooldown() throws {
+        let cooldown = ResolverCooldown.standard
+        let filters = [Filter(name: "Adult", sources: [], extraDomains: ["x.example"])]
+        var m = Machine(t0)
+        var clock = TrustedClock(m.reading)
+        var c = DaemonController(state: DaemonState(configuration: Configuration(filters: filters)), engine: engine,
+                                 lastUsageReport: t0)
+        var resolver = ResolverCooldown()
+        func update() {
+            let at = now(&clock, m, &c)
+            resolver.update(desired: Uninstall.resolverFilters(c.state.configuration.filters, phase: c.state.uninstall),
+                            at: at, observed: clock.observed, cooldown: cooldown)
+        }
+        update()
+        guard case .done = c.handle(.requestUninstall, at: now(&clock, m, &c)) else { Issue.record("uninstall"); return }
+        update()
+        m.pass(60)
+        update()
+        clock = try reboot(clock, &m, after: 60, forward: cooldown + 3600)
+        update()
+        #expect(!Uninstall.resolverGone(resolver, systemDown: true))
+        m.pass(cooldown - 61)
+        update()
+        #expect(!Uninstall.resolverGone(resolver, systemDown: true))
+        m.pass(2)
+        update()
+        #expect(Uninstall.resolverGone(resolver, systemDown: true))
+        let end = now(&clock, m, &c)
+        #expect(c.finishUninstall(at: end) { _ in } == nil)
+        #expect(c.state.isTombstone)
+    }
+
+    /// Holds reach the agent in the snapshot (next to the uninstall field) but never go into the saved state.
+    @Test func holdsTravelInTheSnapshotOnly() throws {
+        var m = Machine(t0)
+        var clock = TrustedClock(m.reading)
+        var c = controller([work], at: t0)
+        clock = try reboot(clock, &m, after: 60, forward: 3600)
+        _ = now(&clock, m, &c)
+        let snapshot = try JSONDecoder().decode(DaemonState.self, from: JSONEncoder().encode(c.redactedState))
+        #expect(snapshot.holds == clock.holds)
+        #expect(c.state.holds == nil)
+        let store = Store(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        try store.save(c.state)
+        #expect(try store.load().holds == nil)
+    }
+
     // MARK: Honest reboots
 
     /// An overnight reboot with network time behaves as before: the downtime counts and nothing is held.

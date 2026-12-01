@@ -1,6 +1,7 @@
 import Foundation
 
-/// The daemon's files: `state.json` (configuration, lock state and ledger as one unit), `clock.json`
+/// The daemon's files: `state.json` (configuration, lock state, ledger and uninstall as one unit; after an
+/// uninstall, the tombstone), `clock.json`
 /// (its trusted clock) and `heartbeat.json` (outages and the agent's last report) in one directory, readable by the owner only. A save replaces the whole file at
 /// once, so a failed or interrupted save leaves the previous one on disk.
 public struct Store: Sendable {
@@ -31,11 +32,14 @@ public struct Store: Sendable {
         var configuration: Configuration
         var locks: [String: LockState]
         var usage: [UsageEntry]
+        /// An uninstall asked for, or done: then the file is the tombstone.
+        var uninstall: UninstallPhase?
 
-        init(configuration: Configuration, locks: [String: LockState], usage: [UsageEntry]) {
+        init(configuration: Configuration, locks: [String: LockState], usage: [UsageEntry], uninstall: UninstallPhase?) {
             self.configuration = configuration
             self.locks = locks
             self.usage = usage
+            self.uninstall = uninstall
         }
 
         init(from decoder: any Decoder) throws {
@@ -43,6 +47,7 @@ public struct Store: Sendable {
             configuration = try c.decodeIfPresent(Configuration.self, forKey: .configuration) ?? Configuration()
             locks = try c.decodeIfPresent([String: LockState].self, forKey: .locks) ?? [:]
             usage = try c.decodeIfPresent([UsageEntry].self, forKey: .usage) ?? []
+            uninstall = try c.decodeIfPresent(UninstallPhase.self, forKey: .uninstall)
         }
     }
 
@@ -50,7 +55,7 @@ public struct Store: Sendable {
     public func load() throws -> DaemonState {
         guard FileManager.default.fileExists(atPath: stateURL.path) else { return DaemonState() }
         let stored = try decoder.decode(StoredState.self, from: Data(contentsOf: stateURL))
-        var state = DaemonState(configuration: stored.configuration)
+        var state = DaemonState(configuration: stored.configuration, uninstall: stored.uninstall)
         for (key, value) in stored.locks {
             guard let id = UUID(uuidString: key) else { throw StoreError.badKey(key) }
             state.locks[id] = value
@@ -70,7 +75,8 @@ public struct Store: Sendable {
         let stored = StoredState(
             configuration: state.configuration,
             locks: Dictionary(uniqueKeysWithValues: state.locks.map { ($0.key.uuidString, $0.value) }),
-            usage: usage
+            usage: usage,
+            uninstall: state.uninstall
         )
         try replace(stateURL, with: encoder.encode(stored))
     }
