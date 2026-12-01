@@ -13,7 +13,8 @@
 #   4. a fake browser (a bundle with a Gecko engine file, running a copy of /bin/sleep) under a path rule
 #      ("Video paths"), with the agent running as a launchd job: it stays open while the agent reports, and
 #      is closed within about 65 s after `launchctl bootout` of the agent; status then says since when the
-#      agent is silent and that browsers are closed.
+#      agent is silent and that browsers are closed. Every other browser of this user that runs then is
+#      closed too (that is the feature), so quit the ones you need first.
 # The dev daemon runs unprivileged and may only close this user's processes; that is all this needs.
 # The script prints which kind of build the daemon's backstop runs as. Takes about 4 minutes.
 #
