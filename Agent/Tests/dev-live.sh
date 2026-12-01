@@ -7,7 +7,9 @@
 #   3. tier 2 (Accessibility): the agent restarted with the test switch `--tier2 com.apple.Safari`
 #      does the same through the address bar.
 # What Safari shows is read through Accessibility by Agent/Tests/safari-front.swift, so the process
-# running this check needs the Accessibility permission too. Every tab the check opens is closed again.
+# running this check needs the Accessibility permission too. Every tab the check opens is closed again,
+# also when an assertion fails: the EXIT trap closes Safari's front tab if it still shows the video the
+# check opened (tabs that were open before are never touched).
 # Needs the grants "CornControlAgent -> Safari" (Automation) and Accessibility for CornControlAgent;
 # without them the agent closes Safari (tier 4) and steps 1 or 3 fail. Steps 1 and 3 need a real Short
 # (YouTube sends other IDs from /shorts/ to /watch at once; set SHORT_ID to another one if this one is
@@ -28,10 +30,16 @@ out="${1:-$work}"
 store="$work/store"
 short="${SHORT_ID:-t3jNQlXaEz8}"
 pid=""
+# The video ID in the tab the check opened and hasn't closed yet; empty when no test tab is open.
+owned=""
 
 cleanup() {
   pkill -f "$agent/Contents/MacOS/CornControlAgent" 2>/dev/null || true
   if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+  if [[ -n "$owned" && -x "$work/safari-front" ]]; then
+    if "$work/safari-front" close-if "$owned" >/dev/null; then echo "cleanup: closed the test tab ($owned)" >&2
+    else echo "cleanup: Safari's front tab is not the test tab ($owned), left it" >&2; fi
+  fi
   pkill -x Calculator 2>/dev/null || true
   # Keep the work dir only when the screenshots live in it.
   if [[ "$out" != "$work" ]]; then rm -rf "$work"; fi
@@ -42,13 +50,15 @@ ctl() { "$cornctl" --dev "$store" "$@"; }
 alive() { pgrep -x "$1" >/dev/null; }
 now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
 front() { "$work/safari-front" "$@"; }
-watch_url="https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+watch_id="aqz-KE-bpKQ"
+watch_url="https://www.youtube.com/watch?v=$watch_id"
 blocked_short="blocked.html?url=https%3A%2F%2Fwww.youtube.com%2Fshorts%2F$short"
 
 # Opens the Short; Safari must show the block page for it within 2 s, logged by the agent via TIER.
 check_short() {
   local tier="$1" shot="$2" u="" took start pattern
   start=$(now_ms)
+  owned="$short"
   open -a Safari "https://www.youtube.com/shorts/$short"
   while (($(now_ms) - start < 5000)); do
     u="$(front url)"
@@ -66,11 +76,13 @@ check_short() {
   sleep 1
   shoot "$out/$shot"
   front close-if "$blocked_short" >/dev/null || fail "could not close the block page tab"
+  owned=""
 }
 
 # Opens the watch page; after 4 s Safari must still show it.
 check_watch() {
   local tier="$1" shot="$2" u
+  owned="$watch_id"
   open -a Safari "$watch_url"
   sleep 4
   u="$(front url)"
@@ -79,6 +91,7 @@ check_watch() {
   alive Safari || fail "Safari was closed on $tier"
   shoot "$out/$shot"
   front close-if "$watch_url" >/dev/null || fail "could not close the watch tab"
+  owned=""
 }
 # Captures Safari's front window only, so dialogs of other apps don't cover the page.
 shoot() {

@@ -410,41 +410,63 @@ import Testing
 }
 
 @Suite struct FocusedTabReaderTests {
-    let shorts = "https://video.example/shorts/1"
+    static let shorts = "https://video.example/shorts/1"
+    typealias Bar = WindowSnapshot.Bar
 
-    @Test func webAreaURLComesFirst() {
-        var r = FocusedTabReader()
-        #expect(r.read(WindowSnapshot(window: nil)) == .none)
-        #expect(r.read(WindowSnapshot(window: 1, webArea: .url(shorts), addressBar: .init(focused: true, text: "typing"))) == .url(shorts))
-        #expect(r.read(WindowSnapshot(window: 1, webArea: .withoutURL, addressBar: .init(focused: false, text: "video.example/watch")))
-            == .url("https://video.example/watch"))
-    }
+    /// The reading rule for one snapshot from a fresh reader: only positive evidence is `absent`.
+    static let table: [(String, WindowSnapshot, TabReading)] = [
+        // The focused window.
+        ("no window, none listed", WindowSnapshot(window: nil, windowCount: 0), .absent),
+        ("no window, windows listed", WindowSnapshot(window: nil, windowCount: 2), .unreadable),
+        ("no window, list unreadable", WindowSnapshot(window: nil), .unreadable),
+        // The web area's AXURL comes first.
+        ("web area URL", WindowSnapshot(window: 1, webArea: .url(shorts), addressBar: Bar(focused: true, text: "typing")), .present(shorts)),
+        ("web area URL, no bar", WindowSnapshot(window: 1, webArea: .url(shorts)), .present(shorts)),
+        // No address bar.
+        ("web area without URL, no bar", WindowSnapshot(window: 1, webArea: .withoutURL), .unreadable),
+        ("web area without URL next to readable windows", WindowSnapshot(window: 1, webArea: .withoutURL, otherWindowReadable: true), .unreadable),
+        ("settings window next to readable windows", WindowSnapshot(window: 2, otherWindowReadable: true), .absent),
+        ("unknown window alone", WindowSnapshot(window: 2), .unreadable),
+        ("half-searched window next to readable windows", WindowSnapshot(window: 2, webArea: .unsearched, otherWindowReadable: true), .unreadable),
+        // An address bar that isn't focused.
+        ("bar URL", WindowSnapshot(window: 1, webArea: .withoutURL, addressBar: Bar(focused: false, text: "video.example/watch")), .present("https://video.example/watch")),
+        ("empty bar", WindowSnapshot(window: 1, addressBar: Bar(focused: false, text: "")), .absent),
+        ("search text", WindowSnapshot(window: 1, webArea: .withoutURL, addressBar: Bar(focused: false, text: "funny cats")), .absent),
+        ("bar value unavailable", WindowSnapshot(window: 1, webArea: .withoutURL, addressBar: Bar(focused: false, text: nil)), .unreadable),
+        ("bar value unavailable, no web area", WindowSnapshot(window: 1, addressBar: Bar(focused: false, text: nil)), .unreadable),
+        // A focused bar on a page not seen before.
+        ("typing over a page", WindowSnapshot(window: 1, title: "New Tab", webArea: .withoutURL, addressBar: Bar(focused: true, text: "video.example/sh")), .unreadable),
+        ("typing in a window without a page", WindowSnapshot(window: 1, title: "New Tab", addressBar: Bar(focused: true, text: "video.example/sh")), .absent),
+        ("typing in a half-searched window", WindowSnapshot(window: 1, webArea: .unsearched, addressBar: Bar(focused: true, text: "")), .unreadable),
+    ]
 
-    /// A web area without `AXURL` and no address bar is a UI tier 2 can't read, not "no page".
-    @Test func unreadableWebAreaIsUnknown() {
+    @Test(arguments: table.indices) func readingRule(_ i: Int) {
+        let (name, snapshot, expected) = Self.table[i]
         var r = FocusedTabReader()
-        #expect(r.read(WindowSnapshot(window: 1, webArea: .withoutURL)) == .unknown)
-        #expect(r.read(WindowSnapshot(window: 1, webArea: .withoutURL, otherWindowReadable: true)) == .unknown)
-        // A settings window next to readable browser windows is a known absence; alone it is unknown.
-        #expect(r.read(WindowSnapshot(window: 2, otherWindowReadable: true)) == .none)
-        #expect(r.read(WindowSnapshot(window: 2)) == .unknown)
-    }
-
-    @Test func addressBarText() {
-        var r = FocusedTabReader()
-        #expect(r.read(WindowSnapshot(window: 1, addressBar: .init(focused: false, text: ""))) == .none)
-        #expect(r.read(WindowSnapshot(window: 1, addressBar: .init(focused: false, text: "funny cats"))) == .none)
-        // Someone typing in the bar of a page not seen before.
-        #expect(r.read(WindowSnapshot(window: 1, title: "New Tab", addressBar: .init(focused: true, text: "video.example/sh"))) == .none)
+        #expect(r.read(snapshot) == expected, "\(name)")
     }
 
     /// A focused bar reads as the last URL seen only while the same window shows the same page.
     @Test func focusedBarKeepsTheLastURLOfThatPage() {
         var r = FocusedTabReader()
-        #expect(r.read(WindowSnapshot(window: 1, title: "Short", addressBar: .init(focused: false, text: "video.example/shorts/1"))) == .url(shorts))
-        #expect(r.read(WindowSnapshot(window: 1, title: "Short", addressBar: .init(focused: true, text: "file:///blocked.html"))) == .url(shorts))
-        #expect(r.read(WindowSnapshot(window: 1, title: "New Tab", addressBar: .init(focused: true, text: ""))) == .none)
-        #expect(r.read(WindowSnapshot(window: 2, title: "Short", addressBar: .init(focused: true, text: ""))) == .none)
+        let shorts = Self.shorts
+        #expect(r.read(WindowSnapshot(window: 1, title: "Short", webArea: .withoutURL, addressBar: .init(focused: false, text: "video.example/shorts/1"))) == .present(shorts))
+        #expect(r.read(WindowSnapshot(window: 1, title: "Short", webArea: .withoutURL, addressBar: .init(focused: true, text: "file:///blocked.html"))) == .present(shorts))
+        #expect(r.read(WindowSnapshot(window: 1, title: "New Tab", webArea: .withoutURL, addressBar: .init(focused: true, text: ""))) == .unreadable)
+        #expect(r.read(WindowSnapshot(window: 2, title: "Short", webArea: .withoutURL, addressBar: .init(focused: true, text: ""))) == .unreadable)
+    }
+
+    /// Regression: an address bar whose `AXValue` can't be read is no empty bar, so a run of such
+    /// windows moves the browser to tier 4 instead of resetting the counter every poll.
+    @Test func unavailableBarValueCountsTowardTier4() {
+        var r = FocusedTabReader()
+        var tiers = BrowserTiers(scriptable: false)
+        let snapshot = WindowSnapshot(window: 1, webArea: .withoutURL, addressBar: .init(focused: false, text: nil))
+        for _ in 1 ... TierTracker.unreadableLimit {
+            #expect(r.read(snapshot) == .unreadable)
+            tiers.record(.unreadable, for: .accessibility)
+        }
+        #expect(tiers.active(accessibilityTrusted: true) == .close)
     }
 }
 
@@ -456,7 +478,7 @@ import Testing
 
     var redirector: Redirector {
         let policy = EffectivePolicy(configuration: Configuration(blocks: [Block(name: "Shorts", web: ["video.example/shorts"])]), at: .now)
-        return Redirector(pages: [page, served], policy: policy, emptyReadbackClears: false, settle: {})
+        return Redirector(pages: [page, served], policy: policy, settle: {})
     }
 
     var block: Block { Block(name: "Shorts", web: ["video.example/shorts"]) }
@@ -464,42 +486,65 @@ import Testing
     /// ⌘W that the browser ignores leaves the bar focused on the same page: that is no close.
     @Test func ignoredCloseIsNoClose() throws {
         let tab = FakeWindowTab(text: "video.example/shorts/1", loads: false, obeysClose: false)
-        #expect(try tab.url() == shorts)
+        #expect(try tab.read() == .present(shorts))
         #expect(try redirector.redirectOrClose(tab, original: shorts, block: block) == .refused)
         #expect(tab.sets.count == 2 && tab.closes == 1)
         // The next scan still sees the blocked page behind the focused bar.
-        #expect(try tab.url() == shorts)
+        #expect(try tab.read() == .present(shorts))
     }
 
+    /// A close counts only with proof: the tab behind shows another URL, or the last window is gone.
     @Test func closeThatTookIsAClose() throws {
         let tab = FakeWindowTab(text: "video.example/shorts/1", loads: false, obeysClose: true)
-        #expect(try tab.url() == shorts)
+        #expect(try tab.read() == .present(shorts))
         #expect(try redirector.redirectOrClose(tab, original: shorts, block: block) == .closed)
+        let last = FakeWindowTab(text: "video.example/shorts/1", loads: false, obeysClose: true,
+                                 afterClose: WindowSnapshot(window: nil, windowCount: 0))
+        #expect(try last.read() == .present(shorts))
+        #expect(try redirector.redirectOrClose(last, original: shorts, block: block) == .closed)
+        // A new tab with a focused empty bar over a page proves nothing.
+        let newTab = FakeWindowTab(text: "video.example/shorts/1", loads: false, obeysClose: true,
+                                   afterClose: WindowSnapshot(window: 7, title: "New Tab", webArea: .withoutURL, addressBar: .init(focused: true, text: "")))
+        #expect(try newTab.read() == .present(shorts))
+        #expect(try redirector.redirectOrClose(newTab, original: shorts, block: block) == .refused)
     }
 
     @Test func blockPageThatLoadsIsARedirect() throws {
         let tab = FakeWindowTab(text: "video.example/shorts/1", loads: true, obeysClose: true)
-        #expect(try tab.url() == shorts)
+        #expect(try tab.read() == .present(shorts))
         #expect(try redirector.redirectOrClose(tab, original: shorts, block: block) == .redirected(to: page.url(for: shorts, block: "Shorts"), page: 0))
         #expect(tab.closes == 0)
     }
 
     /// Nothing readable right after a write (a page still loading) is not proof the tab left the URL.
-    @Test func emptyReadbackAfterAWriteIsNotCleared() throws {
+    @Test func unreadableReadbackAfterAWriteIsNotCleared() throws {
         let tab = FakeWindowTab(text: "video.example/shorts/1", loads: false, obeysClose: false, blankAfterWrite: true)
-        #expect(try tab.url() == shorts)
+        #expect(try tab.read() == .present(shorts))
         #expect(try redirector.redirect(tab, original: shorts, block: block) == .refused)
-        var tier1 = redirector
-        tier1.emptyReadbackClears = true
-        let other = FakeWindowTab(text: "video.example/shorts/1", loads: false, obeysClose: false, blankAfterWrite: true)
-        #expect(try other.url() == shorts)
-        #expect(try tier1.redirect(other, original: shorts, block: block) == .redirected(to: page.url(for: shorts, block: "Shorts"), page: 0))
+        #expect(try tab.read() == .unreadable)
+    }
+
+    /// Regression: neither block page loads, ⌘W is ignored and the window stays unreadable. That is
+    /// no proof of a close, so tier 2 reports a refusal (tier 4) instead of a closed tab.
+    @Test func unreadableReadbackAfterACloseIsNoClose() throws {
+        let tab = FakeWindowTab(text: "video.example/shorts/1", loads: false, obeysClose: false, blankAfterWrite: true)
+        #expect(try tab.read() == .present(shorts))
+        #expect(try redirector.redirectOrClose(tab, original: shorts, block: block) == .refused)
+        #expect(tab.sets.count == 2 && tab.closes == 1)
+    }
+
+    /// A window that can't be read before the write is no move away from the blocked URL.
+    @Test func unreadableBeforeTheWriteIsNoMove() throws {
+        let tab = FakeWindowTab(text: "video.example/shorts/1", loads: false, obeysClose: false)
+        tab.snapshot.addressBar = .init(focused: false, text: nil)
+        #expect(try redirector.redirectOrClose(tab, original: shorts, block: block) == .unreadable)
+        #expect(tab.sets.isEmpty && tab.closes == 0)
     }
 }
 
 /// One browser window as tier 2 sees it: an address bar and a web area without `AXURL`. A write
 /// focuses the bar and types into it; `loads` makes the browser go there, `obeysClose` makes ⌘W show
-/// a new tab with an empty focused bar, `blankAfterWrite` makes the bar unreadable after a write.
+/// `afterClose` (by default the tab behind it), `blankAfterWrite` makes the window unreadable after a write.
 final class FakeWindowTab: ClosableTab {
     var snapshot: WindowSnapshot
     var reader = FocusedTabReader()
@@ -509,17 +554,19 @@ final class FakeWindowTab: ClosableTab {
     let obeysClose: Bool
     let blankAfterWrite: Bool
 
-    init(text: String, loads: Bool, obeysClose: Bool, blankAfterWrite: Bool = false) {
+    let afterClose: WindowSnapshot
+
+    init(text: String, loads: Bool, obeysClose: Bool, blankAfterWrite: Bool = false,
+         afterClose: WindowSnapshot = WindowSnapshot(window: 7, title: "Watch", webArea: .withoutURL,
+                                                     addressBar: .init(focused: false, text: "video.example/watch"))) {
         snapshot = WindowSnapshot(window: 7, title: "Page", webArea: .withoutURL, addressBar: .init(focused: false, text: text))
         self.loads = loads
         self.obeysClose = obeysClose
         self.blankAfterWrite = blankAfterWrite
+        self.afterClose = afterClose
     }
 
-    func url() throws -> String? {
-        if case let .url(u) = reader.read(snapshot) { return u }
-        return nil
-    }
+    func read() throws -> TabReading { reader.read(snapshot) }
 
     func setURL(_ url: String) throws {
         sets.append(url)
@@ -537,8 +584,7 @@ final class FakeWindowTab: ClosableTab {
     func close() throws {
         closes += 1
         guard obeysClose else { return }
-        snapshot.title = "New Tab"
-        snapshot.addressBar = .init(focused: true, text: "")
+        snapshot = afterClose
     }
 }
 
@@ -566,7 +612,8 @@ final class FakeTab: ClosableTab {
         self.closeThrows = closeThrows
     }
 
-    func url() throws -> String? { current }
+    /// A tab read directly, as tier 1 does: no URL is no page.
+    func read() throws -> TabReading { current.map(TabReading.present) ?? .absent }
 
     func setURL(_ url: String) throws {
         sets.append(url)
