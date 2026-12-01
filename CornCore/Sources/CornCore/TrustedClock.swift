@@ -1,0 +1,124 @@
+import Foundation
+
+/// The daemon's time: the wall clock checked against a monotonic clock that keeps running through sleep.
+///
+/// Trusted time advances with the monotonic clock. It follows the wall clock only by a slew of at most
+/// `slewRate` of the elapsed time, forward only while the two agree within `tamperThreshold`, so setting
+/// the clock forward never makes trusted time run faster than real time, and setting it back only slows it
+/// down. Across a reboot (the monotonic clock restarts) the wall clock is taken to have kept the offset it
+/// had at the last save, and trusted time never goes below the saved trusted time.
+public struct TrustedClock: Codable, Hashable, Sendable {
+    /// One reading of the system clocks.
+    public struct Reading: Hashable, Sendable {
+        /// The wall clock (`Date()`).
+        public var wall: Date
+        /// Seconds of a clock that keeps running through sleep and restarts at boot.
+        public var monotonic: TimeInterval
+        /// The boot the monotonic clock belongs to; `nil` if unknown (then only a monotonic clock that went
+        /// back tells a reboot).
+        public var boot: String?
+
+        public init(wall: Date, monotonic: TimeInterval, boot: String?) {
+            self.wall = wall
+            self.monotonic = monotonic
+            self.boot = boot
+        }
+    }
+
+    /// How far the wall clock may be from trusted time before it counts as tampering. NTP corrections are
+    /// sub-second to a few seconds and sleep is measured by the monotonic clock, so a minute is far above
+    /// honest noise yet shows any deliberate change of the clock.
+    public static let tamperThreshold: TimeInterval = 60
+    /// The largest share of elapsed time trusted time may move towards the wall clock (200 ppm, about
+    /// 17 s a day): above the drift of a crystal against NTP, too slow to matter as a way out.
+    public static let slewRate = 0.0002
+
+    /// Trusted time at the last reading.
+    public private(set) var trusted: Date
+    /// The wall clock at the last reading.
+    public private(set) var wall: Date
+    /// The monotonic clock at the last reading.
+    public private(set) var monotonic: TimeInterval
+    public private(set) var boot: String?
+    /// Trusted time when the wall clock last moved away beyond `tamperThreshold`; `nil` while it agrees.
+    public private(set) var tamperedSince: Date?
+
+    /// Starts from `reading`, or continues `saved` (the clock as the daemon last stored it).
+    public init(_ reading: Reading, saved: TrustedClock? = nil) {
+        guard var clock = saved else {
+            trusted = reading.wall
+            wall = reading.wall
+            monotonic = reading.monotonic
+            boot = reading.boot
+            return
+        }
+        clock.observe(reading)
+        self = clock
+    }
+
+    /// The wall clock minus trusted time at the last reading (positive: the clock is ahead).
+    public var offset: TimeInterval { wall.timeIntervalSince(trusted) }
+
+    /// Whether the wall clock is ignored because it moved away from trusted time.
+    public var isTampered: Bool { tamperedSince != nil }
+
+    /// Takes a reading and returns the trusted time for it.
+    @discardableResult
+    public mutating func observe(_ reading: Reading) -> Date {
+        if reading.boot != boot || reading.monotonic < monotonic {
+            // A new boot: the clock has kept its offset while the machine was off, at best. Never earlier
+            // than the last trusted time.
+            trusted = max(reading.wall.addingTimeInterval(-offset), trusted)
+        } else {
+            let elapsed = reading.monotonic - monotonic
+            let expected = trusted.addingTimeInterval(elapsed)
+            let drift = reading.wall.timeIntervalSince(expected)
+            let step = Self.slewRate * elapsed
+            // Forward only while the clocks agree: a clock set ahead never speeds trusted time up.
+            let forward = abs(drift) <= Self.tamperThreshold ? step : 0
+            trusted = expected.addingTimeInterval(min(max(drift, -step), forward))
+        }
+        wall = reading.wall
+        monotonic = reading.monotonic
+        boot = reading.boot
+        if abs(offset) > Self.tamperThreshold {
+            if tamperedSince == nil { tamperedSince = trusted }
+        } else {
+            tamperedSince = nil
+        }
+        return trusted
+    }
+
+    /// What `status` shows while the clock is ignored; `nil` while it is trusted.
+    public var tamper: ClockTamper? {
+        tamperedSince.map { ClockTamper(offset: offset, since: $0) }
+    }
+}
+
+/// The system clock disagrees with the daemon's trusted time, so the daemon ignores it.
+public struct ClockTamper: Codable, Hashable, Sendable {
+    /// The system clock minus trusted time (positive: set ahead).
+    public var offset: TimeInterval
+    /// Trusted time when the disagreement was first seen.
+    public var since: Date
+
+    public init(offset: TimeInterval, since: Date) {
+        self.offset = offset
+        self.since = since
+    }
+
+    /// One line for `cornctl status` and the daemon log.
+    public var summary: String {
+        let direction = offset > 0 ? "ahead of" : "behind"
+        return "the system clock is \(Self.duration(abs(offset))) \(direction) the time the daemon trusts; "
+            + "blocks, locks and allowances keep running on trusted time"
+    }
+
+    static func duration(_ seconds: TimeInterval) -> String {
+        let s = Int(seconds.rounded())
+        if s < 120 { return "\(s) s" }
+        if s < 7200 { return "\(s / 60) min" }
+        if s < 172_800 { return "\(s / 3600) h \(s % 3600 / 60) min" }
+        return "\(s / 86400) days"
+    }
+}

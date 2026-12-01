@@ -1,8 +1,8 @@
 import Foundation
 
-/// The daemon's file: `state.json` (configuration, lock state and ledger as one unit) in one directory,
-/// readable by the owner only. A save replaces the whole file at once, so a failed or interrupted save
-/// leaves the previous state on disk.
+/// The daemon's files: `state.json` (configuration, lock state and ledger as one unit) and `clock.json`
+/// (its trusted clock) in one directory, readable by the owner only. A save replaces the whole file at
+/// once, so a failed or interrupted save leaves the previous one on disk.
 public struct Store: Sendable {
     /// Root-owned store of the production daemon.
     public static let productionDirectory = URL(fileURLWithPath: "/Library/Application Support/corn-control", isDirectory: true)
@@ -15,6 +15,7 @@ public struct Store: Sendable {
 
     var stateURL: URL { directory.appendingPathComponent("state.json") }
     var temporaryURL: URL { directory.appendingPathComponent(".state.json.tmp") }
+    var clockURL: URL { directory.appendingPathComponent("clock.json") }
 
     /// One ledger line on disk (the in-memory ledger is keyed by `AllowancePeriod`).
     struct UsageEntry: Codable {
@@ -62,8 +63,6 @@ public struct Store: Sendable {
     /// Writes the state to a temporary file (mode 600), flushes it and renames it over `state.json`.
     /// Creates the directory (mode 700) if needed.
     public func save(_ state: DaemonState) throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let usage = state.usage
             .map { UsageEntry(block: $0.key.blockID, reset: $0.key.reset, start: $0.key.start, seconds: $0.value) }
             .sorted { ($0.start, $0.block.uuidString) < ($1.start, $1.block.uuidString) }
@@ -72,9 +71,26 @@ public struct Store: Sendable {
             locks: Dictionary(uniqueKeysWithValues: state.locks.map { ($0.key.uuidString, $0.value) }),
             usage: usage
         )
-        let data = try encoder.encode(stored)
+        try replace(stateURL, with: encoder.encode(stored))
+    }
 
-        let tmp = temporaryURL
+    /// Reads the trusted clock; `nil` if there is none or it can't be decoded (the daemon starts a new one).
+    public func loadClock() -> TrustedClock? {
+        guard let data = try? Data(contentsOf: clockURL) else { return nil }
+        return try? decoder.decode(TrustedClock.self, from: data)
+    }
+
+    /// Writes the trusted clock the way `save` writes the state.
+    public func saveClock(_ clock: TrustedClock) throws {
+        try replace(clockURL, with: encoder.encode(clock))
+    }
+
+    /// Writes `data` to a temporary file (mode 600), flushes it and renames it over `url`.
+    /// Creates the directory (mode 700) if needed.
+    func replace(_ url: URL, with data: Data) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let tmp = directory.appendingPathComponent(".\(url.lastPathComponent).tmp")
         try? fm.removeItem(at: tmp)
         guard fm.createFile(atPath: tmp.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
             throw StoreError.write(tmp.path, errno)
@@ -88,10 +104,10 @@ public struct Store: Sendable {
             try? fm.removeItem(at: tmp)
             throw error
         }
-        guard rename(tmp.path, stateURL.path) == 0 else {
+        guard rename(tmp.path, url.path) == 0 else {
             let code = errno
             try? fm.removeItem(at: tmp)
-            throw StoreError.write(stateURL.path, code)
+            throw StoreError.write(url.path, code)
         }
     }
 

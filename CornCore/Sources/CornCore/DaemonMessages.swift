@@ -51,14 +51,17 @@ public struct StatusReport: Codable, Hashable, Sendable {
     public var filters: [FilterStatus]
     /// What the daemon's resolver is doing; `nil` from a daemon that doesn't say.
     public var resolver: ResolverStatus?
+    /// Set while the daemon ignores the system clock (`at` is then the time it trusts instead).
+    public var clock: ClockTamper?
 
     public init(at: Date, blocks: [BlockStatus], usageReportsMissing: Bool = false, filters: [FilterStatus] = [],
-                resolver: ResolverStatus? = nil) {
+                resolver: ResolverStatus? = nil, clock: ClockTamper? = nil) {
         self.at = at
         self.blocks = blocks
         self.usageReportsMissing = usageReportsMissing
         self.filters = filters
         self.resolver = resolver
+        self.clock = clock
     }
 
     /// The least allowance left among the active blocks counting one, `nil` when none counts.
