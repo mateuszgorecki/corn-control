@@ -53,7 +53,8 @@ public struct DaemonController: Sendable {
     /// The browsers the backstop closes at `now`: in force while the agent is silent and a blocking block
     /// needs to see paths or exceptions.
     public func browserBackstop(at now: Date) -> BrowserBackstop? {
-        BrowserBackstop(agentSilent: usageReportsMissing(at: now), policy: policy(at: now), reportedIDs: reportedBrowsers)
+        BrowserBackstop(agentSilent: usageReportsMissing(at: now), policy: policy(at: now), reportedIDs: reportedBrowsers,
+                        notBrowsers: state.configuration.notBrowsers)
     }
 
     /// Whether the agent has been silent for longer than `Metering.silenceLimit` (fail closed).
@@ -395,6 +396,13 @@ public struct DaemonController: Sendable {
                 engine.authorize(from: old, to: $0, state: lock, at: now)
             } ?? engine.authorizeDeletion(of: old, state: lock, at: now)
             if decision == .needsUnlock { blocked.append(old.name) }
+        }
+        // A new not-a-browser entry spares an app from every block, so it loosens each locked one.
+        if !new.notBrowserIDs.isSubset(of: state.configuration.notBrowserIDs) {
+            for old in state.configuration.blocks
+            where engine.isLocked(old, state: state.lockState(old.id), at: now) && !blocked.contains(old.name) {
+                blocked.append(old.name)
+            }
         }
         guard blocked.isEmpty else {
             return .refused("the import loosens locked blocks or filters: \(blocked.joined(separator: ", ")); unlock them first")

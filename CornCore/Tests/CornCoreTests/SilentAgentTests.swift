@@ -165,6 +165,80 @@ import Testing
         #expect(!closed(c, &all, at: silent).contains(15))
     }
 
+    @Test func anAppTheUserMarkedAsNotABrowserIsNeverClosed() {
+        let silent = t0 + Metering.silenceLimit + 1
+        // One app recognized by its engine, one by the ID the agent reported; case doesn't matter.
+        var c = DaemonController(state: DaemonState(configuration: Configuration(blocks: [paths],
+                                                                                 notBrowsers: ["COM.example.Fox", "com.example.web"])),
+                                 engine: LockEngine(clock: warsaw), lastUsageReport: t0)
+        _ = c.handle(.reportUsage(UsageReport(seconds: [:], at: t0, browsers: ["com.example.web", "com.example.fox"])), at: t0)
+        var backstop = ProcessBackstop(protected: ours)
+        #expect(c.browserBackstop(at: silent) != nil)
+        #expect(closed(c, &backstop, at: silent) == [11, 12])
+        // Still spared on the SIGKILL pass and at confirmation.
+        #expect(closed(c, &backstop, at: silent + 5) == [11, 12])
+        let fox = processes[0]
+        #expect(!backstop.confirm(.kill(fox, block: paths.name), current: fox, policy: c.policy(at: silent),
+                                  browsers: c.browserBackstop(at: silent), bundleID: bundleID, engine: engine))
+        // Taking the app off the list closes it again.
+        let configuration = Configuration(blocks: c.state.configuration.blocks)
+        _ = c.handle(.importConfiguration(configuration), at: silent)
+        #expect(c.state.configuration.notBrowsers.isEmpty)
+        var again = ProcessBackstop(protected: ours)
+        #expect(closed(c, &again, at: silent + 10) == browserPIDs)
+    }
+
+    @Test func markingAnAppAsNotABrowserNeedsEveryLockedBlockUnlocked() {
+        let locked = Block(name: "Shorts", web: ["video.example/shorts"], lock: .delay(minutes: 30))
+        let open = Block(name: "Social", web: ["social.example"])
+        var c = DaemonController(state: DaemonState(configuration: Configuration(blocks: [locked, open],
+                                                                                 notBrowsers: ["com.example.web"])),
+                                 engine: LockEngine(clock: warsaw), lastUsageReport: t0)
+        // Adding an entry (in any case) loosens the locked block; the open one doesn't stand in the way.
+        var more = c.state.configuration
+        more.notBrowsers = ["com.example.web", "com.example.fox"]
+        guard case let .refused(message) = c.handle(.importConfiguration(more), at: t0) else {
+            Issue.record("adding a not-a-browser entry under a lock was not refused")
+            return
+        }
+        #expect(message.contains("Shorts") && !message.contains("Social"))
+        #expect(c.state.configuration.notBrowsers == ["com.example.web"])
+        // The same entry in another case, or one taken off, tightens or keeps: allowed under the lock.
+        more.notBrowsers = ["COM.EXAMPLE.WEB"]
+        #expect(c.handle(.importConfiguration(more), at: t0) == .done("imported 2 blocks"))
+        more.notBrowsers = []
+        #expect(c.handle(.importConfiguration(more), at: t0) == .done("imported 2 blocks"))
+        // Without a locked block it is allowed.
+        var unlocked = Configuration(blocks: [open], notBrowsers: ["com.example.fox"])
+        var free = DaemonController(state: DaemonState(configuration: Configuration(blocks: [open])),
+                                    engine: LockEngine(clock: warsaw), lastUsageReport: t0)
+        #expect(free.handle(.importConfiguration(unlocked), at: t0) == .done("imported 1 block"))
+        #expect(free.state.configuration.notBrowsers == ["com.example.fox"])
+        // An empty entry is refused.
+        unlocked.notBrowsers = [" "]
+        #expect(unlocked.problems == ["the not-a-browser list has an empty bundle ID"])
+    }
+
+    @Test func theNotABrowserListIsOptionalOnDisk() throws {
+        // A configuration without the list decodes with none and is written without it.
+        let old = try JSONDecoder().decode(Configuration.self, from: Data(#"{"version": 1, "blocks": []}"#.utf8))
+        #expect(old.notBrowsers.isEmpty)
+        #expect(try !String(decoding: JSONEncoder().encode(old), as: UTF8.self).contains("notBrowsers"))
+        let marked = Configuration(notBrowsers: ["com.example.notes"])
+        #expect(try JSONDecoder().decode(Configuration.self, from: JSONEncoder().encode(marked)) == marked)
+    }
+
+    @Test func atMost500ReportedBrowsersAreKept() {
+        let ids = (0..<600).map { String(format: "com.example.app%03d", $0) }
+        let c = controller([paths], reported: ids)
+        #expect(c.reportedBrowsers == Set(ids.prefix(DaemonController.maxBrowsers)))
+        #expect(DaemonController.maxBrowsers == 500)
+        // The same cap applies to the list a heartbeat carries across a restart.
+        let restarted = DaemonController(heartbeat: Heartbeat(at: t0, browsers: ids))
+        #expect(restarted.reportedBrowsers.count == 500)
+        #expect(restarted.heartbeat(at: t0).browsers.count == 500)
+    }
+
     // MARK: Status across a restart
 
     @Test func theOutageGapIsRecordedAcrossARestart() throws {
