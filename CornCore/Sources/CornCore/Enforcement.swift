@@ -39,6 +39,12 @@ extension EffectivePolicy {
     public var hasBlockingWebRules: Bool {
         active.contains { $0.isBlocking && $0.block.web.contains { $0.isWebRule } }
     }
+
+    /// Whether any active block, blocking or counting an allowance, has web rules: tabs are read to
+    /// block them or to meter them.
+    public var hasWebRules: Bool {
+        active.contains { $0.block.web.contains { $0.isWebRule } }
+    }
 }
 
 /// One browser tab the agent can read and point elsewhere: Apple Events or Accessibility in the agent,

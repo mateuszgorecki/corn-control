@@ -23,13 +23,17 @@ public struct EffectivePolicy: Sendable {
     public var at: Date
     public var active: [ActiveBlock]
 
-    public init(configuration: Configuration, at date: Date, usage: UsageLedger = [:], clock: WeekClock = WeekClock()) {
+    /// `allowancesSuspended` makes every allowance count as used up (the daemon fails closed while the agent
+    /// sends no usage reports).
+    public init(configuration: Configuration, at date: Date, usage: UsageLedger = [:], allowancesSuspended: Bool = false,
+                clock: WeekClock = WeekClock()) {
         at = date
         active = configuration.blocks.compactMap { block in
             guard block.activation(at: date, clock: clock) != nil else { return nil }
-            if let (period, minutes) = block.allowancePeriod(at: date, clock: clock) {
+            if !allowancesSuspended, let (period, minutes) = block.allowancePeriod(at: date, clock: clock) {
                 let remaining = TimeInterval(minutes * 60) - (usage[period] ?? 0)
-                if remaining > 0 { return ActiveBlock(block: block, state: .metering(period: period, remaining: remaining)) }
+                // Less than the meter's one-second resolution left counts as used up.
+                if remaining >= 1 { return ActiveBlock(block: block, state: .metering(period: period, remaining: remaining)) }
             }
             return ActiveBlock(block: block, state: .blocking)
         }

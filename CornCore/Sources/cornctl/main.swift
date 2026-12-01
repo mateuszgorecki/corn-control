@@ -59,11 +59,21 @@ func send(_ request: DaemonRequest, _ client: DaemonClient) throws -> DaemonRepl
     }
 }
 
+/// `--dev DIR ` as given on the command line, so printed follow-up commands reach the same daemon.
+nonisolated(unsafe) var devPrefix = ""
+
+/// Quotes `s` for a POSIX shell when it needs it.
+func shellQuoted(_ s: String) -> String {
+    let safe = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._/:@%+=,")
+    if !s.isEmpty && s.unicodeScalars.allSatisfy(safe.contains) { return s }
+    return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+
 func printMessage(_ reply: DaemonReply) {
     switch reply {
     case let .done(message): print(message)
     case let .challenge(block, text):
-        print("type this text to unlock \(block):\n\n  \(text)\n\nthen run: cornctl unlock \(block) --text '<text>'")
+        print("type this text to unlock \(block):\n\n  \(text)\n\nthen run: cornctl \(devPrefix)unlock \(shellQuoted(block)) --text '<text>'")
     default: print(reply)
     }
 }
@@ -86,9 +96,13 @@ func status(_ client: DaemonClient) throws {
         let what: String
         switch b.activity {
         case let .metering(remaining): what = "allowance, \(minutes(remaining)) left"
+        case .allowanceUsedUp: what = "blocking, allowance used up"
         default: what = "blocking"
         }
         print("  \(b.name): \(what) · \(describe(b.lock))")
+    }
+    if report.usageReportsMissing && active.contains(where: { $0.activity == .allowanceUsedUp }) {
+        print("no usage reports from the agent for over \(Int(Metering.silenceLimit)) s: allowances count as used up")
     }
     let rest = report.blocks.filter { !$0.isActive }
     if !rest.isEmpty {
@@ -161,7 +175,9 @@ func importConfiguration(_ args: inout [String], _ client: DaemonClient) throws 
 
 var args = Array(CommandLine.arguments.dropFirst())
 do {
-    let endpoint = try value(after: "--dev", in: &args).map { DaemonEndpoint.dev(directory: URL(fileURLWithPath: $0)) } ?? .production
+    let dev = try value(after: "--dev", in: &args)
+    devPrefix = dev.map { "--dev \(shellQuoted($0)) " } ?? ""
+    let endpoint = dev.map { DaemonEndpoint.dev(directory: URL(fileURLWithPath: $0)) } ?? .production
     let client = DaemonClient(endpoint: endpoint)
     let command = args.first
     if command != nil { args.removeFirst() }

@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "blocks": [
+    {
+      "id": "0E6C1D8A-0000-4000-8000-0000000000B1",
+      "name": "Example site",
+      "enabled": true,
+      "mode": "continuous",
+      "web": ["example.com"],
+      "exceptions": [],
+      "apps": [],
+      "segments": [],
+      "continuousBreak": { "allowance": { "minutes": 1, "reset": "week" } },
+      "lock": { "none": {} }
+    },
+    {
+      "id": "0E6C1D8A-0000-4000-8000-0000000000B2",
+      "name": "Calculator",
+      "enabled": true,
+      "mode": "continuous",
+      "web": [],
+      "exceptions": [],
+      "apps": [{ "bundle": { "id": "com.apple.calculator", "path": "/System/Applications/Calculator.app" } }],
+      "segments": [],
+      "continuousBreak": { "allowance": { "minutes": 1, "reset": "week" } },
+      "lock": { "none": {} }
+    }
+  ]
+}

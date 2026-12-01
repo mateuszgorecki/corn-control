@@ -5,17 +5,33 @@ import Foundation
 public struct DaemonController: Sendable {
     public private(set) var state: DaemonState
     public var engine: LockEngine
+    /// When the agent last reported usage (kept in memory only). `nil` means never: allowances count as
+    /// used up until the first report. The daemon starts with its start time, a grace period for the agent.
+    public private(set) var lastUsageReport: Date?
+    /// Up to when reported use has been accounted for: the cap of the next report starts here. Moves with
+    /// the ledger, so a report whose save fails leaves it where it was (unlike the heartbeat above).
+    private var meteredUntil: Date?
 
-    public init(state: DaemonState = DaemonState(), engine: LockEngine = LockEngine()) {
+    public init(state: DaemonState = DaemonState(), engine: LockEngine = LockEngine(), lastUsageReport: Date? = nil) {
         self.state = state
         self.engine = engine
+        self.lastUsageReport = lastUsageReport
+        meteredUntil = lastUsageReport
     }
 
     public var clock: WeekClock { engine.clock }
 
-    /// The effective policy at `now`, with the stored usage ledger.
+    /// Whether the agent has been silent for longer than `Metering.silenceLimit` (fail closed).
+    public func usageReportsMissing(at now: Date) -> Bool {
+        guard let last = lastUsageReport else { return true }
+        return now.timeIntervalSince(last) > Metering.silenceLimit
+    }
+
+    /// The effective policy at `now`, with the stored usage ledger; every allowance counts as used up
+    /// while usage reports are missing.
     public func policy(at now: Date) -> EffectivePolicy {
-        EffectivePolicy(configuration: state.configuration, at: now, usage: state.usage, clock: clock)
+        EffectivePolicy(configuration: state.configuration, at: now, usage: state.usage,
+                        allowancesSuspended: usageReportsMissing(at: now), clock: clock)
     }
 
     /// Advances delay locks and expires unlocks; drops lock state of blocks that no longer exist.
@@ -33,7 +49,23 @@ public struct DaemonController: Sendable {
         return locks != before
     }
 
+    /// Drops ledger entries past `Metering.retention`; returns whether any were dropped.
+    @discardableResult
+    public mutating func pruneUsage(at now: Date) -> Bool {
+        state.usage.prune(at: now)
+    }
+
+    /// Adds the agent's report to the ledger (capped by the wall-clock time since the previous report)
+    /// and marks the agent alive. A clock that went back caps the report to nothing.
+    mutating func record(_ report: UsageReport, at now: Date) {
+        let cap = meteredUntil.map { now.timeIntervalSince($0) } ?? 0
+        lastUsageReport = now
+        meteredUntil = now
+        _ = state.usage.record(report, cap: cap, policy: policy(at: now))
+    }
+
     public func status(at now: Date) -> StatusReport {
+        let clock = clock
         let active = Dictionary(policy(at: now).active.map { ($0.block.id, $0) }, uniquingKeysWith: { a, _ in a })
         let blocks = state.configuration.blocks.map { b in
             let activity: BlockStatus.Activity
@@ -41,7 +73,7 @@ public struct DaemonController: Sendable {
                 activity = .disabled
             } else if let a = active[b.id] {
                 switch a.state {
-                case .blocking: activity = .blocking
+                case .blocking: activity = b.allowancePeriod(at: now, clock: clock) == nil ? .blocking : .allowanceUsedUp
                 case let .metering(_, remaining): activity = .metering(remaining: remaining)
                 }
             } else {
@@ -49,7 +81,7 @@ public struct DaemonController: Sendable {
             }
             return BlockStatus(id: b.id, name: b.name, activity: activity, lock: lockStatus(b, at: now))
         }
-        return StatusReport(at: now, blocks: blocks)
+        return StatusReport(at: now, blocks: blocks, usageReportsMissing: usageReportsMissing(at: now))
     }
 
     func lockStatus(_ b: Block, at now: Date) -> BlockStatus.LockStatus {
@@ -68,18 +100,21 @@ public struct DaemonController: Sendable {
         return handle(request, at: now, rng: &rng)
     }
 
-    /// Applies one request and hands a changed state to `persist`. If `persist` throws, the state is
-    /// rolled back, so memory keeps matching what was last saved. `changed` tells whether it was saved.
+    /// Applies one request and hands a changed state to `persist`. If `persist` throws, the state (and the
+    /// metering watermark) is rolled back, so memory keeps matching what was last saved and the agent's
+    /// retried report is capped from the last saved one. `changed` tells whether it was saved.
     public mutating func handle<R: RandomNumberGenerator>(
         _ request: DaemonRequest, at now: Date, rng: inout R, persist: (DaemonState) throws -> Void
     ) -> (reply: DaemonReply, changed: Bool) {
         let before = state
+        let metered = meteredUntil
         let reply = handle(request, at: now, rng: &rng)
         guard state != before else { return (reply, false) }
         do {
             try persist(state)
         } catch {
             state = before
+            meteredUntil = metered
             return (.failed("the daemon could not save the change: \(error)"), false)
         }
         return (reply, true)
@@ -130,6 +165,9 @@ public struct DaemonController: Sendable {
             return save(block, at: now)
         case let .deleteBlock(ref):
             return delete(ref, at: now)
+        case let .reportUsage(report):
+            record(report, at: now)
+            return .snapshot(redactedState)
         }
     }
 
@@ -172,7 +210,7 @@ public struct DaemonController: Sendable {
         case .allowed:
             var configuration = state.configuration
             configuration.blocks[i] = new
-            if let problem = install(configuration) { return .failed(problem) }
+            if let problem = install(configuration, at: now) { return .failed(problem) }
             return .done(message)
         case .needsUnlock:
             return .refused("\(old.name) is locked and this change loosens it; unlock it first")
@@ -241,7 +279,7 @@ public struct DaemonController: Sendable {
                 return .refused("\(old.name) is locked and this change loosens it; unlock it first")
             }
         }
-        if let problem = install(configuration) { return .failed(problem) }
+        if let problem = install(configuration, at: now) { return .failed(problem) }
         return .done("saved \(block.name)")
     }
 
@@ -258,7 +296,7 @@ public struct DaemonController: Sendable {
         }
         var configuration = state.configuration
         configuration.blocks.remove(at: i)
-        if let problem = install(configuration) { return .failed(problem) }
+        if let problem = install(configuration, at: now) { return .failed(problem) }
         return .done("deleted \(old.name)")
     }
 
@@ -276,14 +314,15 @@ public struct DaemonController: Sendable {
         guard blocked.isEmpty else {
             return .refused("the import loosens locked blocks: \(blocked.joined(separator: ", ")); unlock them first")
         }
-        if let problem = install(new) { return .failed(problem) }
+        if let problem = install(new, at: now) { return .failed(problem) }
         return .done("imported \(new.blocks.count) block\(new.blocks.count == 1 ? "" : "s")")
     }
 
     /// Makes an authorized configuration current. Refuses an invalid one (returns why); drops lock state
     /// of removed blocks, and drops a pending unlock (challenge or delay request) of every block whose
-    /// lock changed, so it has to be requested again under the new lock.
-    mutating func install(_ new: Configuration) -> String? {
+    /// lock changed, so it has to be requested again under the new lock. Consumed allowance carries over
+    /// to period keys the edit changed, so an edit never resets it.
+    mutating func install(_ new: Configuration, at now: Date) -> String? {
         if let problem = new.problems.first { return problem }
         let oldLocks = Dictionary(state.configuration.blocks.map { ($0.id, $0.lock) }, uniquingKeysWith: { a, _ in a })
         var locks: [UUID: LockState] = [:]
@@ -295,6 +334,7 @@ public struct DaemonController: Sendable {
             }
             if s != LockState() { locks[b.id] = s }
         }
+        state.usage.carryOver(from: state.configuration, to: new, at: now, clock: clock)
         state.configuration = new
         state.locks = locks
         return nil

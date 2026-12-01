@@ -19,11 +19,14 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     private let store: Store
     private let clients: ClientCheck
     private var lastActive: [UUID: String] = [:]
+    /// Whether the last status saw the agent silent, so the change is logged once.
+    private var reportsMissing = false
 
     init(store: Store, clients: ClientCheck) throws {
         self.store = store
         self.clients = clients
-        controller = DaemonController(state: try store.load(), engine: LockEngine(clock: .system()))
+        // The agent gets `Metering.silenceLimit` from now to send its first usage report.
+        controller = DaemonController(state: try store.load(), engine: LockEngine(clock: .system()), lastUsageReport: Date())
     }
 
     // MARK: XPC
@@ -64,6 +67,10 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
                 throw error
             }
         }
+        if case .reportUsage = request {
+            if reportsMissing { say("usage reports from the agent resumed") }
+            reportsMissing = false
+        }
         guard changed else { return answer }
         if case .done = answer { say("change: \(request.summary)") }
         report()
@@ -85,8 +92,10 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     func tick(reason: String) {
         dispatchPrecondition(condition: .onQueue(queue))
         refreshClock()
-        if controller.tick(at: Date()) {
-            say("lock state advanced (\(reason))")
+        let now = Date()
+        let advanced = controller.tick(at: now)
+        if advanced { say("lock state advanced (\(reason))") }
+        if controller.pruneUsage(at: now) || advanced {
             do { try store.save(controller.state) } catch {
                 log.error("save after tick failed: \(String(describing: error), privacy: .public)")
             }
@@ -97,6 +106,10 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     /// Logs blocks whose activity changed since the last report.
     private func report(reason: String? = nil) {
         let status = controller.status(at: Date())
+        if status.usageReportsMissing && !reportsMissing {
+            say("no usage reports from the agent for \(Int(Metering.silenceLimit)) s: allowances count as used up")
+        }
+        reportsMissing = status.usageReportsMissing
         let now = Dictionary(status.blocks.map { ($0.id, $0.activity.kind) }, uniquingKeysWith: { a, _ in a })
         for b in status.blocks where lastActive[b.id] != b.activity.kind {
             say("\(b.name): \(b.activity.kind)" + (reason.map { " (\($0))" } ?? ""))
@@ -126,6 +139,7 @@ extension BlockStatus.Activity {
         case .inactive: "inactive"
         case .blocking: "blocking"
         case .metering: "counting allowance"
+        case .allowanceUsedUp: "allowance used up"
         }
     }
 }

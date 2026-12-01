@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import CornCore
 import UserNotifications
 
@@ -19,6 +20,9 @@ final class Agent {
         var lastFullScan: Date = .distantPast
         /// Index into `pages` of the first block page this browser accepted.
         var firstPage = 0
+        /// The front tab's URL from the last scan, and when it was read (for metering).
+        var frontURL: String?
+        var frontURLRead: Date = .distantPast
     }
 
     private let feed: PolicyFeed
@@ -36,17 +40,25 @@ final class Agent {
     /// The Accessibility permission as last checked (a live input to tier choice).
     private var trusted = AXIsProcessTrusted()
     private var askedForAccessibility = false
+    /// Dev test switch `--assume-active`: the user counts as active without input events.
+    private let assumeActive: Bool
+    private var lastMeterTick = Date()
+    /// The blocks the last meter tick counted, so changes are logged once.
+    private var counting: Set<UUID> = []
 
     /// Tier 1: front tab about once a second, every tab every `fullScanInterval` seconds.
     /// Tier 2: the focused window every `tier2Interval` seconds (no background tabs), so a blocked page
     /// lands on the block page within 2 s of loading.
     private let fullScanInterval: TimeInterval = 10
     private let tier2Interval: TimeInterval = 0.5
+    /// A front tab URL older than this doesn't count for metering (the browser stopped answering).
+    private let frontURLMaxAge: TimeInterval = 3
 
-    init(feed: PolicyFeed, pages: [BlockPage], forceTier2: Set<String> = []) {
+    init(feed: PolicyFeed, pages: [BlockPage], forceTier2: Set<String> = [], assumeActive: Bool = false) {
         self.feed = feed
         self.pages = pages
         self.forceTier2 = forceTier2
+        self.assumeActive = assumeActive
         terminator = Terminator(control: WorkspaceProcesses()) { delay, work in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { work() } }
         }
@@ -77,13 +89,45 @@ final class Agent {
             }
         }
         if !forceTier2.isEmpty { AgentLog.say("test switch: tier 1 ignored for \(forceTier2.sorted().joined(separator: ", "))") }
+        if assumeActive { AgentLog.say("test switch: the user counts as active") }
         AgentLog.say("agent started, Accessibility \(trusted ? "allowed" : "not allowed"), block pages \(pages.map(\.base.absoluteString).joined(separator: ", "))")
     }
 
     private func tick() {
-        guard let policy = feed.policy(at: Date()) else { return }
+        let now = Date()
+        guard let policy = feed.policy(at: now) else { return }
+        meter(policy, at: now)
         enforceProcesses(policy)
         scanTabs(policy, tier: .appleEvents)
+    }
+
+    // MARK: Metering
+
+    /// Counts the time since the last tick for blocks with allowance left that catch the frontmost app or
+    /// the active tab of the frontmost browser, while the user is active.
+    private func meter(_ policy: EffectivePolicy, at now: Date) {
+        let elapsed = now.timeIntervalSince(lastMeterTick)
+        lastMeterTick = now
+        // `kCGAnyInputEventType` (~0); should it ever be refused, the user counts as active (counts more, not less).
+        let anyInput = CGEventType(rawValue: ~0)
+        let idle = assumeActive ? 0 : anyInput.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) } ?? 0
+        var app: AppIdentity?
+        var url: String?
+        var unreadable = false
+        if let front = NSWorkspace.shared.frontmostApplication, let bundle = front.bundleURL {
+            app = AppIdentity(bundleID: front.bundleIdentifier, path: bundle.path, executablePath: front.executableURL?.path)
+            if let b = browsers[front.processIdentifier] {
+                // A browser whose front tab wasn't read lately (no tier reads it, or reads failed) counts
+                // against every web allowance: fail closed.
+                if now.timeIntervalSince(b.frontURLRead) <= frontURLMaxAge { url = b.frontURL } else { unreadable = true }
+            }
+        }
+        let counted = feed.meter(elapsed: elapsed, idle: idle, app: app, url: url, tabUnreadable: unreadable, policy: policy)
+        guard counted != counting else { return }
+        counting = counted
+        let names = policy.active.filter { counted.contains($0.block.id) }.map(\.block.name)
+        let why = unreadable ? " (front browser tab unreadable)" : ""
+        AgentLog.say(names.isEmpty ? "counting no allowance" : "counting allowance of \(names.joined(separator: ", "))\(why)")
     }
 
     // MARK: Apps and unreadable browsers
@@ -150,7 +194,7 @@ final class Agent {
 
     /// Starts a scan of every idle browser whose active tier is `tier`.
     private func scanTabs(_ policy: EffectivePolicy, tier only: Tier) {
-        guard policy.hasBlockingWebRules else { return }
+        guard policy.hasWebRules else { return }
         let now = Date()
         // Each browser has its own queues: a stalled one only holds up its own next scan.
         for (pid, b) in browsers where !b.scanning {
@@ -177,6 +221,10 @@ final class Agent {
     private func finished(pid: pid_t, tier: Tier, _ result: ScanResult) {
         guard var b = browsers[pid] else { return }
         b.scanning = false
+        if result.frontRead {
+            b.frontURL = result.frontURL
+            b.frontURLRead = Date()
+        }
         let before = b.tiers.active(accessibilityTrusted: trusted)
         if let outcome = result.outcome { b.tiers.record(outcome, for: tier) }
         if let page = result.acceptedPage, page != b.firstPage {
