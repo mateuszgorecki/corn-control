@@ -1,51 +1,89 @@
 # Saving and restoring what resolver-live.sh changes in pf and launchd. Sourced, not run. pfctl and
 # launchctl come from PATH, so Daemon/Tests/system-state-test.sh can check this against fakes without root.
 #
-# The daemon adds its anchor reference by replacing only pf's filter rules (pfctl -m -R), or loads
-# /etc/pf.conf when nothing was loaded; the restore therefore puts back the filter and NAT rules on their
-# own (-R, -N) and never reloads options or tables, then checks rules, NAT, tables and the on/off state
-# against what was saved.
+# The daemon touches only the main ruleset's filter rules (adding its anchor reference with pfctl -m -R),
+# its own anchor, and pf's enabled state through an enable reference whose token it keeps in a file. The
+# restore undoes exactly that: it empties the anchor, loads the saved filter rules back (-R) and releases
+# those tokens (-X). It never loads NAT, tables, options or pf.conf. The snapshot it then compares covers
+# everything a load could have touched: filter, NAT and dummynet rules, every anchor with its rules, NAT
+# rules and tables, table contents, options (timeouts, limits, skipped interfaces, debug level) and
+# whether pf is on.
 
-# pf_snapshot DIR: pf's filter rules, NAT rules, tables and on/off state as pfctl shows them, into DIR.
-# Fails when any of them can't be read.
+# pf_snapshot DIR: pf's state as pfctl shows it, into DIR/pf-*.txt. Fails when any of it can't be read.
 pf_snapshot() {
-  local dir=$1 rules nat tables info on
-  rules="$(pfctl -s rules 2>/dev/null)" || return 1
-  nat="$(pfctl -s nat 2>/dev/null)" || return 1
-  tables="$(pfctl -s Tables 2>/dev/null)" || return 1
+  local dir=$1 info ifaces on anchors a
+  pfctl -s rules >"$dir/pf-rules.txt" 2>/dev/null || return 1
+  pfctl -s nat >"$dir/pf-nat.txt" 2>/dev/null || return 1
+  pfctl -s dummynet >"$dir/pf-dummynet.txt" 2>/dev/null || return 1
+  pf_tables "" >"$dir/pf-tables.txt" || return 1
+  anchors="$(pfctl -s Anchors -v 2>/dev/null)" || return 1
+  : >"$dir/pf-anchors.txt"
+  while IFS= read -r a; do
+    a="$(sed 's/^[[:space:]]*//; s/[[:space:]]*$//' <<<"$a")"
+    [[ -n "$a" ]] || continue
+    {
+      echo "== anchor $a"
+      pfctl -a "$a" -s rules 2>/dev/null || return 1
+      pfctl -a "$a" -s nat 2>/dev/null || return 1
+      pf_tables "$a" || return 1
+    } >>"$dir/pf-anchors.txt" || return 1
+  done <<<"$anchors"
   info="$(pfctl -s info 2>/dev/null)" || return 1
+  ifaces="$(pfctl -s Interfaces -v 2>/dev/null)" || return 1
+  {
+    pfctl -s timeouts 2>/dev/null || return 1
+    pfctl -s memory 2>/dev/null || return 1
+    # Only the skip flags: interfaces coming and going (VPNs, bridges) are not pf's state.
+    grep 'skip' <<<"$ifaces" || true
+    grep -o 'Debug: [A-Za-z]*' <<<"$info" || true
+  } >"$dir/pf-options.txt" || return 1
   if grep -q 'Status: Enabled' <<<"$info"; then on=1
   elif grep -q 'Status: Disabled' <<<"$info"; then on=0
   else return 1
   fi
-  printf '%s\n' "$rules" >"$dir/pf-rules.txt"
-  printf '%s\n' "$nat" >"$dir/pf-nat.txt"
-  printf '%s\n' "$tables" >"$dir/pf-tables.txt"
   echo "$on" >"$dir/pf-enabled.txt"
 }
 
-# pf_save DIR: a snapshot plus the files to load it back from (normalization before filter rules, as pf
-# wants them). Fails when pf can't be read; the caller must not change pf then.
+# pf_tables ANCHOR: the tables of an anchor ("" for the main ruleset) with their flags and addresses.
+pf_tables() {
+  local opt=() names t
+  [[ -n "$1" ]] && opt=(-a "$1")
+  names="$(pfctl ${opt[@]+"${opt[@]}"} -s Tables 2>/dev/null)" || return 1
+  pfctl ${opt[@]+"${opt[@]}"} -s Tables -v 2>/dev/null || return 1
+  while IFS= read -r t; do
+    t="$(sed 's/^[[:space:]]*//; s/[[:space:]]*$//' <<<"$t")"
+    [[ -n "$t" ]] || continue
+    echo "-- table $t"
+    pfctl ${opt[@]+"${opt[@]}"} -t "$t" -T show 2>/dev/null || return 1
+  done <<<"$names"
+}
+
+# pf_save DIR: a snapshot plus the filter rules to load back (normalization first, as pf wants it).
+# Fails when pf can't be read; the caller must not change pf then.
 pf_save() {
   local dir=$1
   pf_snapshot "$dir" || return 1
   { grep -E '^scrub' "$dir/pf-rules.txt" || true; grep -vE '^scrub' "$dir/pf-rules.txt" || true; } >"$dir/pf-rules.conf"
-  cp "$dir/pf-nat.txt" "$dir/pf-nat.conf"
 }
 
-# pf_restore DIR: loads the saved filter and NAT rules back, turns pf off if it was off, then compares
-# what pf shows with the saved snapshot. Prints every problem and fails if there is one.
+# pf_restore DIR ANCHOR TOKENS: empties ANCHOR (its rules and tables, nothing global), loads the saved
+# filter rules back, releases the enable references listed in the file TOKENS (if it exists), then
+# compares pf with the saved snapshot. Prints every problem and fails if there is one.
 pf_restore() {
-  local dir=$1 problems="" after
+  local dir=$1 anchor=$2 tokens=$3 problems="" after token part
+  pfctl -q -a "$anchor" -F rules 2>/dev/null || problems+="emptying the anchor $anchor's rules failed"$'\n'
+  pfctl -q -a "$anchor" -F Tables 2>/dev/null || problems+="emptying the anchor $anchor's tables failed"$'\n'
   pfctl -q -m -R -f "$dir/pf-rules.conf" 2>/dev/null || problems+="loading the saved filter rules failed"$'\n'
-  pfctl -q -m -N -f "$dir/pf-nat.conf" 2>/dev/null || problems+="loading the saved NAT rules failed"$'\n'
-  if [[ "$(cat "$dir/pf-enabled.txt")" == 0 ]] && pfctl -s info 2>/dev/null | grep -q 'Status: Enabled'; then
-    pfctl -q -d 2>/dev/null || problems+="turning pf off again failed"$'\n'
+  if [[ -f "$tokens" ]]; then
+    while IFS= read -r token; do
+      [[ -n "$token" ]] || continue
+      pfctl -X "$token" >/dev/null 2>&1 || problems+="releasing the pf enable reference $token failed"$'\n'
+    done <"$tokens"
   fi
   after="$dir/after"
   mkdir -p "$after"
   if pf_snapshot "$after"; then
-    for part in rules nat tables enabled; do
+    for part in rules nat dummynet tables anchors options enabled; do
       cmp -s "$dir/pf-$part.txt" "$after/pf-$part.txt" \
         || problems+="pf's $part differ from before the test ($dir/pf-$part.txt, $after/pf-$part.txt)"$'\n'
     done

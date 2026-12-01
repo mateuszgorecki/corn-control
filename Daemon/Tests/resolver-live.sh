@@ -16,9 +16,11 @@
 #      waiting change, and it resolves once the cooldown is over;
 #   6. with the daemon killed, the resolver and pf keep blocking.
 # Step 4 also checks that a changed list reaches dnscrypt-proxy by SIGHUP: same PID, "Received SIGHUP" in
-# its log. Before anything changes it saves pf (filter and NAT rules, tables, on/off) and the test job's
-# launchd override, and refuses to run when it can't; afterwards it puts them back and compares. A restore
-# that doesn't match fails the run and keeps the saved state in its work directory.
+# its log. Before anything changes it saves pf (filter, NAT and dummynet rules, every anchor, tables with
+# their addresses, options, on/off) and the test job's launchd override, and refuses to run when it
+# can't. Afterwards it undoes what the daemon does (its anchor, its reference in the filter rules, its pf
+# enable reference) and compares everything with what it saved. A restore that doesn't match fails the
+# run and keeps the saved state in its work directory.
 # Needs internet access (GitHub, the filtering upstream). Takes about 2 minutes.
 #
 #   sudo [PRODUCTS=dir] Daemon/Tests/resolver-live.sh [CORN_CONTROLD] [CORNCTL]
@@ -50,6 +52,8 @@ resolver="$store/resolver"
 pid=""
 # Until the pre-flight checks pass nothing on the system has been touched, so only the work dir goes.
 trap 'rm -rf "$work"' EXIT
+# An interrupt goes through exit too, so the EXIT trap (this one, later cleanup) always runs.
+trap 'exit 130' INT TERM HUP
 
 services() { networksetup -listallnetworkservices | tail -n +2 | sed 's/^\*//'; }
 dns_of() { networksetup -getdnsservers "$1" 2>/dev/null | grep -v '^(' | grep -v "There aren't any" || true; }
@@ -60,10 +64,9 @@ cleanup() {
   stop
   launchctl bootout "system/$label" 2>/dev/null
   local restored=1
-  pfctl -q -a "$anchor" -F all 2>/dev/null
-  # The filter and NAT rules as they were active before the test (not /etc/pf.conf, which may lack what
-  # others added at run time); options and tables were never reloaded.
-  pf_restore "$pf_saved" || restored=0
+  # Our anchor emptied, the filter rules as they were (without our reference), the daemon's pf enable
+  # reference released; then everything compared with the snapshot.
+  pf_restore "$pf_saved" "$anchor" "$resolver/pf-enable-tokens.txt" || restored=0
   launchd_restore "$label" "$label_was" || restored=0
   while IFS=$'\t' read -r svc servers; do
     [[ -n "$svc" ]] || continue
@@ -119,7 +122,7 @@ if lsof -nP -iUDP:53 2>/dev/null | awk 'NR>1 && $9 ~ /:53$/' | grep -q .; then f
 # saved.
 pf_saved="$work/pf-before"
 mkdir -p "$pf_saved"
-pf_save "$pf_saved" || fail "can't read pf's rules, NAT rules, tables or state, so the test couldn't put them back"
+pf_save "$pf_saved" || fail "can't read all of pf's state (rules, anchors, tables, options, on/off), so the test couldn't put it back"
 label_was="$(launchd_state "$label")" || fail "can't read launchd's overrides, so the test couldn't put $label's back"
 dns_saved="$work/dns-before.txt"
 : >"$dns_saved"
@@ -178,6 +181,11 @@ while IFS= read -r svc; do
 done < <(services)
 resolves apple.com || fail "apple.com does not resolve through 127.0.0.1"
 pfctl -a "$anchor" -s rules | grep -q "dns_ok" || fail "the anchor $anchor holds no DNS rules"
+if [[ "$(cat "$pf_saved/pf-enabled.txt")" == 0 ]]; then
+  [[ -s "$resolver/pf-enable-tokens.txt" ]] || fail "pf was off before the test, yet the daemon kept no enable reference to release"
+else
+  [[ ! -s "$resolver/pf-enable-tokens.txt" ]] || fail "pf was already on, yet the daemon took an enable reference"
+fi
 [[ -z "$(dq 8.8.8.8 apple.com)" ]] || fail "plain DNS to 8.8.8.8 still works"
 [[ -n "$(dq "$bootstrap" apple.com)" ]] || fail "the bootstrap address $bootstrap does not answer"
 is_blocked "$filter_domain" || fail "$filter_domain (filter Loosen) does not get the block answer"
