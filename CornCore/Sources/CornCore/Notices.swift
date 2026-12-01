@@ -25,6 +25,8 @@ public enum NoticeTiming {
     public static let retryAfter: TimeInterval = 60
     /// The longest wait between two tries of a refused notice.
     public static let retryLimit: TimeInterval = 3600
+    /// A notice handed out whose result never came back counts as refused after this long.
+    public static let answerTimeout: TimeInterval = 30
 }
 
 /// Decides which notices are due at a moment, from the effective policy (the daemon's state plus the agent's
@@ -40,6 +42,8 @@ public struct NoticePlanner: Sendable {
         var until: Date
         /// How often the system refused it.
         var refusals = 0
+        /// When it was last handed out (set while in flight).
+        var handedOut: Date?
     }
 
     /// How long before a block starts it is announced, and how much allowance left counts as "a few minutes".
@@ -55,15 +59,24 @@ public struct NoticePlanner: Sendable {
     }
 
     /// The notices due at `policy.at` that aren't posted, in flight or waiting for a retry; they count as in
-    /// flight until `delivered` or `refused`.
+    /// flight until `delivered` or `refused`, or until `NoticeTiming.answerTimeout` passes without either.
     public mutating func due(policy: EffectivePolicy, clock: WeekClock) -> [Notice] {
         let now = policy.at
         posted = posted.filter { now.timeIntervalSince($0.value) <= Metering.retention }
+        // A notice whose result never came back (a lost completion) counts as refused, so it isn't stuck.
+        for (key, a) in attempts where a.until == .distantFuture {
+            if let handedOut = a.handedOut, now.timeIntervalSince(handedOut) >= NoticeTiming.answerTimeout {
+                refused(key, at: handedOut.addingTimeInterval(NoticeTiming.answerTimeout))
+            }
+        }
         let applicable = candidates(policy: policy, clock: clock) { [posted] key in posted[key] == nil }
         let keys = Set(applicable.map(\.key))
         attempts = attempts.filter { $0.value.until == .distantFuture || keys.contains($0.key) }
         let notices = applicable.filter { attempts[$0.key].map { $0.until <= now } ?? true }
-        for notice in notices { attempts[notice.key, default: Attempt(until: now)].until = .distantFuture }
+        for notice in notices {
+            attempts[notice.key, default: Attempt(until: now)].until = .distantFuture
+            attempts[notice.key]?.handedOut = now
+        }
         return notices
     }
 

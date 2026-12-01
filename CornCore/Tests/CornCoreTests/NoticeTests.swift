@@ -107,6 +107,31 @@ import Testing
         #expect(p.refusals(of: key) == 0)
     }
 
+    /// A notice handed out whose result never comes back (the completion was lost) counts as refused after
+    /// `NoticeTiming.answerTimeout`, so it is retried with the backoff instead of staying in flight forever.
+    @Test func aNoticeWithoutAnAnswerCountsAsRefused() throws {
+        let video = Block(name: "Video", web: ["video.example"], continuousBreak: .allowance(minutes: 30, reset: .week))
+        let t = local(2026, 12, 1, 18, 0)
+        let period = try #require(video.allowancePeriod(at: t, clock: warsaw)).period
+        let configuration = Configuration(blocks: [video])
+        func due(_ p: inout NoticePlanner, _ at: Date) -> [Notice] {
+            p.due(policy: EffectivePolicy(configuration: configuration, at: at, usage: [period: 1800], clock: warsaw), clock: warsaw)
+        }
+        var p = NoticePlanner()
+        let key = try #require(due(&p, t).first).key
+        #expect(due(&p, t + NoticeTiming.answerTimeout - 1).isEmpty)  // still in flight
+        #expect(p.attempts[key]?.until == .distantFuture)
+        // No answer by the timeout: refused at that moment, so the first retry comes a minute later.
+        #expect(due(&p, t + NoticeTiming.answerTimeout).isEmpty)
+        #expect(p.refusals(of: key) == 1)
+        #expect(due(&p, t + NoticeTiming.answerTimeout + NoticeTiming.retryAfter - 1).isEmpty)
+        #expect(due(&p, t + NoticeTiming.answerTimeout + NoticeTiming.retryAfter).map(\.key) == [key])
+        // A late answer still counts.
+        p.delivered(key, at: t + 200)
+        #expect(due(&p, t + 300).isEmpty)
+        #expect(p.attempts.isEmpty)
+    }
+
     /// The exact trace of a configuration edit landing between two reads: an unlocked continuous block blocks
     /// without an allowance, then a 30-minute allowance is added. The agent's policy and the configuration the
     /// planner reads come from one daemon state, so no "allowance used up" goes out with all 30 minutes left,
@@ -119,11 +144,16 @@ import Testing
         var account = UsageAccount()
         var p = NoticePlanner()
         account.update(DaemonState(configuration: Configuration(blocks: [plain])))
+        // The tick reads its policy; then, before the notices are worked out, the feed installs the edit.
         let before = try #require(account.policy(at: t, clock: warsaw))
         #expect(before.active.first?.isBlocking == true)
-        #expect(p.due(policy: before, clock: warsaw).isEmpty)
-        // The feed installs the edit; the next tick's single snapshot pairs the new policy with its own configuration.
         account.update(DaemonState(configuration: Configuration(blocks: [edited])))
+        // The retained old policy still carries the configuration it was worked out from, not the edit: no
+        // false "allowance used up" with all 30 minutes left.
+        #expect(account.state?.configuration.blocks == [edited])
+        #expect(before.configuration.blocks == [plain])
+        #expect(p.due(policy: before, clock: warsaw).isEmpty)
+        // The next tick's single snapshot pairs the new policy with its own configuration.
         let after = try #require(account.policy(at: t + 1, clock: warsaw))
         #expect(after.configuration.blocks == [edited])
         #expect(p.due(policy: after, clock: warsaw).isEmpty)
