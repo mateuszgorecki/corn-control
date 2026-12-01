@@ -53,7 +53,7 @@ done
 if (( needs_key )) && ! grep -qxF "$keychain" "$work/search-list"; then echo "stub: identity not found" >&2; exit 65; fi
 [[ -n "\${STUB_FAIL_ARCHIVE:-}" && "\$args" == *" archive "* ]] && exit 65
 if [[ "\$args" == *" -exportArchive "* ]]; then
-  mkdir -p "\$export/CornControl.app"
+  mkdir -p "\$export/CornControl.app/Contents"
 else
   a="\$archive/Products/Applications/CornControl.app/Contents"
   mkdir -p "\$a/MacOS" "\$a/Library/LoginItems/CornControlAgent.app"; : >"\$a/MacOS/corn-controld"
@@ -69,7 +69,24 @@ STUB
 printf '#!/usr/bin/env bash\nexit 0\n' >"$stub/xcodegen"
 # spctl: rejects until the app was stapled, as Gatekeeper does before notarization.
 printf '#!/usr/bin/env bash\ngrep -q "stapler staple" "%s/xcrun.log" 2>/dev/null || exit 3\n' "$work" >"$stub/spctl"
-printf '#!/usr/bin/env bash\necho "$*" >>"%s/xcrun.log"\n' "$work" >"$stub/xcrun"
+# xcrun: logs every call; notarytool keeps a copy of the zip it was given, stapler staple writes a ticket
+# into the app, as the real ones do. STUB_FAIL_SUBMIT and STUB_FAIL_STAPLE make them fail.
+cat >"$stub/xcrun" <<STUB
+#!/usr/bin/env bash
+echo "\$*" >>"$work/xcrun.log"
+case "\$1 \$2" in
+  "notarytool submit") cp "\$3" "$work/submitted.zip"; [[ -z "\${STUB_FAIL_SUBMIT:-}" ]] || exit 69 ;;
+  "stapler staple") [[ -z "\${STUB_FAIL_STAPLE:-}" ]] || exit 65; : >"\$3/Contents/CodeResources" ;;
+esac
+STUB
+# rm: the real one, except that STUB_FAIL_CLEANUP makes removing an existing upload zip fail.
+cat >"$stub/rm" <<'STUB'
+#!/usr/bin/env bash
+if [[ -n "${STUB_FAIL_CLEANUP:-}" && "${*: -1}" == *"/CornControl-upload.zip" && -e "${*: -1}" ]]; then
+  echo "rm: ${*: -1}: Operation not permitted" >&2; exit 1
+fi
+exec /bin/rm "$@"
+STUB
 chmod +x "$stub"/*
 
 # run NAME [VAR=value...]: runs release.sh with the stubs, output in $work/NAME.out. The search list starts
@@ -80,7 +97,7 @@ run() {
   local name="$1"; shift
   printf '%s\n' "$initial_list" >"$work/search-list"
   cp "$work/search-list" "$work/search-list.before"
-  rm -f "$work/xcodebuild.log" "$work/xcrun.log" "$work/export-options.plist" "$work/setter.log"
+  rm -f "$work/xcodebuild.log" "$work/xcrun.log" "$work/export-options.plist" "$work/setter.log" "$work/submitted.zip"
   set +e
   env PATH="$stub:$PATH" OUT="$work/out-$name" DEVELOPMENT_TEAM= "$@" "$root/scripts/release.sh" >"$work/$name.out" 2>&1
   status=$?
@@ -145,6 +162,37 @@ initial_list="$(printf '%s\n' "~/Keys/release keys.keychain-db" "$default_list")
 run tilde SIGN_IDENTITY="$appledev" SIGN_KEYCHAIN="$keychain" HOME="$work/home"
 left_alone tilde
 initial_list="$default_list"
+
+# 7. The zip in the release folder holds the stapled app; the one sent to Apple was a separate, unstapled
+#    upload that doesn't stay behind. A failed upload or staple leaves no zip at all, and a run without notarization
+#    names its zip as unnotarized. A zip from an earlier run never survives.
+zips() { (cd "$work/out-$1" && find . -maxdepth 1 -name '*.zip' | sed 's|^\./||' | sort | tr '\n' ' '); }
+stapled() { zipinfo -1 "$1" 2>/dev/null | grep -qx "CornControl.app/Contents/CodeResources"; }
+run notary SIGN_IDENTITY="$devid" SIGN_KEYCHAIN="$keychain" NOTARY_KEY=/dev/null NOTARY_KEY_ID=K NOTARY_ISSUER=I
+[[ $status == 0 ]] || { fail "notary: exit $status"; cat "$work/notary.out" >&2; }
+[[ "$(zips notary)" == "CornControl.zip " ]] || fail "notary: release folder zips are \"$(zips notary)\", want only CornControl.zip"
+stapled "$work/out-notary/CornControl.zip" || fail "notary: CornControl.zip doesn't hold the stapled app"
+[[ -f "$work/submitted.zip" ]] || fail "notary: nothing was submitted"
+stapled "$work/submitted.zip" && fail "notary: the submitted zip was already stapled"
+grep -q "notarytool submit $work/out-notary/CornControl.zip " "$work/xcrun.log" && fail "notary: submitted the release zip itself"
+for mode in STUB_FAIL_SUBMIT STUB_FAIL_STAPLE; do
+  mkdir -p "$work/out-$mode"; : >"$work/out-$mode/CornControl.zip"
+  run "$mode" SIGN_IDENTITY="$devid" SIGN_KEYCHAIN="$keychain" NOTARY_KEY=/dev/null NOTARY_KEY_ID=K NOTARY_ISSUER=I "$mode=1"
+  [[ $status != 0 ]] || fail "$mode: the failure must fail the script"
+  [[ -z "$(zips "$mode")" ]] || fail "$mode: zips left after the failure: $(zips "$mode")"
+done
+mkdir -p "$work/out-plain"; : >"$work/out-plain/CornControl.zip"
+run plain SIGN_IDENTITY="$appledev"
+[[ $status == 0 ]] || { fail "plain: exit $status"; cat "$work/plain.out" >&2; }
+[[ "$(zips plain)" == "CornControl-unnotarized.zip " ]] || fail "plain: release folder zips are \"$(zips plain)\", want only CornControl-unnotarized.zip"
+grep -q "unnotarized zip in $work/out-plain/CornControl-unnotarized.zip" "$work/plain.out" || fail "plain: doesn't say the zip is unnotarized"
+
+# 8. Removing the upload zip fails: the run fails, but the keychain search list is still restored (run checks
+#    that) and the failed cleanup is reported.
+run cleanup SIGN_IDENTITY="$devid" SIGN_KEYCHAIN="$keychain" NOTARY_KEY=/dev/null NOTARY_KEY_ID=K NOTARY_ISSUER=I STUB_FAIL_CLEANUP=1
+[[ $status != 0 ]] || fail "cleanup: a failed cleanup must fail the script"
+grep -q "could not remove the upload zip" "$work/cleanup.out" || fail "cleanup: the failed cleanup isn't reported"
+[[ -f "$work/setter.log" && "$(wc -l <"$work/setter.log")" -eq 2 ]] || fail "cleanup: search list not set and restored"
 
 (( fails == 0 )) || { echo "release-test: $fails failure(s)" >&2; exit 1; }
 echo "release-test: ok"
