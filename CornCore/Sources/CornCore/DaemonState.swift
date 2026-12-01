@@ -8,6 +8,9 @@ public struct DaemonState: Codable, Hashable, Sendable {
     public var usage: UsageLedger
     /// An uninstall asked for or done (the tombstone); `nil` while none is.
     public var uninstall: UninstallPhase?
+    /// The daemon's reboot holds (`TrustedClock.holds`), so the agent decides with them too; set only in
+    /// snapshots, never saved.
+    public var holds: [RebootHold]?
 
     public init(configuration: Configuration = Configuration(), locks: [UUID: LockState] = [:], usage: UsageLedger = [:],
                 uninstall: UninstallPhase? = nil) {
@@ -17,15 +20,16 @@ public struct DaemonState: Codable, Hashable, Sendable {
         self.uninstall = uninstall
     }
 
-    enum CodingKeys: String, CodingKey { case configuration, locks, usage, uninstall }
+    enum CodingKeys: String, CodingKey { case configuration, locks, usage, uninstall, holds }
 
-    /// A state from a client that doesn't know about uninstalling has none.
+    /// A state from a client that doesn't know about uninstalling or reboot holds has none.
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         configuration = try c.decode(Configuration.self, forKey: .configuration)
         locks = try c.decode([UUID: LockState].self, forKey: .locks)
         usage = try c.decode(UsageLedger.self, forKey: .usage)
         uninstall = try c.decodeIfPresent(UninstallPhase.self, forKey: .uninstall)
+        holds = try c.decodeIfPresent([RebootHold].self, forKey: .holds)
     }
 
     /// Lock state of one block.

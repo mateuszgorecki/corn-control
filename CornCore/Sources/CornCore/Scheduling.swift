@@ -1,8 +1,12 @@
 import Foundation
 
 /// Calendar helpers. All schedule math goes through a `Calendar` so time zones and DST come from one place.
+/// The clock also carries the daemon's reboot holds, so every schedule decision keeps what a reboot with
+/// unconfirmed downtime would otherwise end.
 public struct WeekClock: Sendable {
     public var calendar: Calendar
+    /// Downtime no trusted source has confirmed yet (`TrustedClock.holds`); empty while time is confirmed.
+    public var holds: [RebootHold] = []
 
     public init(calendar: Calendar = .current) {
         var c = calendar
@@ -52,9 +56,61 @@ public struct Activation: Hashable, Sendable {
     public var segmentStart: Date?
 }
 
+/// Downtime of one reboot that no trusted source has confirmed yet. The clock may have been set forward
+/// while the machine was off, so what was in force when it went down stays in force while time without
+/// the downtime (`held(at:)`) is still inside it: a segment occurrence, an allowance period, a lock window
+/// that forbade unlocking.
+public struct RebootHold: Codable, Hashable, Sendable {
+    /// Trusted time when the machine went down (the last reading saved before the reboot).
+    public var since: Date
+    /// The unconfirmed downtime counted since then (summed over later reboots).
+    public var skipped: TimeInterval
+
+    public init(since: Date, skipped: TimeInterval) {
+        self.since = since
+        self.skipped = skipped
+    }
+
+    /// A hold is dropped once its held time is this far past `since`: no segment, period or lock window
+    /// that was in force then can still be (a week period plus a DST hour, with room to spare).
+    public static let lifetime: TimeInterval = 8 * 24 * 3600
+
+    /// Where time would be at `date` without the downtime; `nil` for a moment before the reboot.
+    public func held(at date: Date) -> Date? {
+        let held = date.addingTimeInterval(-skipped)
+        return held >= since && held < date ? held : nil
+    }
+}
+
 extension Block {
-    /// Whether the block is in force at `date`, and under which segment.
+    /// Whether the block is in force at `date`, and under which segment. With reboot holds on `clock`, a
+    /// hard block wins over an allowance, and a held allowance wins over a new one (see `activations`).
     public func activation(at date: Date, clock: WeekClock = WeekClock()) -> Activation? {
+        let all = activations(at: date, clock: clock)
+        return (all.first { $0.activation.breakRule == .none } ?? all.last)?.activation
+    }
+
+    /// Every way the block is in force at `date`: by the schedule at `date` first, then, for each reboot
+    /// hold, the segment occurrence (and allowance period) in force at the hold's `since` while its held
+    /// time is still inside it, with the moment it was worked out at.
+    func activations(at date: Date, clock: WeekClock) -> [(activation: Activation, moment: Date)] {
+        var out: [(activation: Activation, moment: Date)] = []
+        if let a = scheduledActivation(at: date, clock: clock) { out.append((a, date)) }
+        for hold in clock.holds {
+            guard let held = hold.held(at: date), let then = scheduledActivation(at: hold.since, clock: clock),
+                  let now = scheduledActivation(at: held, clock: clock), then == now
+            else { continue }
+            let period = periodStart(of: now, at: held, clock: clock)
+            guard period == periodStart(of: then, at: hold.since, clock: clock),
+                  !out.contains(where: { $0.activation == now && periodStart(of: now, at: $0.moment, clock: clock) == period })
+            else { continue }
+            out.append((now, held))
+        }
+        return out
+    }
+
+    /// Whether the schedule alone puts the block in force at `date`, and under which segment.
+    func scheduledActivation(at date: Date, clock: WeekClock) -> Activation? {
         guard enabled else { return nil }
         switch mode {
         case .continuous:
@@ -109,15 +165,33 @@ public struct AllowancePeriod: Hashable, Codable, Sendable, CustomStringConverti
 }
 
 extension Block {
-    /// The allowance period in force at `date`, if the active rule is an allowance.
+    /// The allowance period in force at `date`, if the active rule is an allowance. With reboot holds, the
+    /// held period when there is one (see `allowancePeriods`).
     public func allowancePeriod(at date: Date, clock: WeekClock = WeekClock()) -> (period: AllowancePeriod, minutes: Int)? {
-        guard let a = activation(at: date, clock: clock), case let .allowance(minutes, reset) = a.breakRule else { return nil }
-        let start: Date
-        switch reset {
-        case .segment: start = a.segmentStart ?? clock.startOfDay(date)  // continuous: per day
-        case .day: start = clock.startOfDay(date)
-        case .week: start = clock.startOfWeek(date)
+        allowancePeriods(at: date, clock: clock).last
+    }
+
+    /// The allowance periods in force at `date`: none while any activation blocks outright, otherwise one
+    /// per activation (`activations`). Without reboot holds at most one.
+    public func allowancePeriods(at date: Date, clock: WeekClock = WeekClock()) -> [(period: AllowancePeriod, minutes: Int)] {
+        let all = activations(at: date, clock: clock)
+        guard !all.contains(where: { $0.activation.breakRule == .none }) else { return [] }
+        var out: [(period: AllowancePeriod, minutes: Int)] = []
+        for (a, moment) in all {
+            guard case let .allowance(minutes, reset) = a.breakRule, let start = periodStart(of: a, at: moment, clock: clock) else { continue }
+            let period = AllowancePeriod(blockID: id, reset: reset, start: start)
+            if !out.contains(where: { $0.period == period }) { out.append((period, minutes)) }
         }
-        return (AllowancePeriod(blockID: id, reset: reset, start: start), minutes)
+        return out
+    }
+
+    /// Start of the allowance period `a` counts at `date`; `nil` when its rule is no allowance.
+    func periodStart(of a: Activation, at date: Date, clock: WeekClock) -> Date? {
+        guard case let .allowance(_, reset) = a.breakRule else { return nil }
+        switch reset {
+        case .segment: return a.segmentStart ?? clock.startOfDay(date)  // continuous: per day
+        case .day: return clock.startOfDay(date)
+        case .week: return clock.startOfWeek(date)
+        }
     }
 }

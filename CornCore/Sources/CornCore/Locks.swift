@@ -112,8 +112,16 @@ public struct LockEngine: Sendable {
         return true
     }
 
+    /// Whether the window lets an unlock start at `now`. With reboot holds on `clock`, a window that forbade
+    /// unlocking when the machine went down still forbids while the hold's held time hasn't left it.
     public func windowAllowsUnlock(_ w: LockWindow, at now: Date) -> Bool {
-        let m = clock.minuteOfWeek(now)
+        guard Self.allows(w, minuteOfWeek: clock.minuteOfWeek(now)) else { return false }
+        return !clock.holds.contains { hold in
+            hold.held(at: now).map { forbidsThroughout(w, from: hold.since, to: $0) } ?? false
+        }
+    }
+
+    static func allows(_ w: LockWindow, minuteOfWeek m: Int) -> Bool {
         let day = m / minutesPerDay, minute = m % minutesPerDay
         let inside = w.days.contains(day) && (w.startMinute <= w.endMinute
             ? (minute >= w.startMinute && minute < w.endMinute)
@@ -122,6 +130,15 @@ public struct LockEngine: Sendable {
         case .lockedDuring: return !inside
         case .unlockableOnlyDuring: return inside
         }
+    }
+
+    /// Whether the window forbids unlocking at every minute from `start` to `end` (local minutes of the week,
+    /// stepped one absolute minute at a time).
+    func forbidsThroughout(_ w: LockWindow, from start: Date, to end: Date) -> Bool {
+        let minutes = Int((end.timeIntervalSinceReferenceDate / 60).rounded(.down) - (start.timeIntervalSinceReferenceDate / 60).rounded(.down))
+        guard minutes < minutesPerWeek else { return false }
+        let first = clock.minuteOfWeek(start)
+        return (0...minutes).allSatisfy { !Self.allows(w, minuteOfWeek: (first + $0) % minutesPerWeek) }
     }
 
     /// Starts an unlock. For a delay lock, calling it again keeps the original request time.

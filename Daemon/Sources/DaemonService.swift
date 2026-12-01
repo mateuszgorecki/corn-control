@@ -221,7 +221,8 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
 
     /// Picks up the current system time zone (cheap; also covers a missed change notification).
     private func refreshClock() {
-        let clock = WeekClock.system()
+        var clock = WeekClock.system()
+        clock.holds = time.holds
         if clock.calendar.timeZone != controller.engine.clock.calendar.timeZone {
             say("time zone is now \(clock.calendar.timeZone.identifier)")
         }
@@ -251,6 +252,13 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         do { try store.saveHeartbeat(controller.heartbeat(at: now())) } catch {
             log.error("can't save the heartbeat: \(String(describing: error), privacy: .public)")
         }
+    }
+
+    /// Network time ended the reboot holds; `back` is how far trusted time went back. Call on `queue`.
+    func timeConfirmed(back: TimeInterval) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        if back > 0 { controller.clockMovedBack(to: now()) }
+        tick(reason: "network time")
     }
 
     // MARK: Schedule

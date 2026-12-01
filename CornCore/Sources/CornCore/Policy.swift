@@ -14,6 +14,20 @@ public struct ActiveBlock: Hashable, Sendable {
 
     public var block: Block
     public var state: State
+    /// The allowance period the block counts in and its minutes (also when used up); `nil` without an
+    /// allowance. With reboot holds, the period with least left.
+    public var allowance: (period: AllowancePeriod, minutes: Int)? {
+        get { allowancePeriod.map { ($0, allowanceMinutes ?? 0) } }
+        set { allowancePeriod = newValue?.period; allowanceMinutes = newValue?.minutes }
+    }
+    private var allowancePeriod: AllowancePeriod?
+    private var allowanceMinutes: Int?
+
+    public init(block: Block, state: State, allowance: (period: AllowancePeriod, minutes: Int)? = nil) {
+        self.block = block
+        self.state = state
+        self.allowance = allowance
+    }
 
     public var isBlocking: Bool { state == .blocking }
 }
@@ -33,12 +47,19 @@ public struct EffectivePolicy: Sendable {
         at = date
         active = configuration.blocks.compactMap { block in
             guard block.activation(at: date, clock: clock) != nil else { return nil }
-            if !allowancesSuspended, let (period, minutes) = block.allowancePeriod(at: date, clock: clock) {
-                let remaining = TimeInterval(minutes * 60) - (usage[period] ?? 0)
-                // Less than the meter's one-second resolution left counts as used up.
-                if remaining >= 1 { return ActiveBlock(block: block, state: .metering(period: period, remaining: remaining)) }
+            // With reboot holds a block may be in more than one period: the one with least left counts.
+            let periods = block.allowancePeriods(at: date, clock: clock).reversed().map { p in
+                (period: p.period, minutes: p.minutes, remaining: TimeInterval(p.minutes * 60) - (usage[p.period] ?? 0))
             }
-            return ActiveBlock(block: block, state: .blocking)
+            guard let least = periods.min(by: { $0.remaining < $1.remaining }) else {
+                return ActiveBlock(block: block, state: .blocking)
+            }
+            let allowance = (period: least.period, minutes: least.minutes)
+            // Less than the meter's one-second resolution left counts as used up.
+            if !allowancesSuspended, least.remaining >= 1 {
+                return ActiveBlock(block: block, state: .metering(period: least.period, remaining: least.remaining), allowance: allowance)
+            }
+            return ActiveBlock(block: block, state: .blocking, allowance: allowance)
         }
     }
 

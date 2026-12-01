@@ -16,7 +16,33 @@ final class TrustedTime: @unchecked Sendable {
         let saved = store.loadClock()
         clock = TrustedClock(Self.reading(boot: boot), saved: saved)
         if let tamper = clock.tamper { say("ignoring the system clock: \(tamper.summary)") }
+        if let saved, let hold = clock.holds.last, hold.since >= saved.trusted {
+            say("rebooted after \(Int(hold.skipped)) s off by the clock: what was in force at shutdown stays until "
+                + "network time confirms the downtime")
+        }
         save()
+    }
+
+    /// The reboot holds waiting for network time (`TrustedClock.holds`).
+    var holds: [RebootHold] { lock.withLock { clock.holds } }
+
+    /// Checks trusted time against network time `network` read at monotonic time `monotonic`, which ends the
+    /// holds (`TrustedClock.confirm`); returns how far trusted time went back. Logs and saves the outcome.
+    func confirm(network: Date, monotonic: TimeInterval) -> TimeInterval {
+        let (back, tamper) = lock.withLock {
+            let reading = Self.reading(boot: boot)
+            let back = clock.confirm(network: network.addingTimeInterval(max(0, reading.monotonic - monotonic)), at: reading)
+            return (back, clock.tamper)
+        }
+        if back > 0 {
+            say("network time is \(Int(back)) s behind the clock after the reboot: the clock was set forward while the "
+                + "machine was off; trusted time goes back to network time")
+            if let tamper { say("clock tampering: \(tamper.summary)") }
+        } else {
+            say("network time confirmed the downtime of the last reboot")
+        }
+        save()
+        return back
     }
 
     /// Trusted time now.
@@ -52,9 +78,11 @@ final class TrustedTime: @unchecked Sendable {
     }
 
     static func reading(boot: String?) -> TrustedClock.Reading {
-        // CLOCK_MONOTONIC_RAW keeps running through sleep and isn't touched by setting the date.
-        TrustedClock.Reading(wall: Date(), monotonic: Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9, boot: boot)
+        TrustedClock.Reading(wall: Date(), monotonic: monotonic(), boot: boot)
     }
+
+    /// CLOCK_MONOTONIC_RAW keeps running through sleep and isn't touched by setting the date.
+    static func monotonic() -> TimeInterval { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9 }
 
     static func bootSession() -> String? {
         var size = 0
