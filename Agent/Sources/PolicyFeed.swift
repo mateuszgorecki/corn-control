@@ -36,6 +36,11 @@ final class PolicyFeed: @unchecked Sendable {
         return lock.withLock { account.policy(at: date, clock: clock) }
     }
 
+    /// The lock state per block from the last known daemon state (empty before the first answer).
+    func lockStates() -> [UUID: LockState] {
+        lock.withLock { account.state?.locks ?? [:] }
+    }
+
     /// Counts one meter tick (see `UsageMeter.tick`); returns the blocks counted.
     func meter(elapsed: TimeInterval, idle: TimeInterval, app: AppIdentity?, url: String?, tabUnreadable: Bool,
                policy: EffectivePolicy) -> Set<UUID> {
