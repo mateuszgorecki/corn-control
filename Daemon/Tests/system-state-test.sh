@@ -15,7 +15,8 @@ export FAKE="$fake"
 # A pfctl that keeps pf in files: $FAKE/<anchor>.<what> (anchor "main" for the main ruleset; what: rules,
 # nat, dummynet, Tables), $FAKE/table.<anchor>.<name>, $FAKE/anchors, $FAKE/timeouts, $FAKE/memory,
 # $FAKE/on, $FAKE/loginterface and $FAKE/tokens (enable references). It understands -s, -a, -v, -t/-T show,
-# -F rules|Tables, -R|-N -f FILE, -E, -X and -d. Rule files may hold counter lines ("  [ Evaluations: …"),
+# -F rules|Tables, -R|-N -f FILE, -E, -X and -d. With $FAKE/sticky, anchors stay listed once they were
+# (as on macOS). Rule files may hold counter lines ("  [ Evaluations: …"),
 # shown only with -v. A file $FAKE/fail-<what> makes that call fail (what: a -s modifier,
 # load, or release).
 cat >"$bin/pfctl" <<'EOF'
@@ -77,6 +78,10 @@ for f in "$FAKE"/*.rules; do
   a="$(basename "$f" .rules)"; [[ "$a" == main ]] && continue
   if grep -qF "anchor \"$a\"" "$FAKE/main.rules" || [[ -s "$f" || -s "$FAKE/$a.Tables" ]]; then echo "  $a" >>"$FAKE/anchors.new"; fi
 done
+# With $FAKE/sticky it behaves like macOS: an anchor once listed stays listed, empty or not.
+if [[ -e "$FAKE/sticky" ]]; then
+  while IFS= read -r a; do grep -qxF "$a" "$FAKE/anchors.new" || echo "$a" >>"$FAKE/anchors.new"; done <"$FAKE/anchors"
+fi
 mv "$FAKE/anchors.new" "$FAKE/anchors"
 EOF
 # A launchctl that keeps the system domain's overrides in $FAKE/overrides (`"label" => state` lines).
@@ -195,6 +200,53 @@ for change in \
   check "a change to pf's ${change#*|} is caught: ${change%|*}" \
     '! pf_restore "$tmp/saved" "$anchor" "$tokens" 2>"$tmp/err" && grep -q "pf.s ${change#*|} differ" "$tmp/err"'
 done
+
+# macOS keeps listing the test anchor once it existed, though it is empty and unreferenced: only that passes.
+reset; touch "$fake/sticky"
+pf_save "$tmp/saved"
+daemon_runs
+check "the empty, unreferenced test anchor left listed passes" \
+  'pf_restore "$tmp/saved" "$anchor" "$tokens" >"$tmp/out" 2>"$tmp/err" && grep -q "  $anchor" "$fake/anchors" \
+   && grep -q "note: pf still lists the anchor $anchor" "$tmp/out"'
+check "a second run with that anchor already listed passes too" \
+  ': >"$tokens"; pf_save "$tmp/saved" && grep -qx "== anchor $anchor" "$tmp/saved/pf-anchors.txt" && daemon_runs \
+   && pf_restore "$tmp/saved" "$anchor" "$tokens" >"$tmp/out" 2>"$tmp/err" && ! grep -q note "$tmp/out"'
+# The exception is that anchor alone, empty and unreferenced: the snapshot after a restore that left more fails.
+for change in \
+  'echo "pass all" >"$fake/$anchor.rules"|holding a rule' \
+  'echo "nat on en0 from any to any -> (en0)" >"$fake/$anchor.nat"|holding NAT' \
+  'echo "dummynet in all pipe 2" >"$fake/$anchor.dummynet"|holding dummynet' \
+  'echo dns_ok >"$fake/$anchor.Tables"; : >"$fake/table.$anchor.dns_ok"|holding an empty table' \
+  'echo "anchor \"$anchor\" all" >>"$fake/main.rules"|still referenced from the filter rules' \
+  'echo "nat-anchor \"$anchor/*\" all" >>"$fake/main.nat"|still referenced from NAT' \
+  'echo "  other" >>"$fake/anchors"|beside another empty anchor'; do
+  reset; touch "$fake/sticky"
+  pf_save "$tmp/saved"
+  daemon_runs
+  pf_restore "$tmp/saved" "$anchor" "$tokens" >/dev/null 2>&1
+  eval "${change%|*}"
+  rm -rf "$tmp/left"; mkdir -p "$tmp/left"; pf_snapshot "$tmp/left"
+  check "the test anchor left ${change#*|} fails" '! pf_left_empty_anchor "$tmp/saved" "$tmp/left" "$anchor"'
+done
+for wildcard in 'anchor "*" all|rules' 'nat-anchor "*" all|nat'; do
+  reset; touch "$fake/sticky"
+  echo "${wildcard%|*}" >>"$fake/main.${wildcard#*|}"
+  pf_save "$tmp/saved"
+  daemon_runs
+  check "the test anchor left selected by a root wildcard (${wildcard%|*}) fails" \
+    '! pf_restore "$tmp/saved" "$anchor" "$tokens" >"$tmp/out" 2>"$tmp/err" && grep -q "pf.s anchors differ" "$tmp/err" && ! grep -q note "$tmp/out"'
+done
+reset; touch "$fake/sticky"
+pf_save "$tmp/saved"
+daemon_runs
+echo "dummynet in all pipe 2" >"$fake/$anchor.dummynet"
+check "a restore that leaves the test anchor with dummynet rules fails" \
+  '! pf_restore "$tmp/saved" "$anchor" "$tokens" >"$tmp/out" 2>"$tmp/err" && grep -q "pf.s anchors differ" "$tmp/err" && ! grep -q note "$tmp/out"'
+reset; touch "$fake/sticky"
+pf_save "$tmp/saved"
+echo "  other" >>"$fake/anchors"
+check "any other empty anchor left listed fails" \
+  '! pf_restore "$tmp/saved" "$anchor" "$tokens" >"$tmp/out" 2>"$tmp/err" && grep -q "pf.s anchors differ" "$tmp/err"'
 
 # A failed restore step is reported, never passed over.
 reset
