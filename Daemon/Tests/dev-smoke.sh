@@ -66,11 +66,13 @@ ctl status
 stop
 now="$(date +%s)"
 cat >"$store/clock.json" <<EOF
-{"boot": "dev-smoke-previous-boot", "monotonic": 1000000000, "trusted": $((now - 7200)), "wall": $now}
+{"boot": "dev-smoke-previous-boot", "monotonic": 1000000000, "observed": 600, "trusted": $((now - 7200)), "wall": $now}
 EOF
 start
 out="$(ctl status)"; echo "$out"
 grep -q "clock tampering since .*: the system clock is 2 h 0 min ahead of the time the daemon trusts" <<<"$out" \
   || fail "status should show the clock tampering"
+# The dev launcher copies the daemon's log every 500 ms.
+for _ in $(seq 10); do grep -q "ignoring the system clock" "$work/daemon.out" && break; sleep 0.5; done
 grep -q "ignoring the system clock" "$work/daemon.out" || fail "the daemon should log the clock tampering"
 echo "dev-smoke: ok"
