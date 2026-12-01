@@ -56,13 +56,12 @@ public struct NoticePlanner: Sendable {
         for block in configuration.blocks where block.enabled {
             let id = block.id.uuidString
             if block.mode == .scheduled {
-                if active[block.id] != nil {
+                if let a = active[block.id] {
                     let start = block.runStart(at: now, clock: clock)
                     if now.timeIntervalSince(start) <= NoticeTiming.staleAfter {
                         let until = block.runEnd(at: now, clock: clock).map { " until \(clock.hourMinute($0))" } ?? ""
                         out.append(Notice(key: "start/\(id)/\(Int(start.timeIntervalSince1970))", title: "\(block.name) started",
-                                          body: block.allowancePeriod(at: now, clock: clock) == nil
-                                              ? "Blocking\(until)." : "Counting its allowance\(until)."))
+                                          body: a.isBlocking ? "Blocking\(until)." : "Counting its allowance\(until)."))
                     }
                 } else {
                     if let end = block.runEnd(before: now, clock: clock) {

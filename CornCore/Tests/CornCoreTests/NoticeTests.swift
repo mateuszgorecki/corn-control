@@ -93,6 +93,15 @@ import Testing
         let at = local(2026, 12, 1, 17, 0)
         let notices = p.due(configuration: configuration, policy: EffectivePolicy(configuration: configuration, at: at, clock: warsaw), clock: warsaw)
         #expect(notices.map(\.body) == ["Counting its allowance until 23:00."])
+        // Used up already (a day allowance spent in an earlier segment): the start says it blocks.
+        var used = evening
+        used.segments[0].breakRule = .allowance(minutes: 20, reset: .day)
+        let day = try #require(used.allowancePeriod(at: at, clock: warsaw)).period
+        var q = NoticePlanner()
+        let spent = Configuration(blocks: [used])
+        let blocking = q.due(configuration: spent, policy: EffectivePolicy(configuration: spent, at: at, usage: [day: 1200], clock: warsaw),
+                             clock: warsaw)
+        #expect(blocking.map(\.body) == ["Blocking until 23:00.", "Its rules block until the allowance resets."])
     }
 
     /// The posted keys outlive the agent: a planner started from them posts nothing again, and keys older
