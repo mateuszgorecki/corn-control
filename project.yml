@@ -66,6 +66,9 @@ targets:
         buildPhase: resources
     dependencies:
       - package: CornCore
+        product: CornCore
+      - package: CornCore
+        product: CornXPC
     entitlements:
       path: Agent/Agent.entitlements
       properties:
