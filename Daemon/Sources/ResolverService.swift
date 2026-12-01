@@ -154,14 +154,13 @@ final class ResolverService: @unchecked Sendable {
     func migrate() {
         dispatchPrecondition(condition: .onQueue(queue))
         let enforced = cooldown.enforced ?? inputs().filters
-        guard let system, let policyGuard, let settings = enforced.first(where: { $0.enabled && $0.resolver != nil })?.resolver else {
-            return
-        }
+        guard canMigrate, let settings = enforced.first(where: { $0.enabled && $0.resolver != nil })?.resolver else { return }
         migrationStep = "starting"
         migrationFailure = nil
-        let layout = scriptLayout
+        // The system and the guards are read through `self` on the guard's queue, like every guard pass.
         guardQueue.async { [self] in
-            let migration = ScriptMigration(layout: layout, system: system, resolver: resolverGuard, policies: policyGuard) { [instant] in
+            guard let system, let policyGuard else { return }
+            let migration = ScriptMigration(layout: scriptLayout, system: system, resolver: resolverGuard, policies: policyGuard) { [instant] in
                 instant().observed
             }
             migration.progress = { [self] step in
