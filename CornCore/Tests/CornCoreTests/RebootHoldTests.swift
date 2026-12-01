@@ -138,19 +138,29 @@ import Testing
         #expect(activity(c, "Work", at: now(&clock, m, &c)) == .blocking)
     }
 
-    /// Past `maxHolds`, the second oldest goes: the oldest, which spans every downtime, stays.
-    @Test func trimmingKeepsTheOldestHold() {
+    /// The hold that keeps a segment need not be the oldest: an honest offline reboot before the segment
+    /// starts leaves an older hold that keeps nothing. Hundreds of offline reboots after the jump drop
+    /// neither; only their expiry does.
+    @Test func manyRebootsNeverDropTheHoldThatKeepsASegment() throws {
+        let evening = Block(name: "Evening", mode: .scheduled, web: ["games.example"],
+                            segments: [Segment(day: 1, startMinute: 16 * 60 + 5, endMinute: 20 * 60)])
         var m = Machine(t0)
         var clock = TrustedClock(m.reading)
-        for i in 0..<(TrustedClock.maxHolds + 3) {
-            m.reboot(after: 20, "boot-\(i)")
+        var c = controller([evening], at: t0)
+        clock = try reboot(clock, &m, after: 30)  // honest, offline: a hold from before Evening starts
+        m.pass(10 * 60)
+        #expect(activity(c, "Evening", at: now(&clock, m, &c)) == .blocking)
+        clock = try reboot(clock, &m, after: 30, forward: 4 * 3600)  // the jump: only this hold keeps Evening
+        for i in 0..<300 {
+            m.pass(5)
             clock.observe(m.reading)
-            m.pass(10)
-            clock.observe(m.reading)
+            m.reboot(after: 3, "quick-\(i)")
         }
-        #expect(clock.holds.count == TrustedClock.maxHolds)
+        let at = now(&clock, m, &c)
+        #expect(clock.holds.count == 302)
+        // Real 16:51; held time of the jump's hold is about 16:35, so Evening is still on.
+        #expect(activity(c, "Evening", at: at) == .blocking)
         #expect(clock.holds.first?.since == t0)
-        #expect(clock.holds.first?.skipped == Double(TrustedClock.maxHolds + 3) * 20)
     }
 
     @Test func confirmationNeverGoesBelowTheLastSavedTime() throws {

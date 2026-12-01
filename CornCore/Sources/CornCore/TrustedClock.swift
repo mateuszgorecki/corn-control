@@ -47,13 +47,10 @@ public struct TrustedClock: Codable, Hashable, Sendable {
     public private(set) var boot: String?
     /// Trusted time when the wall clock last moved away beyond `tamperThreshold`; `nil` while it agrees.
     public private(set) var tamperedSince: Date?
-    /// Downtime of reboots since the last confirmation, oldest first; empty while time is confirmed.
+    /// Downtime of reboots since the last confirmation, oldest first; empty while time is confirmed. Any
+    /// hold may be the only one keeping a segment, so none is dropped before it expires
+    /// (`RebootHold.lifetime`), which bounds the list.
     public private(set) var holds: [RebootHold] = []
-
-    /// At most this many holds are kept. Holds normally go only when they expire (`RebootHold.lifetime`);
-    /// past this many (hundreds of reboots within a week), the second oldest goes, so the oldest, which
-    /// holds across the most downtime, always stays.
-    public static let maxHolds = 256
 
     enum CodingKeys: String, CodingKey {
         case trusted, wall, monotonic, observed, boot, tamperedSince, holds
@@ -103,7 +100,6 @@ public struct TrustedClock: Codable, Hashable, Sendable {
             if gap > 0 {
                 for i in holds.indices { holds[i].skipped += gap }
                 holds.append(RebootHold(since: before, skipped: gap))
-                if holds.count > Self.maxHolds { holds.removeSubrange(1...(holds.count - Self.maxHolds)) }
             }
         } else {
             let elapsed = reading.monotonic - monotonic
