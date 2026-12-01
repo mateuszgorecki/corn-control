@@ -402,4 +402,13 @@ struct Machine {
         #expect(anchor.now(monotonic: 1600) == daemon.addingTimeInterval(600))
         #expect(anchor.now(monotonic: 10) == daemon)
     }
+
+    /// Read again every 30 s of monotonic time, so right after a wake (sleep counts) and after a reboot.
+    @Test func goesStaleByElapsedTimeAndAfterSleep() {
+        let anchor = TimeAnchor(time: local(2026, 12, 1, 16, 0), monotonic: 1000)
+        #expect(!anchor.isStale(monotonic: 1029))
+        #expect(anchor.isStale(monotonic: 1030))
+        #expect(anchor.isStale(monotonic: 1000 + 8 * 3600))
+        #expect(anchor.isStale(monotonic: 5))
+    }
 }

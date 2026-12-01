@@ -219,22 +219,34 @@ Runtime state is kept apart from config: `activeSince`, `unlockRequestedAt`, `pe
 
 ### Trusted time
 
-The rule: a clock change may only ever make things stricter, never looser. The daemon has one time source (`TrustedClock` in `CornCore`, fed by `TrustedTime` in the daemon):
+The rule: a clock change may only ever make things stricter, never looser. The daemon has one time source (`TrustedClock` in `CornCore`, fed by `TrustedTime` in the daemon) with two readings:
 
-- **Within a boot** trusted time advances with `CLOCK_MONOTONIC_RAW`, which keeps running through sleep and isn't moved by setting the date. It follows the wall clock only by a slew of at most 200 ppm of the elapsed time (about 17 s a day, above a crystal's drift against NTP): forward only while the two agree within 60 s, back always. So a clock set ahead never makes trusted time run faster than real time, a clock set back only slows it down, and many small steps gain no more than the slew.
-- **Tampering** is a wall clock more than 60 s from trusted time. NTP steps are sub-second to a few seconds, sleep is counted by the monotonic clock and a time zone or DST change keeps the absolute time, so none of them come near it. Setting the clock right again ends it.
-- **Across restarts and reboots** the clock is saved in `<store>/clock.json` at start, every minute and on every tamper change. In the same boot (`kern.bootsessionuuid`) the daemon carries on from the saved reading. After a reboot the wall clock is taken to have kept the offset it had at the last save, and trusted time never goes below the saved trusted time. A forward change made while the machine is off can't be told from downtime (network time is out of scope).
-- **Status**: while the clock is ignored, `status` carries `clock` (offset and since when), `cornctl status` prints a line and the daemon logs the change both ways.
+- **Trusted time** (a date) decides schedules, periods and deadlines.
+  - Within a boot it advances with `CLOCK_MONOTONIC_RAW`, which keeps running through sleep and isn't moved by setting the date.
+  - It follows the wall clock only while the two agree within 60 s, by a slew of at most 200 ppm of the elapsed time (about 17 s a day, above a crystal's drift against NTP). While they disagree by more, it doesn't slew either way, so a clock set ahead never speeds it up and a clock set back never slows it down.
+- **Observed time** (seconds) is the monotonic time the daemon has seen pass, summed over boots and saved with the clock. Time the machine was off never counts.
+- **Tampering** is a wall clock more than 60 s from trusted time. NTP steps are sub-second to a few seconds, sleep is counted by the monotonic clock, and a time zone or DST change keeps the absolute time, so none of them come near it.
+- **Across restarts and reboots** the clock is saved in `<store>/clock.json` at start, every minute and on every tamper change.
+  - In the same boot (`kern.bootsessionuuid`) the daemon carries on from the saved reading.
+  - After a reboot the wall clock is taken to have kept the offset it had at the last save, and trusted time never goes below the saved trusted time.
+- **Status**: while the clock is ignored, `status` carries `clock` (offset and since when), `cornctl status` prints a line, and the daemon logs the change both ways.
+
+**How the flag clears.** Only by setting the system clock to within 60 s of trusted time, which `cornctl status` shows as its `at` time. Until then trusted time keeps real pace, ignores the wall clock, and keeps the offset across reboots. So a lasting flag lasts:
+
+- after the clock was set back while the machine was off (for example from Recovery): trusted time restarts at its last saved value, lags by the downtime, and stays flagged once the clock is set right;
+- after an honest clock that was far off at boot and then corrected by NTP.
+
+**Known limit.** A forward change made while the machine is off can't be told from downtime without network time, which is out of scope. Schedule ends and allowance periods across such a reboot follow it. Waits don't, because they count observed time.
 
 What each consumer does with it:
 
 | Consumer | With trusted time |
 |---|---|
-| Schedule activation | A block segment is active by trusted time, so a clock set past its end doesn't end it and the minute ticks follow trusted minutes. |
-| Locks | Delay locks wait, unlocks expire and lock windows open by trusted time: a clock set ahead neither ends a delay nor reaches a lock window early, a clock set back doesn't stretch an unlock. |
-| Resolver cooldown | The 30-minute wait of a loosening filter change counts trusted time. |
-| Allowances | Periods and resets follow trusted time, so setting the clock back doesn't return to a period with time left; a report counts no more than the trusted time since the previous one. |
-| Usage reports | The agent stamps its reports and works out its own policy with the daemon's trusted time (read from `status` every 30 s and carried forward by its monotonic clock), so its reports aren't refused as coming from the future and its web rules end when the daemon's do. |
+| Schedule activation | A block segment is active by trusted time, so a clock set past its end doesn't end it, and the minute ticks follow trusted minutes. |
+| Locks | Delay locks and unlock requests end only once their length has passed both by trusted time and in observed time. An unlock window ends at the earlier of its trusted deadline and its observed deadline. Lock windows open by trusted time. So neither a clock change nor a reboot ends a delay early, and a clock set back doesn't stretch an unlock. |
+| Resolver cooldown | The 30-minute wait of a loosening filter change needs 30 minutes both by trusted time and in observed time. |
+| Allowances | Periods and resets follow trusted time, so setting the clock back doesn't return to a period with time left. A report counts no more than the trusted time since the previous one. |
+| Usage reports | The agent works out its own policy and stamps its reports with the daemon's trusted time. It reads `status` whenever its reading is 30 s old by its monotonic clock, which counts sleep, so the first fetch or report after a wake reads it again; the clock carries the reading in between. A report stamped ahead of the daemon's time is refused whole: nothing is recorded, the agent isn't marked alive, and the agent keeps the use, reads the time again and resends it. |
 | Process backstop | The SIGTERM-to-SIGKILL grace counts trusted time. |
 | Lists | Refresh and retry times count trusted time. |
 

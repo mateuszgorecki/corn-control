@@ -140,6 +140,15 @@ public struct TimeAnchor: Hashable, Sendable {
         self.monotonic = monotonic
     }
 
+    /// How long a reading is used before it is read again, in the client's monotonic time (which counts
+    /// sleep, so the first use after a wake reads it again).
+    public static let refresh: TimeInterval = 30
+
+    /// Whether the reading should be taken again before it is used at `monotonic`.
+    public func isStale(monotonic now: TimeInterval) -> Bool {
+        now < monotonic || now - monotonic >= Self.refresh
+    }
+
     /// The daemon's trusted time at `monotonic` (a monotonic clock that went back, a new boot, keeps `time`).
     public func now(monotonic now: TimeInterval) -> Date {
         time.addingTimeInterval(max(0, now - monotonic))
