@@ -29,6 +29,47 @@ import Testing
         #expect(c.state.uninstall == .requested(at: later))
     }
 
+    @Test func refusedWhileAFilterIsOnUnderAClosedLockButNotForProtection() {
+        let adult = Filter(name: "Adult", extraDomains: ["x.example"], lock: .delay(minutes: 1))
+        var c = controller([], filters: [Filter.protection, adult])
+        let why = "the Adult filter is on and locked; uninstall after unlocking it"
+        #expect(c.status(at: t0).uninstall == .refused(why))
+        #expect(uninstall(&c) == .refused(why))
+        #expect(c.state.uninstall == nil)
+        // Once unlocked it no longer stands in the way; Protection (always locked) never does.
+        guard case .done = c.handle(.unlockFilter(filter: "Adult", text: nil), at: t0) else { Issue.record("unlock"); return }
+        let later = t0.addingTimeInterval(60)
+        #expect(c.handle(.status, at: later) == .status(c.status(at: later)))
+        #expect(c.status(at: later).uninstall == .available)
+        // A locked filter that is off doesn't either.
+        var off = adult
+        off.enabled = false
+        var d = controller([], filters: [Filter.protection, off])
+        guard case .done = uninstall(&d) else { Issue.record("uninstall with the locked filter off"); return }
+    }
+
+    @Test func blockAndFilterReasonsAreGivenTogether() {
+        let locked = Block(name: "Evening", mode: .scheduled, web: ["video.example"], segments: [evening], lock: .delay(minutes: 60))
+        let adult = Filter(name: "Adult", extraDomains: ["x.example"], lock: .delay(minutes: 60))
+        let ads = Filter(name: "Ads", extraDomains: ["y.example"], lock: .delay(minutes: 60))
+        let c = controller([locked], filters: [adult, ads])
+        #expect(c.uninstallRefusal(at: t0) == "Evening is active and locked; uninstall once it ends or after unlocking; "
+            + "the Adult, Ads filters are on and locked; uninstall after unlocking them")
+    }
+
+    @Test func finishingIsDroppedWhenAFilterIsLockedAgainMeanwhile() {
+        let adult = Filter(name: "Adult", extraDomains: ["x.example"], lock: .delay(minutes: 1))
+        var c = controller([], filters: [adult])
+        guard case .done = c.handle(.unlockFilter(filter: "Adult", text: nil), at: t0) else { Issue.record("unlock"); return }
+        let unlocked = t0.addingTimeInterval(60)
+        guard case .done = c.handle(.requestUninstall, at: unlocked) else { Issue.record("uninstall while unlocked"); return }
+        // The unlock runs out (15 minutes) before the cooldown ends: the filter is locked again.
+        let end = unlocked.addingTimeInterval(ResolverCooldown.standard)
+        #expect(c.finishUninstall(at: end) { _ in } == "uninstalling stopped: the Adult filter is on and locked; uninstall after unlocking it")
+        #expect(c.state.uninstall == nil)
+        #expect(c.state.configuration.filters == [adult])
+    }
+
     @Test func activeBlocksWithoutAClosedLockDontStandInTheWay() {
         let open = Block(name: "Open", web: ["a.example"])
         let unlocked = Block(name: "Unlocked", web: ["b.example"], lock: .delay(minutes: 1))

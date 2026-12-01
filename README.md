@@ -130,11 +130,11 @@ Stage 0 is in place: the shared `CornCore` package (data model, rule matching, w
 
 Choose **Uninstall…** in the app's toolbar (or run `cornctl uninstall`). The daemon decides, the same way it decides every change:
 
-- While a block is active under a closed lock, uninstalling is not possible. The sheet says which block stands in the way; uninstall once it ends or after unlocking it.
+- While a block is active under a closed lock, or a filter is on under a closed lock (Adult, for example), uninstalling is not possible. The sheet names the block or filter that stands in the way: uninstall once the block ends, or after unlocking it. Protection is always locked, so it doesn't count; it goes through its cooldown instead (next point).
 - Otherwise it starts right away. Protection goes the way it goes when it is switched off: after its 30-minute cooldown, which a restart doesn't shorten. Until then you can cancel (**Cancel Uninstalling**, or `cornctl uninstall --cancel`) and everything stays as it was.
 - Then the daemon stops enforcing blocks, takes down the resolver, pf, the DNS settings and the browser policies, removes its files and leaves a tombstone, so it sets nothing up again. Only then does the app unregister the daemon and the agent (if the app isn't running, the next time you open it). Move `CornControl.app` to the Trash afterwards.
 
-What stays: the tombstone and the daemon's clock in `/Library/Application Support/corn-control`, pf switched on if it was on before, the agent's notices and logs in your Library, and the Automation and Accessibility permissions (remove them in **System Settings → Privacy & Security**). To use corn-control again, open the app and choose **Uninstall… → Set Up Again**.
+What stays: the tombstone and the daemon's clock in `/Library/Application Support/corn-control`, pf switched on if it was on before, the agent's notices and logs in your Library, and the Automation and Accessibility permissions (remove them in **System Settings → Privacy & Security**). Your configuration is not kept: the blocks, the filters and their settings, the locks and the allowance use are all gone after an uninstall. To use corn-control again, open the app and choose **Uninstall… → Set Up Again**. It starts from the built-in filters and no blocks, so note your setup first (`cornctl list`, `cornctl filters`) if you want it back.
 
 If the app goes to the Trash without uninstalling, the daemon's files stay locked on disk and its resolver keeps running until the next restart. After that restart no name resolves, because DNS still points at 127.0.0.1. To recover:
 

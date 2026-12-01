@@ -2,8 +2,8 @@ import Foundation
 
 /// Where an uninstall stands; kept in the daemon's state, so it survives a restart.
 ///
-/// An uninstall is refused while a block is active under a closed lock. Otherwise the daemon aims the
-/// resolver at no filter at all: whatever was on (Protection above all) goes the way a filter switched
+/// An uninstall is refused while a block is active, or a filter other than Protection is on, under a
+/// closed lock. Otherwise the daemon aims the resolver at no filter at all: whatever was on (Protection above all) goes the way a filter switched
 /// off goes, through the resolver's cooldown (`ResolverCooldown`), which a restart keeps. With nothing
 /// left to wait for it takes everything down at once and the state becomes a tombstone: an empty
 /// configuration the daemon sets nothing up from, until the user sets it up again.
@@ -18,7 +18,7 @@ public enum UninstallPhase: Codable, Hashable, Sendable {
 public enum UninstallStatus: Codable, Hashable, Sendable {
     /// Nothing stands in the way: an uninstall would start now.
     case available
-    /// A block is active under a closed lock (why, naming the blocks).
+    /// A block is active, or a filter is on, under a closed lock (why, naming them).
     case refused(String)
     /// Asked for; `until` is when the last filter's cooldown ends, `nil` once nothing waits.
     case waiting(until: Date?)
@@ -77,15 +77,27 @@ public enum Uninstall {
 }
 
 extension DaemonController {
-    /// Why an uninstall can't start now (the active blocks under a closed lock), or `nil`.
+    /// Why an uninstall can't start now, or `nil`: the active blocks under a closed lock, and the filters that
+    /// are on under a closed lock (the uninstall would take them away past it). Protection is always locked
+    /// and leaves through its cooldown instead, so it doesn't count.
     public func uninstallRefusal(at now: Date) -> String? {
         let active = Set(policy(at: now).active.map(\.block.id))
-        let locked = state.configuration.blocks.filter {
+        let blocks = state.configuration.blocks.filter {
             active.contains($0.id) && engine.isLocked($0, state: state.lockState($0.id), at: now)
         }
-        guard !locked.isEmpty else { return nil }
-        let names = locked.map(\.name).joined(separator: ", ")
-        return "\(names) \(locked.count == 1 ? "is" : "are") active and locked; uninstall once \(locked.count == 1 ? "it ends" : "they end") or after unlocking"
+        let filters = state.configuration.filters.filter {
+            $0.enabled && !$0.alwaysLocked && engine.isLocked($0, state: state.lockState($0.id), at: now)
+        }
+        var reasons: [String] = []
+        if !blocks.isEmpty {
+            let names = blocks.map(\.name).joined(separator: ", ")
+            reasons.append("\(names) \(blocks.count == 1 ? "is" : "are") active and locked; uninstall once \(blocks.count == 1 ? "it ends" : "they end") or after unlocking")
+        }
+        if !filters.isEmpty {
+            let names = filters.map(\.name).joined(separator: ", ")
+            reasons.append("the \(names) filter\(filters.count == 1 ? " is" : "s are") on and locked; uninstall after unlocking \(filters.count == 1 ? "it" : "them")")
+        }
+        return reasons.isEmpty ? nil : reasons.joined(separator: "; ")
     }
 
     /// The uninstall for `StatusReport`; the daemon fills in when the cooldown ends.

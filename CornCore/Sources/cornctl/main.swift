@@ -24,8 +24,9 @@ let usage = """
       filters refresh              Fetch the lists of the filters that are on now.
       migrate                      Take over from corn-control-macos.sh (needs the root daemon, the script
                                    unlocked, Protection and Adult on); waits until it is done.
-      uninstall [--cancel]         Ask the daemon to take everything down (refused while a block is active
-                                   under a closed lock; filters that are on wait out their cooldown first).
+      uninstall [--cancel]         Ask the daemon to take everything down (refused while a block is active,
+                                   or a filter other than Protection is on, under a closed lock; filters that
+                                   are on wait out their cooldown first). The configuration is not kept.
                                    The app unregisters the services once it is done. --cancel stops a waiting
                                    uninstall, or sets the daemon up again after one that is done.
 

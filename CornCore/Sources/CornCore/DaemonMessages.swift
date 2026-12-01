@@ -29,7 +29,7 @@ public enum DaemonRequest: Codable, Hashable, Sendable {
     case refreshFilters
     /// Takes over from `corn-control-macos.sh` (`ScriptMigration`); `status` follows its progress.
     case migrateFromScript
-    /// Starts uninstalling (`UninstallPhase`); refused while a block is active under a closed lock.
+    /// Starts uninstalling (`UninstallPhase`); refused while a block is active, or a filter is on, under a closed lock.
     case requestUninstall
     /// Stops an uninstall that waits, or sets the daemon up again after one that is done.
     case cancelUninstall

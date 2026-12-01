@@ -1,7 +1,7 @@
 import CornCore
 import SwiftUI
 
-/// Uninstalling through the daemon: it refuses while a block is active under a closed lock (the reason is
+/// Uninstalling through the daemon: it refuses while a block is active, or a filter is on, under a closed lock (the reason is
 /// shown and the button stays unavailable), otherwise takes everything down, Protection after its cooldown.
 /// The app unregisters the daemon and the agent only once the daemon says it is done.
 struct UninstallSheet: View {
