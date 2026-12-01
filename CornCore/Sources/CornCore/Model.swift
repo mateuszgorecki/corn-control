@@ -169,9 +169,21 @@ public enum AppRule: Codable, Hashable, Sendable {
 public struct Configuration: Codable, Hashable, Sendable {
     public var version: Int
     public var blocks: [Block]
+    public var filters: [Filter]
 
-    public init(version: Int = 1, blocks: [Block] = []) {
+    public init(version: Int = 1, blocks: [Block] = [], filters: [Filter] = []) {
         self.version = version
         self.blocks = blocks
+        self.filters = filters
+    }
+
+    enum CodingKeys: String, CodingKey { case version, blocks, filters }
+
+    /// A configuration written before filters existed has none.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decode(Int.self, forKey: .version)
+        blocks = try c.decode([Block].self, forKey: .blocks)
+        filters = try c.decodeIfPresent([Filter].self, forKey: .filters) ?? []
     }
 }

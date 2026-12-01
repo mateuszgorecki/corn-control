@@ -14,13 +14,19 @@ let usage = """
       remove-site BLOCK RULE       Remove a web rule (needs an unlock if the block is locked).
       enable BLOCK | disable BLOCK
       unlock BLOCK [--text TEXT]   Start an unlock; answer a random-text challenge with --text.
-      import --from FILE           Replace the configuration with FILE (JSON); locked blocks can't get looser.
+      import --from FILE           Replace the configuration with FILE (JSON); locked blocks and filters can't
+                                   get looser. A file without filters keeps the current ones.
+      filters                      All filters: on or off, lock, list sources, allowlist and extra domains.
+      filters enable FILTER | filters disable FILTER
+                                   Switch a filter on (always allowed) or off (needs an unlock if it is locked).
+      filters unlock FILTER [--text TEXT]
+      filters refresh              Fetch the lists of the filters that are on now.
 
     offline:
       policy --config FILE [--at …] [--url …]...   Same as policy, for a configuration file.
 
     --dev DIR reaches a dev daemon started with `corn-controld --dev DIR`.
-    BLOCK is a block name (case-insensitive) or its ID.
+    BLOCK is a block name (case-insensitive) or its ID; FILTER likewise for filters.
     """
 
 struct Failure: Error, CustomStringConvertible { var description: String }
@@ -85,6 +91,7 @@ func describe(_ lock: BlockStatus.LockStatus) -> String {
     case let .unlocked(until): until.map { "unlocked until \(time($0))" } ?? "unlockable now (lock window)"
     case let .waiting(until): "unlock pending, loosening allowed from \(time(until))"
     case .challenge: "unlock challenge pending"
+    case .permanent: "always locked"
     }
 }
 
@@ -162,6 +169,46 @@ func policy(_ args: inout [String], _ client: DaemonClient) throws {
     }
 }
 
+func filters(_ args: inout [String], _ client: DaemonClient) throws {
+    let sub = args.first ?? "list"
+    if !args.isEmpty { args.removeFirst() }
+    switch sub {
+    case "list":
+        try noMoreArguments(args)
+        guard case let .status(report) = try send(.status, client) else { throw Failure(description: "unexpected reply") }
+        let config = try snapshot(client).configuration
+        if config.filters.isEmpty { print("no filters") }
+        for f in config.filters {
+            let lock = report.filters.first { $0.id == f.id }.map { describe($0.lock) } ?? "no lock"
+            print("\(f.name): \(f.enabled ? "on" : "off") · \(lock)")
+            for s in f.sources { print("  list (\(s.format.rawValue)): \(s.url)") }
+            if !f.extraDomains.isEmpty { print("  extra domains: \(f.extraDomains.joined(separator: ", "))") }
+            if !f.allowlist.isEmpty { print("  allowlist: \(f.allowlist.joined(separator: ", "))") }
+            if let r = f.resolver {
+                print("  resolver: upstream \(r.upstream), SafeSearch \(r.safeSearch ? "on" : "off")")
+            }
+            print("  id: \(f.id.uuidString)")
+        }
+    case "enable", "disable":
+        let a = try positional(&args, "FILTER")
+        printMessage(try send(.setFilterEnabled(filter: a[0], enabled: sub == "enable"), client))
+    case "unlock":
+        let text = try value(after: "--text", in: &args)
+        let a = try positional(&args, "FILTER")
+        let reply = try send(.unlockFilter(filter: a[0], text: text), client)
+        if case let .challenge(name, challenge) = reply {
+            print("type this text to unlock \(name):\n\n  \(challenge)\n\nthen run: cornctl \(devPrefix)filters unlock \(shellQuoted(name)) --text '<text>'")
+        } else {
+            printMessage(reply)
+        }
+    case "refresh":
+        try noMoreArguments(args)
+        printMessage(try send(.refreshFilters, client))
+    default:
+        throw Failure(description: "unknown filters command \(sub)\n\n\(usage)")
+    }
+}
+
 func importConfiguration(_ args: inout [String], _ client: DaemonClient) throws {
     guard let path = try value(after: "--from", in: &args) else { throw Failure(description: "--from FILE is required") }
     try noMoreArguments(args)
@@ -205,6 +252,8 @@ do {
         printMessage(try send(.unlock(block: a[0], text: text), client))
     case "import":
         try importConfiguration(&args, client)
+    case "filters":
+        try filters(&args, client)
     case nil, "help", "-h", "--help":
         print(usage)
     default:

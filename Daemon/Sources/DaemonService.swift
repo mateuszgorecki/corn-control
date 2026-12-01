@@ -21,12 +21,32 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     private var lastActive: [UUID: String] = [:]
     /// Whether the last status saw the agent silent, so the change is logged once.
     private var reportsMissing = false
+    /// Writes the resolver's files; told about every change.
+    var resolver: ResolverService?
 
-    init(store: Store, clients: ClientCheck) throws {
+    /// `presets` adds the built-in filters to a store that has no filters (the production daemon).
+    init(store: Store, clients: ClientCheck, presets: Bool = false) throws {
         self.store = store
         self.clients = clients
         // The agent gets `Metering.silenceLimit` from now to send its first usage report.
         controller = DaemonController(state: try store.load(), engine: LockEngine(clock: .system()), lastUsageReport: Date())
+        let missing = presets ? Filter.missingPresets(in: controller.state.configuration) : []
+        if !missing.isEmpty {
+            // One state change saved at once, so an interrupted start adds all of them or none, and the next
+            // start tries again.
+            var config = controller.state.configuration
+            config.filters += missing
+            var rng = SystemRandomNumberGenerator()
+            let (reply, _) = controller.handle(.importConfiguration(config), at: Date(), rng: &rng) { try store.save($0) }
+            guard case .done = reply else { throw PresetError(description: "can't add the built-in filters: \(reply)") }
+            say("added the built-in filters: \(missing.map(\.name).joined(separator: ", "))")
+        }
+    }
+
+    /// The filters and the pure domains of the blocks blocking now, for the resolver. Call on `queue`.
+    func resolverInputs() -> (filters: [Filter], blockDomains: Set<String>) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return (controller.state.configuration.filters, controller.policy(at: Date()).dnsDomains)
     }
 
     // MARK: XPC
@@ -71,7 +91,9 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
             if reportsMissing { say("usage reports from the agent resumed") }
             reportsMissing = false
         }
+        if case .refreshFilters = request { resolver?.sync(refreshAll: true) }
         guard changed else { return answer }
+        resolver?.sync()
         if case .done = answer { say("change: \(request.summary)") }
         report()
         return answer
@@ -111,6 +133,7 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
             }
         }
         report(reason: reason)
+        resolver?.sync()
     }
 
     /// Logs blocks whose activity changed since the last report.
@@ -128,6 +151,10 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     }
 }
 
+struct PresetError: Error, CustomStringConvertible {
+    var description: String
+}
+
 extension DaemonRequest {
     /// Short log line without the full imported configuration.
     var summary: String {
@@ -136,6 +163,8 @@ extension DaemonRequest {
         case let .unlock(block, text): "unlock \(block)" + (text == nil ? "" : " (answer)")
         case let .saveBlock(block): "save \(block.name)"
         case let .deleteBlock(block): "delete \(block)"
+        case let .saveFilter(filter): "save filter \(filter.name)"
+        case let .unlockFilter(filter, text): "unlock filter \(filter)" + (text == nil ? "" : " (answer)")
         default: "\(self)"
         }
     }

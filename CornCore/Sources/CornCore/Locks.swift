@@ -25,6 +25,8 @@ public enum UnlockChallenge: Hashable, Sendable {
 public enum UnlockError: Error, Hashable, Sendable {
     /// The lock window forbids unlocking now.
     case lockWindow
+    /// The item can never be unlocked (the Protection filter).
+    case permanent
     /// `submit` without a pending random-text challenge.
     case noChallenge
     case wrongText
@@ -34,6 +36,24 @@ public enum ChangeDecision: Hashable, Sendable {
     case allowed
     /// The change loosens a locked block.
     case needsUnlock
+}
+
+/// Something the lock rules guard: a block or a filter.
+public protocol Lockable: Sendable {
+    var id: UUID { get }
+    var name: String { get }
+    var lock: Lock { get }
+    var lockWindow: LockWindow? { get }
+    /// Never unlockable: loosening is always refused.
+    var alwaysLocked: Bool { get }
+}
+
+extension Block: Lockable {
+    public var alwaysLocked: Bool { false }
+}
+
+extension Filter: Lockable {
+    public var alwaysLocked: Bool { resolver != nil }
 }
 
 /// Lock state machine. Pure: time and randomness are passed in.
@@ -48,7 +68,8 @@ public struct LockEngine: Sendable {
     }
 
     /// Whether loosening changes need an unlock right now.
-    public func isLocked(_ block: Block, state: LockState, at now: Date) -> Bool {
+    public func isLocked(_ block: some Lockable, state: LockState, at now: Date) -> Bool {
+        if block.alwaysLocked { return true }
         if block.lock == .none && block.lockWindow == nil { return false }
         if let until = state.unlockedUntil, now < until { return false }
         if block.lock == .none, let w = block.lockWindow { return !windowAllowsUnlock(w, at: now) }
@@ -69,8 +90,9 @@ public struct LockEngine: Sendable {
 
     /// Starts an unlock. For a delay lock, calling it again keeps the original request time.
     public func requestUnlock<R: RandomNumberGenerator>(
-        _ block: Block, state: inout LockState, at now: Date, rng: inout R
+        _ block: some Lockable, state: inout LockState, at now: Date, rng: inout R
     ) throws(UnlockError) -> UnlockChallenge {
+        if block.alwaysLocked { throw .permanent }
         if let w = block.lockWindow, !windowAllowsUnlock(w, at: now) { throw .lockWindow }
         switch block.lock {
         case .none:
@@ -88,13 +110,14 @@ public struct LockEngine: Sendable {
         }
     }
 
-    public func requestUnlock(_ block: Block, state: inout LockState, at now: Date) throws(UnlockError) -> UnlockChallenge {
+    public func requestUnlock(_ block: some Lockable, state: inout LockState, at now: Date) throws(UnlockError) -> UnlockChallenge {
         var rng = SystemRandomNumberGenerator()
         return try requestUnlock(block, state: &state, at: now, rng: &rng)
     }
 
     /// Checks typed text against the pending random-text challenge.
-    public func submit(_ text: String, for block: Block, state: inout LockState, at now: Date) throws(UnlockError) {
+    public func submit(_ text: String, for block: some Lockable, state: inout LockState, at now: Date) throws(UnlockError) {
+        if block.alwaysLocked { throw .permanent }
         guard let challenge = state.challenge else { throw .noChallenge }
         if let w = block.lockWindow, !windowAllowsUnlock(w, at: now) { throw .lockWindow }
         guard text == challenge else { throw .wrongText }
@@ -105,7 +128,7 @@ public struct LockEngine: Sendable {
 
     /// Advances time-based locks. Call periodically; returns true when the block just became unlocked.
     @discardableResult
-    public func tick(_ block: Block, state: inout LockState, at now: Date) -> Bool {
+    public func tick(_ block: some Lockable, state: inout LockState, at now: Date) -> Bool {
         if let until = state.unlockedUntil, now >= until { state.unlockedUntil = nil }
         guard case let .delay(minutes) = block.lock, let requested = state.unlockRequestedAt else { return false }
         guard now >= requested.addingTimeInterval(TimeInterval(minutes * 60)) else { return false }
@@ -126,8 +149,14 @@ public struct LockEngine: Sendable {
         return ChangeClassifier.isTightening(from: old, to: new) ? .allowed : .needsUnlock
     }
 
+    /// Tightening a filter is always allowed; loosening a locked one needs an unlock.
+    public func authorize(from old: Filter, to new: Filter, state: LockState, at now: Date) -> ChangeDecision {
+        if !isLocked(old, state: state, at: now) { return .allowed }
+        return ChangeClassifier.isTightening(from: old, to: new) ? .allowed : .needsUnlock
+    }
+
     /// Deleting a block is loosening.
-    public func authorizeDeletion(of block: Block, state: LockState, at now: Date) -> ChangeDecision {
+    public func authorizeDeletion(of block: some Lockable, state: LockState, at now: Date) -> ChangeDecision {
         isLocked(block, state: state, at: now) ? .needsUnlock : .allowed
     }
 }
@@ -140,12 +169,14 @@ public enum ChangeClassifier {
         if !Set(new.exceptions).isSubset(of: old.exceptions) { return false }
         if !Set(new.apps).isSuperset(of: old.apps) { return false }
         if !lockAtLeastAsStrong(new.lock, old.lock) { return false }
-        // Adding a "locked during" window is stricter; any other window change is not.
-        if new.lockWindow != old.lockWindow && !(old.lockWindow == nil && new.lockWindow?.kind == .lockedDuring) {
-            return false
-        }
+        if !lockWindowAtLeastAsStrict(new.lockWindow, old.lockWindow) { return false }
         if !old.enabled { return true }  // a disabled block blocked nothing, any schedule is stricter
         return scheduleAtLeastAsStrict(old: old, new: new)
+    }
+
+    /// Adding a "locked during" window is stricter; any other window change is not.
+    static func lockWindowAtLeastAsStrict(_ new: LockWindow?, _ old: LockWindow?) -> Bool {
+        new == old || (old == nil && new?.kind == .lockedDuring)
     }
 
     static func lockAtLeastAsStrong(_ new: Lock, _ old: Lock) -> Bool {
