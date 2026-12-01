@@ -6,6 +6,8 @@ extension WebRule {
         let p = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
         if p.isEmpty { return "empty rule" }
         if p.lowercased().hasPrefix("file:") { return "“\(p)” is not a web address" }
+        // A whole-URL wildcard is matched against the decoded URL, so domain rules don't apply to it.
+        if isURLWide { return nil }
         var rest = p.lowercased()
         if let r = rest.range(of: "://") { rest = String(rest[r.upperBound...]) }
         let host = rest.prefix { $0 != "/" && $0 != "?" }

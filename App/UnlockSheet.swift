@@ -67,13 +67,20 @@ struct UnlockSheet: View {
 
     @ViewBuilder private func challengeView(_ text: String) -> some View {
         Text("Type this text exactly (pasting is disabled):")
-        Text(text)
-            .font(.body.monospaced())
-            .textSelection(.disabled)
-            .padding(8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
-            .accessibilityIdentifier("unlock.challenge")
+        // A long challenge scrolls inside a bounded region so the field and buttons stay on screen.
+        ScrollView {
+            Text(text)
+                .font(.body.monospaced())
+                .textSelection(.disabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("unlock.challenge")
+        }
+        .frame(maxHeight: Self.challengeHeight)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+        .accessibilityIdentifier("unlock.challengeScroll")
         UnpasteableTextField(
             text: $input, hidden: hidden, identifier: "unlock.input",
             onRefused: { answer = DaemonModel.Message(text: "Pasting is disabled; type the text.", isError: true) },
@@ -121,6 +128,9 @@ struct UnlockSheet: View {
             EmptyView()
         }
     }
+
+    /// Tallest the challenge region gets before it scrolls.
+    static let challengeHeight: CGFloat = 240
 
     static func countdown(_ seconds: TimeInterval) -> String {
         let s = max(0, Int(seconds.rounded(.up)))

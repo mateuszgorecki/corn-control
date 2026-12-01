@@ -110,14 +110,16 @@ public struct BlockDraft: Hashable, Sendable {
         if mode == .scheduled {
             for (i, d) in segments.enumerated() {
                 let what = "segment \(i + 1)"
-                let built = Segment.onDay(d.day, from: time(d.from, "\(what): start"), to: time(d.to, "\(what): end"),
-                                          breakRule: breakRule(d.breakRule, what))
-                if let o = d.original, o.day == built.day, o.fromMinute == built.fromMinute, o.toMinute == built.toMinute {
-                    // Same times: keep the stored endpoints (a segment may span several days), new break rule.
-                    segs.append(Segment(start: o.start, end: o.end, breakRule: built.breakRule))
-                } else {
-                    segs.append(built)
+                let from = time(d.from, "\(what): start"), to = time(d.to, "\(what): end")
+                let rule = breakRule(d.breakRule, what)
+                if from == minutesPerDay { problems.append("\(what): start must be before 24:00"); continue }
+                guard (0...7).contains(d.endsAfterDays) else {
+                    problems.append("\(what): the end day must be 0 to 7 days after the start"); continue
                 }
+                let length = d.length(from: from, to: to)
+                if length > minutesPerWeek { problems.append("\(what) is longer than a week"); continue }
+                let start = (d.day * minutesPerDay + from) % minutesPerWeek
+                segs.append(Segment(start: start, end: (start + length) % minutesPerWeek, breakRule: rule))
             }
         }
 
@@ -164,29 +166,41 @@ public struct BreakDraft: Hashable, Sendable {
     }
 }
 
-/// One schedule segment: a day, `HH:MM` start and end (an end at or before the start is the next day).
+/// One schedule segment: a start day, `HH:MM` start and end, and how many days later it ends.
+/// A row read from a segment gives that segment back unchanged, however many days it spans.
 public struct SegmentDraft: Hashable, Sendable, Identifiable {
     public var id = UUID()
+    /// Day the segment starts on, 0 = Monday.
     public var day: Int
     public var from: String
     public var to: String
+    /// Days from the start day to the end day, `0...7`. With `0`, an end at or before the start is the next day.
+    public var endsAfterDays: Int
     public var breakRule: BreakDraft
-    /// The stored segment this row came from.
-    public var original: Segment?
 
     public init(_ s: Segment) {
         day = s.day
         from = Describe.time(s.fromMinute)
-        to = Describe.time(s.toMinute)
+        // Ends at midnight read as 24:00 of the day before, like a day's own "17:00–24:00".
+        let end = s.fromMinute + s.duration
+        let midnight = end % minutesPerDay == 0
+        endsAfterDays = end / minutesPerDay - (midnight ? 1 : 0)
+        to = Describe.time(midnight ? minutesPerDay : end % minutesPerDay)
         breakRule = BreakDraft(s.breakRule)
-        original = s
     }
 
-    public init(day: Int, from: String = "09:00", to: String = "17:00") {
+    public init(day: Int, from: String = "09:00", to: String = "17:00", endsAfterDays: Int = 0) {
         self.day = day
         self.from = from
         self.to = to
+        self.endsAfterDays = endsAfterDays
         breakRule = BreakDraft(.none)
+    }
+
+    /// Minutes from start to end for parsed times; more than a week means the row is invalid.
+    func length(from: Int, to: Int) -> Int {
+        let days = endsAfterDays == 0 && to <= from ? 1 : endsAfterDays
+        return days * minutesPerDay + to - from
     }
 }
 
