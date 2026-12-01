@@ -194,6 +194,11 @@ struct SystemFileFlags: FileFlags {
             throw SystemError("can't \(on ? "set" : "clear") uchg on \(url.path): \(String(cString: strerror(errno)))")
         }
     }
+
+    func isImmutable(_ url: URL) -> Bool {
+        var st = stat()
+        return lstat(url.path, &st) == 0 && st.st_flags & Self.userImmutable != 0
+    }
 }
 
 struct SystemError: Error, CustomStringConvertible {

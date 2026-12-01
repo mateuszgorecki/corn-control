@@ -147,6 +147,10 @@ public final class PolicyGuard {
         let dst = paths.managedFile(domain)
         try system.flags.setImmutable(dst, false)
         if fm.fileExists(atPath: paths.original(domain).path) {
+            // The system may have removed the folder itself.
+            if !fm.fileExists(atPath: paths.managed.path) {
+                try fm.createDirectory(at: paths.managed, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+            }
             try AtomicFile.write(try Data(contentsOf: paths.original(domain)), to: dst, mode: 0o644)
             try fm.removeItem(at: paths.original(domain))
         } else {

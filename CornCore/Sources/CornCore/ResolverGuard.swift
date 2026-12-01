@@ -128,6 +128,45 @@ public final class ResolverGuard {
     /// A list file changed and the running service hasn't reread it.
     public private(set) var reloadPending = false
 
+    // MARK: Migration from the script
+
+    /// What the migration does before the handover, while the script's resolver still serves DNS: writes
+    /// the files, installs the binary (downloaded and verified) when it is missing, makes them immutable
+    /// and lets the binary check the config. Starts nothing; throws with what failed.
+    public func prepare(settings: ResolverSettings) throws {
+        guard let system else { throw ResolverFailure("dev mode runs no resolver") }
+        if let problem = settings.problem { throw ResolverFailure("the resolver settings can't be used: \(problem)") }
+        do { try writeFiles(settings) } catch { throw ResolverFailure("can't write the resolver's files: \(error)") }
+        if system.binaryVersion(paths.binary) == nil {
+            do {
+                let version = try system.installBinary(paths.binary)
+                installError = nil
+                say("installed dnscrypt-proxy \(version)")
+            } catch {
+                throw ResolverFailure("can't install dnscrypt-proxy: \(error)")
+            }
+        }
+        for f in paths.lockedFiles { try system.flags.setImmutable(f, true) }
+        try system.checkConfig(binary: paths.binary, config: paths.config)
+    }
+
+    /// Bootstraps the prepared service (port 53 must be free), unless it is loaded already.
+    public func startService() throws {
+        guard let system else { throw ResolverFailure("dev mode runs no resolver") }
+        if system.serviceLoaded(paths.names.label) { return }
+        try system.loadService(paths.names.label, plist: paths.plist)
+        restartPending = false
+        reloadPending = false
+    }
+
+    /// Loads the daemon's pf rules into its anchor.
+    public func loadAnchor() throws {
+        guard let system else { throw ResolverFailure("dev mode runs no resolver") }
+        try system.loadAnchor(paths.names.anchor, rules: paths.anchorRules)
+        anchorChanged = false
+        say("loaded the pf anchor \(paths.names.anchor)")
+    }
+
     private func run(_ system: any ResolverSystem, at now: Date) throws {
         if system.binaryVersion(paths.binary) == nil {
             if let last = lastInstallAttempt, now.timeIntervalSince(last) < installRetry, let installError {
@@ -291,6 +330,12 @@ public final class ResolverGuard {
     /// Log sink (the daemon sets it).
     public var log: (String) -> Void = { _ in }
     private func say(_ s: String) { log(s) }
+}
+
+/// Why a resolver step failed.
+public struct ResolverFailure: Error, CustomStringConvertible, Equatable {
+    public var description: String
+    public init(_ description: String) { self.description = description }
 }
 
 /// Reading `dig` output.

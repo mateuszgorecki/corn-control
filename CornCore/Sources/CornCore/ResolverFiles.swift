@@ -159,6 +159,8 @@ public struct AtomicFileError: Error, CustomStringConvertible {
 public protocol FileFlags: Sendable {
     /// Sets (`true`) or clears the flag; a missing file is not an error.
     func setImmutable(_ url: URL, _ on: Bool) throws
+    /// Whether the file carries the flag; a missing file doesn't.
+    func isImmutable(_ url: URL) -> Bool
 }
 
 /// Writes a file only when its contents change, atomically; with `flags`, the file is kept immutable and

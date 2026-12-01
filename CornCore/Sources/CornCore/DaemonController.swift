@@ -197,6 +197,9 @@ public struct DaemonController: Sendable {
         case .refreshFilters:
             let on = state.configuration.filters.filter(\.enabled).count
             return .done("refreshing the lists of \(on) filter\(on == 1 ? " that is" : "s that are") on")
+        case .migrateFromScript:
+            // The daemon's resolver side runs it (it needs the system); the state alone can't.
+            return .failed("this daemon runs no resolver, so it can't take over from corn-control-macos.sh")
         }
     }
 
