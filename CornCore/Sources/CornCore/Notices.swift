@@ -66,7 +66,7 @@ public struct NoticePlanner: Sendable {
         // A notice whose result never came back (a lost completion) counts as refused, so it isn't stuck.
         for (key, a) in attempts where a.until == .distantFuture {
             if let handedOut = a.handedOut, now.timeIntervalSince(handedOut) >= NoticeTiming.answerTimeout {
-                refused(key, at: handedOut.addingTimeInterval(NoticeTiming.answerTimeout))
+                refused(key, handedOut: handedOut, at: handedOut.addingTimeInterval(NoticeTiming.answerTimeout))
             }
         }
         let applicable = candidates(policy: policy, clock: clock) { [posted] key in posted[key] == nil }
@@ -91,10 +91,13 @@ public struct NoticePlanner: Sendable {
         posted[key] = date
     }
 
-    /// The system refused the notice with `key`: it is handed out again after `NoticeTiming.retryAfter`,
-    /// doubled for every earlier refusal, at most `NoticeTiming.retryLimit`.
-    public mutating func refused(_ key: String, at date: Date) {
-        let refusals = (attempts[key]?.refusals ?? 0) + 1
+    /// The system refused the notice with `key` handed out at `handedOut` (the `policy.at` of that `due`): it
+    /// is handed out again after `NoticeTiming.retryAfter`, doubled for every earlier refusal, at most
+    /// `NoticeTiming.retryLimit`. An answer to any other hand-out than the one in flight is ignored: a late
+    /// refusal neither overwrites a retry in flight nor counts an attempt the timeout already counted.
+    public mutating func refused(_ key: String, handedOut: Date, at date: Date) {
+        guard let a = attempts[key], a.until == .distantFuture, a.handedOut == handedOut else { return }
+        let refusals = a.refusals + 1
         let wait = min(NoticeTiming.retryAfter * pow(2, Double(min(refusals - 1, 16))), NoticeTiming.retryLimit)
         attempts[key] = Attempt(until: date.addingTimeInterval(wait), refusals: refusals)
     }
