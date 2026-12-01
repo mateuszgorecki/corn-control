@@ -100,6 +100,9 @@ func status(_ client: DaemonClient) throws {
     guard case let .status(report) = try send(.status, client) else { throw Failure(description: "unexpected reply") }
     let active = report.blocks.filter(\.isActive)
     print("at \(report.at.formatted(date: .abbreviated, time: .shortened)): \(active.count) of \(report.blocks.count) blocks active")
+    if let c = report.clock {
+        print("clock tampering since \(c.since.formatted(date: .abbreviated, time: .shortened)): \(c.summary)")
+    }
     for b in active {
         let what: String
         switch b.activity {

@@ -33,12 +33,15 @@ final class ResolverService: @unchecked Sendable {
     /// The guard's state, read on `queue` for status replies.
     private var guardState: ResolverStatus.State
     private var lastGuardPass: Date?
+    /// The daemon's trusted time; safe to call from any queue.
+    private let now: @Sendable () -> Date
 
     /// `system` nil: dev mode, only files are written. `cooldown`: how long a loosening change waits.
     init(queue: DispatchQueue, store: URL, names: ResolverNames = .production, system: (any ResolverSystem)?,
-         cooldown: TimeInterval = ResolverCooldown.standard,
+         cooldown: TimeInterval = ResolverCooldown.standard, now: @escaping @Sendable () -> Date,
          inputs: @escaping () -> (filters: [Filter], blockDomains: Set<String>)) {
         self.queue = queue
+        self.now = now
         self.inputs = inputs
         let dir = Directory(store: store)
         cache = ListCache(directory: dir.lists)
@@ -98,7 +101,7 @@ final class ResolverService: @unchecked Sendable {
     /// enforced filters, a list or the block domains changed. Call on `queue`.
     func sync(refreshAll: Bool = false) {
         dispatchPrecondition(condition: .onQueue(queue))
-        let now = Date()
+        let now = now()
         let (desired, blockDomains) = inputs()
         if cooldown.update(desired: desired, at: now, cooldown: cooldownLength) { saveCooldown() }
         let filters = cooldown.enforced ?? desired
@@ -141,7 +144,7 @@ final class ResolverService: @unchecked Sendable {
     }
 
     private func pass(settings: ResolverSettings?, reload: Bool) {
-        lastGuardPass = Date()
+        lastGuardPass = now()
         if guardBusy {
             queuedPass = (settings, reload || (queuedPass?.reload ?? false))
             return
@@ -149,7 +152,7 @@ final class ResolverService: @unchecked Sendable {
         guardBusy = true
         guardQueue.async { [self] in
             let before = resolverGuard.state
-            resolverGuard.reconcile(settings: settings, reload: reload, at: Date())
+            resolverGuard.reconcile(settings: settings, reload: reload, at: now())
             let state = resolverGuard.state
             if state != before { say("resolver: \(ResolverStatus(state: state).summary)") }
             queue.async { [self] in
@@ -204,7 +207,7 @@ final class ResolverService: @unchecked Sendable {
 
     private func finish(_ source: ListSource, _ result: ListFetch) {
         inFlight.remove(source)
-        let outcome = cache.apply(result, for: source, at: Date())
+        let outcome = cache.apply(result, for: source, at: now())
         if let problem = cache.indexError { say(problem) }
         switch outcome {
         case let .updated(list):
