@@ -47,7 +47,8 @@ final class Agent {
     private var askedForAccessibility = false
     /// Dev test switch `--assume-active`: the user counts as active without input events.
     private let assumeActive: Bool
-    private var lastMeterTick = Date()
+    /// The daemon's time at the last meter tick; `nil` before the first one.
+    private var lastMeterTick: Date?
     /// The blocks the last meter tick counted, so changes are logged once.
     private var counting: Set<UUID> = []
     /// Which block notices are due; its posted keys are saved to `noticeFile` so a restart repeats none.
@@ -102,7 +103,7 @@ final class Agent {
         }
         tier2Timer = Timer.scheduledTimer(withTimeInterval: tier2Interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, let policy = self.feed.policy(at: Date()) else { return }
+                guard let self, let policy = self.feed.policy(at: self.feed.now()) else { return }
                 self.guardSettings(policy)
                 self.scanTabs(policy, tier: .accessibility)
             }
@@ -114,7 +115,7 @@ final class Agent {
     }
 
     private func tick() {
-        let now = Date()
+        let now = feed.now()
         // One snapshot per tick: notices read the configuration the policy was worked out from.
         guard let policy = feed.policy(at: now) else { return }
         meter(policy, at: now)
@@ -129,7 +130,7 @@ final class Agent {
     /// Counts the time since the last tick for blocks with allowance left that catch the frontmost app or
     /// the active tab of the frontmost browser, while the user is active.
     private func meter(_ policy: EffectivePolicy, at now: Date) {
-        let elapsed = now.timeIntervalSince(lastMeterTick)
+        let elapsed = lastMeterTick.map { now.timeIntervalSince($0) } ?? 0
         lastMeterTick = now
         // `kCGAnyInputEventType` (~0); should it ever be refused, the user counts as active (counts more, not less).
         let anyInput = CGEventType(rawValue: ~0)
@@ -160,7 +161,7 @@ final class Agent {
     // MARK: Apps and unreadable browsers
 
     private func enforceProcesses(_ given: EffectivePolicy? = nil) {
-        guard let policy = given ?? feed.policy(at: Date()) else { return }
+        guard let policy = given ?? feed.policy(at: feed.now()) else { return }
         refreshTrust()
         var processes: [RunningProcess] = []
         var alive = Set<pid_t>()
@@ -244,7 +245,7 @@ final class Agent {
     /// Starts a scan of every idle browser whose active tier is `tier`.
     private func scanTabs(_ policy: EffectivePolicy, tier only: Tier) {
         guard policy.hasWebRules else { return }
-        let now = Date()
+        let now = feed.now()
         // Each browser has its own queues: a stalled one only holds up its own next scan.
         for (pid, b) in browsers where !b.scanning {
             let tier = b.tiers.active(accessibilityTrusted: trusted)
@@ -270,7 +271,7 @@ final class Agent {
     private func finished(pid: pid_t, tier: Tier, _ result: ScanResult) {
         guard var b = browsers[pid] else { return }
         b.scanning = false
-        b.front.record(read: result.frontRead, url: result.frontURL, at: Date())
+        b.front.record(read: result.frontRead, url: result.frontURL, at: feed.now())
         if let answer = result.frontAnswer, answer != b.frontAnswer {
             AgentLog.say("\(b.name) tier 1 front tab URL: \(answer)\(result.frontRead ? "" : " (unread)")")
             b.frontAnswer = answer
@@ -303,10 +304,10 @@ final class Agent {
             post(notice.title, notice.body, identifier: notice.key) { [weak self] posted in
                 guard let self else { return }
                 if posted {
-                    notices.delivered(notice.key, at: Date())
+                    notices.delivered(notice.key, at: feed.now())
                     savePosted()
                 } else {
-                    notices.refused(notice.key, handedOut: policy.at, at: Date())
+                    notices.refused(notice.key, handedOut: policy.at, at: feed.now())
                 }
             }
         }
@@ -324,7 +325,7 @@ final class Agent {
                     guard let self, status != permission else { return }
                     if permission != nil {
                         AgentLog.say("notification permission changed to \(status.name), retrying refused notices")
-                        notices.permissionChanged(at: Date())
+                        notices.permissionChanged(at: feed.now())
                     }
                     permission = status
                 }

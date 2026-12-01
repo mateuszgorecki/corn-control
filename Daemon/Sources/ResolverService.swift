@@ -36,13 +36,17 @@ final class ResolverService: @unchecked Sendable {
     /// The guard's state, read on `queue` for status replies.
     private var guardState: ResolverStatus.State
     private var lastGuardPass: Date?
+    /// The daemon's trusted and observed time; safe to call from any queue.
+    private let instant: @Sendable () -> (date: Date, observed: TimeInterval)
 
     /// `system` nil: dev mode, only files are written and no browser policy. `policies`: the preference
     /// domains written while Protection is on. `cooldown`: how long a loosening change waits.
     init(queue: DispatchQueue, store: URL, names: ResolverNames = .production, system: (any ResolverSystem & PolicySystem)?,
          policies: [DomainPolicy] = BrowserPolicies.production, cooldown: TimeInterval = ResolverCooldown.standard,
+         instant: @escaping @Sendable () -> (date: Date, observed: TimeInterval),
          inputs: @escaping () -> (filters: [Filter], blockDomains: Set<String>)) {
         self.queue = queue
+        self.instant = instant
         self.inputs = inputs
         let dir = Directory(store: store)
         cache = ListCache(directory: dir.lists)
@@ -63,6 +67,8 @@ final class ResolverService: @unchecked Sendable {
         config.timeoutIntervalForResource = 300
         session = URLSession(configuration: config)
     }
+
+    private func now() -> Date { instant().date }
 
     /// Where the lists and the resolver files live under the daemon's store.
     struct Directory {
@@ -104,9 +110,9 @@ final class ResolverService: @unchecked Sendable {
     /// enforced filters, a list or the block domains changed. Call on `queue`.
     func sync(refreshAll: Bool = false) {
         dispatchPrecondition(condition: .onQueue(queue))
-        let now = Date()
+        let (now, observed) = instant()
         let (desired, blockDomains) = inputs()
-        if cooldown.update(desired: desired, at: now, cooldown: cooldownLength) { saveCooldown() }
+        if cooldown.update(desired: desired, at: now, observed: observed, cooldown: cooldownLength) { saveCooldown() }
         let filters = cooldown.enforced ?? desired
         // Lists of filters still enforced (a switched-off filter's lists stay until its cooldown ends).
         let sources = Set(filters.filter(\.enabled).flatMap(\.sources))
@@ -147,7 +153,7 @@ final class ResolverService: @unchecked Sendable {
     }
 
     private func pass(settings: ResolverSettings?, reload: Bool) {
-        lastGuardPass = Date()
+        lastGuardPass = now()
         if guardBusy {
             queuedPass = (settings, reload || (queuedPass?.reload ?? false))
             return
@@ -155,7 +161,7 @@ final class ResolverService: @unchecked Sendable {
         guardBusy = true
         guardQueue.async { [self] in
             let before = resolverGuard.state
-            resolverGuard.reconcile(settings: settings, reload: reload, at: Date())
+            resolverGuard.reconcile(settings: settings, reload: reload, at: now())
             let state = resolverGuard.state
             if state != before { say("resolver: \(ResolverStatus(state: state).summary)") }
             // Protection on (its filter enforced, cooldown included) means the policies are kept; the
@@ -217,7 +223,7 @@ final class ResolverService: @unchecked Sendable {
 
     private func finish(_ source: ListSource, _ result: ListFetch) {
         inFlight.remove(source)
-        let outcome = cache.apply(result, for: source, at: Date())
+        let outcome = cache.apply(result, for: source, at: now())
         if let problem = cache.indexError { say(problem) }
         switch outcome {
         case let .updated(list):

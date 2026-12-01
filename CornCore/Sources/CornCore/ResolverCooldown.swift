@@ -16,6 +16,8 @@ public struct ResolverCooldown: Codable, Hashable, Sendable {
     public struct Pending: Codable, Hashable, Sendable {
         /// When the wait started.
         public var since: Date
+        /// The daemon's observed time when it started (`TrustedClock.observed`); `nil` if not tracked.
+        public var observedSince: TimeInterval?
         /// What the filter will block once it applies (`nil`: nothing).
         public var target: Effect?
     }
@@ -60,9 +62,11 @@ public struct ResolverCooldown: Codable, Hashable, Sendable {
         pending = [:]
     }
 
-    /// Moves toward `desired` at `now`; returns whether `enforced` or `pending` changed.
+    /// Moves toward `desired` at `now`; returns whether `enforced` or `pending` changed. With `observed`
+    /// (the daemon's observed time), a wait ends only once `cooldown` has passed both by date and in
+    /// observed time, so neither a clock change nor time the machine was off shortens it.
     @discardableResult
-    public mutating func update(desired: [Filter], at now: Date, cooldown: TimeInterval) -> Bool {
+    public mutating func update(desired: [Filter], at now: Date, observed: TimeInterval? = nil, cooldown: TimeInterval) -> Bool {
         let before = self
         guard let current = enforced else {
             enforced = desired
@@ -81,13 +85,18 @@ public struct ResolverCooldown: Codable, Hashable, Sendable {
                 if let wanted { next.append(wanted) }
                 continue
             }
-            var since = now
-            if let p = pending[id], Effect.atLeastAsStrict(w, p.target) { since = p.since }
-            if now.timeIntervalSince(since) >= cooldown {
+            var since = now, observedSince = observed
+            if let p = pending[id], Effect.atLeastAsStrict(w, p.target) {
+                since = p.since
+                // A wait from before observed time was tracked starts counting it now.
+                observedSince = p.observedSince ?? observed
+            }
+            let observedDone = observed.map { o in observedSince.map { o - $0 >= cooldown } ?? false } ?? true
+            if now.timeIntervalSince(since) >= cooldown && observedDone {
                 if let wanted { next.append(wanted) }
                 continue
             }
-            waiting[id] = Pending(since: since, target: w)
+            waiting[id] = Pending(since: since, observedSince: observedSince, target: w)
             next.append(Self.filter(Effect.meet(e, w), like: wanted ?? have!, enforced: have))
         }
         enforced = next

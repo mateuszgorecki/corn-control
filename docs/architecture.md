@@ -101,8 +101,9 @@ flowchart LR
 - LaunchDaemon registered with `SMAppService.daemon`. Binary and plist live inside the app bundle; approved once in System Settings → Login Items.
 - Keeps config and state in `/Library/Application Support/corn-control/` (root-owned).
 - **Schedule engine**: every minute, on wake and on clock changes, works out which blocks are active and builds the **effective policy**: active web rules with exceptions, apps, allowance state.
+- **Trusted time**: every decision uses the daemon's trusted time, never the wall clock directly (see "Trusted time" below).
 - **Lock logic**: every config change goes through the daemon. Tightening changes (adding a site, extending a schedule) are always allowed. Loosening changes (turning off, removing an entry, shortening) need an unlock. The UI can't bypass this because it can't write the files.
-- **Allowance ledger**: takes usage reports from the agent and handles resets (segment, day, week). A report adds no more than the wall-clock time since the previous one; negative entries and reports from the future are ignored. If the agent sends no report for 60 s, every allowance counts as used up until reports resume (fail closed: killing the agent never buys time). An edit that changes the period in progress (a split segment, another reset kind) carries the used time over to the new period.
+- **Allowance ledger**: takes usage reports from the agent and handles resets (segment, day, week). A report adds no more than the (trusted) time since the previous one; negative entries and reports from the future are ignored. If the agent sends no report for 60 s, every allowance counts as used up until reports resume (fail closed: killing the agent never buys time). An edit that changes the period in progress (a split segment, another reset kind) carries the used time over to the new period.
 - **Backstop app blocking**: every 2 s, while a blocking block has app rules, lists processes (`proc_listallpids` + `proc_pidpath`) and closes those its own policy blocks, even if the agent is dead: allowances count as used up once the agent has been silent for 60 s. A process matches through its executable and every `.app` bundle around it, so a rule for an app also catches its helpers. Bundle IDs come from `Contents/Info.plist`, read as a regular file of at most 1 MiB (no symlinks) and read again when the file changes. SIGTERM first, SIGKILL after 3 s if the same process (pid, start time and executable) is still there; right before each signal the pid is read again and the signal goes out only if it is still that process, still blocked and not protected. Each close is logged. Never closed: the kernel and launchd, processes whose real or effective user is below 500 (root, `_` service accounts) or `nobody`, executables under the system's own folders (`/System/Library`, `/System/iOSSupport`, the OS cryptex, `/usr` except `/usr/local`, `/bin`, `/sbin`, `/Library/Apple`, all matched from the start of the path), the daemon itself, and its own executables: in a team-signed build only a running process whose signature satisfies the daemon's team requirement (a path inside the installed app proves nothing, since whoever can write to the install could put anything there); in a dev build, which is ad-hoc signed, the exact executable paths of the build (the daemon, the app and the agent next to it, `cornctl` inside the app and, for a daemon built in the checkout's `.build/xcode`, `cornctl` from `swift build` in `CornCore/.build`). A bundle ID alone never protects a process. Apps the system ships in `/System/Applications` can be blocked. The dev daemon runs unprivileged and closes only its user's processes.
 - **Filters**: stored next to the blocks in `state.json` and changed through the same lock rules and XPC requests (switching on, adding sources or extra domains and a stronger lock tighten; switching off, allowlisting, removing anything and a weaker lock loosen). The Protection filter holds the resolver settings and can never be unlocked. A production store without filters gets the built-in ones; a dev store starts empty, so tests fetch nothing from the internet. Lists are fetched when they have no good copy, once a day after that (with `If-None-Match` / `If-Modified-Since`), right after a filter is switched on and on `cornctl filters refresh`; a failed attempt is retried after 15 minutes. A download that fails, passes 64 MiB (the download stops there), holds no entries or has under half the entries of the last good copy is refused, and the last good copy stays; a shrunk download that is still byte-for-byte the same an hour later is taken as a real shrink. A preset missing from the store is added in one saved change at start, so an interrupted start leaves all or none of them. Raw copies and their validators live in `<store>/lists/`.
 - **Resolver files**: the daemon writes them into `<store>/resolver/` (`/Library/Application Support/corn-control/resolver/`; `DIR/resolver/` in dev mode), each atomically (temporary file, flush, rename) and only when its contents change, in dnscrypt-proxy's list format (one name per line, covering its subdomains):
@@ -214,9 +215,42 @@ Runtime state is kept apart from config: `activeSince`, `unlockRequestedAt`, `pe
 | Another browser | Detected by LaunchServices and engine fingerprint, not by name. |
 | Browser DoH, proxy or VPN extension, a browser's own VPN | Browser policies in Managed Preferences while Protection is on, `uchg`, put back every 30 s. |
 | Private window | Chromium's AppleScript sees incognito windows; Accessibility sees all windows. |
-| Changing the system clock | The agent closes System Settings on the Date & Time pane while a locked block is blocking. The daemon also compares wall clock with monotonic time and treats jumps as tampering. |
+| Changing the system clock | The agent closes System Settings on the Date & Time pane while a locked block is blocking. The daemon decides with trusted time: wall clock checked against monotonic time, jumps treated as tampering (see "Trusted time"). |
 | Switching our services off in Login Items | The agent closes System Settings on the Login Items & Extensions pane while a locked block is blocking. |
 | Editing config | Only root can write, and every change goes through the lock logic. |
+
+### Trusted time
+
+The rule: a clock change may only ever make things stricter, never looser. The daemon has one time source (`TrustedClock` in `CornCore`, fed by `TrustedTime` in the daemon) with two readings:
+
+- **Trusted time** (a date) decides schedules, periods and deadlines.
+  - Within a boot it advances with `CLOCK_MONOTONIC_RAW`, which keeps running through sleep and isn't moved by setting the date.
+  - It follows the wall clock only while the two agree within 60 s, by a slew of at most 200 ppm of the elapsed time (about 17 s a day, above a crystal's drift against NTP). While they disagree by more, it doesn't slew either way, so a clock set ahead never speeds it up and a clock set back never slows it down.
+- **Observed time** (seconds) is the monotonic time the daemon has seen pass, summed over boots and saved with the clock. Time the machine was off never counts.
+- **Tampering** is a wall clock more than 60 s from trusted time. NTP steps are sub-second to a few seconds, sleep is counted by the monotonic clock, and a time zone or DST change keeps the absolute time, so none of them come near it.
+- **Across restarts and reboots** the clock is saved in `<store>/clock.json` at start, every minute and on every tamper change.
+  - In the same boot (`kern.bootsessionuuid`) the daemon carries on from the saved reading.
+  - After a reboot the wall clock is taken to have kept the offset it had at the last save, and trusted time never goes below the saved trusted time.
+- **Status**: while the clock is ignored, `status` carries `clock` (offset and since when), `cornctl status` prints a line, and the daemon logs the change both ways.
+
+**How the flag clears.** Only by setting the system clock to within 60 s of trusted time, which `cornctl status` shows as its `at` time. Until then trusted time keeps real pace, ignores the wall clock, and keeps the offset across reboots. So a lasting flag lasts:
+
+- after the clock was set back while the machine was off (for example from Recovery): trusted time restarts at its last saved value, lags by the downtime, and stays flagged once the clock is set right;
+- after an honest clock that was far off at boot and then corrected by NTP.
+
+**Known limit.** A forward change made while the machine is off can't be told from downtime without network time, which is out of scope. Schedule ends and allowance periods across such a reboot follow it. Waits don't, because they count observed time.
+
+What each consumer does with it:
+
+| Consumer | With trusted time |
+|---|---|
+| Schedule activation | A block segment is active by trusted time, so a clock set past its end doesn't end it, and the minute ticks follow trusted minutes. |
+| Locks | Delay locks and unlock requests end only once their length has passed both by trusted time and in observed time. An unlock window ends at the earlier of its trusted deadline and its observed deadline. Lock windows open by trusted time. So neither a clock change nor a reboot ends a delay early, and a clock set back doesn't stretch an unlock. |
+| Resolver cooldown | The 30-minute wait of a loosening filter change needs 30 minutes both by trusted time and in observed time. |
+| Allowances | Periods and resets follow trusted time, so setting the clock back doesn't return to a period with time left. A report counts no more than the trusted time since the previous one. |
+| Usage reports | The agent works out its own policy and stamps its reports with the daemon's trusted time. It reads `status` whenever its reading is 30 s old by its monotonic clock, which counts sleep, so the first fetch or report after a wake reads it again; the clock carries the reading in between. A report stamped ahead of the daemon's time is refused whole: nothing is recorded, the agent isn't marked alive, and the agent keeps the use, reads the time again and resends it. |
+| Process backstop | The SIGTERM-to-SIGKILL grace counts trusted time. |
+| Lists | Refresh and retry times count trusted time. |
 
 ## Signing and distribution
 

@@ -56,13 +56,17 @@ public struct DaemonController: Sendable {
         state.usage.prune(at: now)
     }
 
-    /// Adds the agent's report to the ledger (capped by the wall-clock time since the previous report)
-    /// and marks the agent alive. A clock that went back caps the report to nothing.
-    mutating func record(_ report: UsageReport, at now: Date) {
+    /// Adds the agent's report to the ledger (capped by the time since the previous report) and marks the
+    /// agent alive. A report from the future is refused as a whole (returns false): nothing is recorded,
+    /// the agent isn't marked alive and the next report's cap still starts at the last recorded one, so
+    /// the agent keeps the use and sends it again.
+    mutating func record(_ report: UsageReport, at now: Date) -> Bool {
+        guard report.at <= now.addingTimeInterval(Metering.futureTolerance) else { return false }
         let since = meteredUntil ?? now
         lastUsageReport = now
         meteredUntil = now
         _ = state.usage.record(report, since: since, at: now, configuration: state.configuration, clock: clock)
+        return true
     }
 
     public func status(at now: Date) -> StatusReport {
@@ -171,7 +175,9 @@ public struct DaemonController: Sendable {
         case let .deleteBlock(ref):
             return delete(ref, at: now)
         case let .reportUsage(report):
-            record(report, at: now)
+            guard record(report, at: now) else {
+                return .failed("the usage report is ahead of the daemon's time; it was not recorded")
+            }
             return .snapshot(redactedState)
         case let .saveFilter(filter):
             return save(filter, at: now)
@@ -370,6 +376,7 @@ public struct DaemonController: Sendable {
             if oldLocks[b.id] != b.lock {
                 s.challenge = nil
                 s.unlockRequestedAt = nil
+                s.unlockRequestedObserved = nil
             }
             if s != LockState() { locks[b.id] = s }
         }

@@ -6,12 +6,15 @@ import IOKit.pwr_mgt
 final class Ticker: @unchecked Sendable {
     private let queue: DispatchQueue
     private let action: @Sendable (String) -> Void
+    private let now: @Sendable () -> Date
     private var timer: DispatchSourceTimer?
     private var observers: [NSObjectProtocol] = []
     private var power: PowerWatcher?
 
-    init(queue: DispatchQueue, action: @escaping @Sendable (String) -> Void) {
+    /// `now` gives the time whose minutes the ticks follow (the daemon's trusted time).
+    init(queue: DispatchQueue, now: @escaping @Sendable () -> Date, action: @escaping @Sendable (String) -> Void) {
         self.queue = queue
+        self.now = now
         self.action = action
     }
 
@@ -33,10 +36,11 @@ final class Ticker: @unchecked Sendable {
 
     private func arm() {
         timer?.cancel()
-        let now = Date().timeIntervalSince1970
+        let now = now().timeIntervalSince1970
         let next = (now / 60).rounded(.down) * 60 + 60
         let t = DispatchSource.makeTimerSource(queue: queue)
-        // Wall-clock deadline, a little past the boundary so the minute has surely turned.
+        // Wall-clock deadline (it counts through sleep), a little past the boundary so the minute has surely
+        // turned. A clock change fires and re-arms it.
         t.schedule(wallDeadline: .now() + (next - now) + 0.05, leeway: .milliseconds(100))
         t.setEventHandler { [weak self] in self?.fire("minute") }
         t.resume()

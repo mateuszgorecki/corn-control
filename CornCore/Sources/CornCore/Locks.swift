@@ -1,17 +1,33 @@
 import Foundation
 
 /// Runtime lock state of one block, stored apart from its configuration.
+/// The `observed` stamps are in the daemon's observed time (`TrustedClock.observed`): a wait counts only
+/// time the daemon saw pass, so neither a clock change nor time the machine was off shortens it.
 public struct LockState: Codable, Hashable, Sendable {
     public var unlockRequestedAt: Date?
+    /// Observed time when the unlock was requested.
+    public var unlockRequestedObserved: TimeInterval?
     /// The text the user has to type for a random-text lock.
     public var challenge: String?
     /// The block can be loosened until this moment.
     public var unlockedUntil: Date?
+    /// ...and only until this observed time, whichever ends first.
+    public var unlockedUntilObserved: TimeInterval?
 
-    public init(unlockRequestedAt: Date? = nil, challenge: String? = nil, unlockedUntil: Date? = nil) {
+    public init(unlockRequestedAt: Date? = nil, unlockRequestedObserved: TimeInterval? = nil, challenge: String? = nil,
+                unlockedUntil: Date? = nil, unlockedUntilObserved: TimeInterval? = nil) {
         self.unlockRequestedAt = unlockRequestedAt
+        self.unlockRequestedObserved = unlockRequestedObserved
         self.challenge = challenge
         self.unlockedUntil = unlockedUntil
+        self.unlockedUntilObserved = unlockedUntilObserved
+    }
+
+    /// Whether an unlock runs at `now` and observed time `observed`: both deadlines still ahead.
+    func isUnlocked(at now: Date, observed: TimeInterval?) -> Bool {
+        guard let until = unlockedUntil, now < until else { return false }
+        guard let observed, let end = unlockedUntilObserved else { return true }
+        return observed < end
     }
 }
 
@@ -61,17 +77,37 @@ public struct LockEngine: Sendable {
     public var clock: WeekClock
     /// How long a block stays loosenable after a successful unlock.
     public var unlockedDuration: TimeInterval
+    /// The daemon's observed time now (`TrustedClock.observed`), set with every reading; `nil` when not
+    /// tracked (then waits and unlocks count dates only).
+    public var observed: TimeInterval?
 
-    public init(clock: WeekClock = WeekClock(), unlockedDuration: TimeInterval = 15 * 60) {
+    public init(clock: WeekClock = WeekClock(), unlockedDuration: TimeInterval = 15 * 60, observed: TimeInterval? = nil) {
         self.clock = clock
         self.unlockedDuration = unlockedDuration
+        self.observed = observed
+    }
+
+    /// Starts an unlock window of `unlockedDuration` at `now`.
+    func unlock(_ state: inout LockState, at now: Date) {
+        state.unlockRequestedAt = nil
+        state.unlockRequestedObserved = nil
+        state.unlockedUntil = now.addingTimeInterval(unlockedDuration)
+        state.unlockedUntilObserved = observed.map { $0 + unlockedDuration }
+    }
+
+    /// Whether a delay of `seconds` requested in `state` has run out, by date and by observed time.
+    func delayElapsed(_ seconds: TimeInterval, state: LockState, at now: Date) -> Bool {
+        guard let requested = state.unlockRequestedAt, now >= requested.addingTimeInterval(seconds) else { return false }
+        guard let observed else { return true }
+        guard let start = state.unlockRequestedObserved else { return false }
+        return observed - start >= seconds
     }
 
     /// Whether loosening changes need an unlock right now.
     public func isLocked(_ block: some Lockable, state: LockState, at now: Date) -> Bool {
         if block.alwaysLocked { return true }
         if block.lock == .none && block.lockWindow == nil { return false }
-        if let until = state.unlockedUntil, now < until { return false }
+        if state.isUnlocked(at: now, observed: observed) { return false }
         if block.lock == .none, let w = block.lockWindow { return !windowAllowsUnlock(w, at: now) }
         return true
     }
@@ -96,16 +132,18 @@ public struct LockEngine: Sendable {
         if let w = block.lockWindow, !windowAllowsUnlock(w, at: now) { throw .lockWindow }
         switch block.lock {
         case .none:
-            state.unlockedUntil = now.addingTimeInterval(unlockedDuration)
+            unlock(&state, at: now)
             return .none
         case let .delay(minutes):
             let requested = state.unlockRequestedAt ?? now
             state.unlockRequestedAt = requested
+            if state.unlockRequestedObserved == nil { state.unlockRequestedObserved = observed }
             return .wait(until: requested.addingTimeInterval(TimeInterval(minutes * 60)))
         case let .randomText(length, kind, hidden, clearOnError):
             let text = RandomText.make(length: length, kind: kind, rng: &rng)
             state.challenge = text
             state.unlockRequestedAt = now
+            state.unlockRequestedObserved = observed
             return .typeText(text, hidden: hidden, clearOnError: clearOnError)
         }
     }
@@ -122,19 +160,22 @@ public struct LockEngine: Sendable {
         if let w = block.lockWindow, !windowAllowsUnlock(w, at: now) { throw .lockWindow }
         guard text == challenge else { throw .wrongText }
         state.challenge = nil
-        state.unlockRequestedAt = nil
-        state.unlockedUntil = now.addingTimeInterval(unlockedDuration)
+        unlock(&state, at: now)
     }
 
     /// Advances time-based locks. Call periodically; returns true when the block just became unlocked.
+    /// A delay requested before observed time was tracked starts counting observed time now.
     @discardableResult
     public func tick(_ block: some Lockable, state: inout LockState, at now: Date) -> Bool {
-        if let until = state.unlockedUntil, now >= until { state.unlockedUntil = nil }
-        guard case let .delay(minutes) = block.lock, let requested = state.unlockRequestedAt else { return false }
-        guard now >= requested.addingTimeInterval(TimeInterval(minutes * 60)) else { return false }
+        if state.unlockedUntil != nil, !state.isUnlocked(at: now, observed: observed) {
+            state.unlockedUntil = nil
+            state.unlockedUntilObserved = nil
+        }
+        guard case let .delay(minutes) = block.lock, state.unlockRequestedAt != nil else { return false }
+        if state.unlockRequestedObserved == nil, observed != nil { state.unlockRequestedObserved = observed }
+        guard delayElapsed(TimeInterval(minutes * 60), state: state, at: now) else { return false }
         if let w = block.lockWindow, !windowAllowsUnlock(w, at: now) { return false }
-        state.unlockRequestedAt = nil
-        state.unlockedUntil = now.addingTimeInterval(unlockedDuration)
+        unlock(&state, at: now)
         return true
     }
 

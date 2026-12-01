@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end check of the dev daemon over XPC: import, status, lock refusal, unlock delay, restart.
+# End-to-end check of the dev daemon over XPC: import, status, lock refusal, unlock delay, restart, clock tampering.
 # Takes up to 2 min (the fixture's delay lock is 1 minute, then the next minute tick). Needs a GUI or user launchd session.
 #
 #   Daemon/Tests/dev-smoke.sh [CORN_CONTROLD] [CORNCTL]
@@ -60,4 +60,19 @@ for _ in $(seq 130); do grep -q "lock state advanced (minute)" "$work/daemon.out
 grep -q "lock state advanced (minute)" "$work/daemon.out" || fail "the minute tick did not end the delay"
 ctl remove-site Social social.example || fail "remove-site after the delay"
 ctl status
+
+# Clock tampering without touching the system clock: a saved clock from another boot whose wall clock ran
+# 2 h ahead of trusted time. The restarted daemon keeps that offset, so it ignores the system clock.
+stop
+now="$(date +%s)"
+cat >"$store/clock.json" <<EOF
+{"boot": "dev-smoke-previous-boot", "monotonic": 1000000000, "observed": 600, "trusted": $((now - 7200)), "wall": $now}
+EOF
+start
+out="$(ctl status)"; echo "$out"
+grep -q "clock tampering since .*: the system clock is 2 h 0 min ahead of the time the daemon trusts" <<<"$out" \
+  || fail "status should show the clock tampering"
+# The dev launcher copies the daemon's log every 500 ms.
+for _ in $(seq 10); do grep -q "ignoring the system clock" "$work/daemon.out" && break; sleep 0.5; done
+grep -q "ignoring the system clock" "$work/daemon.out" || fail "the daemon should log the clock tampering"
 echo "dev-smoke: ok"

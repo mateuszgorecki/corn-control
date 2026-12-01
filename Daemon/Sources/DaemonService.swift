@@ -23,14 +23,19 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     private var reportsMissing = false
     /// Writes the resolver's files; told about every change.
     var resolver: ResolverService?
+    /// The only time the daemon decides with.
+    let time: TrustedTime
 
     /// `presets` adds the built-in filters to a store that has no filters (the production daemon); a refused
     /// import is logged and the daemon runs without them.
-    init(store: Store, clients: ClientCheck, presets: Bool = false) throws {
+    init(store: Store, clients: ClientCheck, time: TrustedTime, presets: Bool = false) throws {
         self.store = store
         self.clients = clients
+        self.time = time
         // The agent gets `Metering.silenceLimit` from now to send its first usage report.
-        controller = DaemonController(state: try store.load(), engine: LockEngine(clock: .system()), lastUsageReport: Date())
+        let start = time.instant()
+        controller = DaemonController(state: try store.load(), engine: LockEngine(clock: .system(), observed: start.observed),
+                                      lastUsageReport: start.date)
         let missing = presets ? Filter.missingPresets(in: controller.state.configuration) : []
         if !missing.isEmpty {
             // One state change saved at once, so an interrupted start adds all of them or none, and the next
@@ -38,7 +43,7 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
             var config = controller.state.configuration
             config.filters += missing
             var rng = SystemRandomNumberGenerator()
-            let (reply, _) = controller.handle(.importConfiguration(config), at: Date(), rng: &rng) { try store.save($0) }
+            let (reply, _) = controller.handle(.importConfiguration(config), at: start.date, rng: &rng) { try store.save($0) }
             if case .done = reply {
                 say("added the built-in filters: \(missing.map(\.name).joined(separator: ", "))")
             } else {
@@ -51,7 +56,7 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     /// The filters and the pure domains of the blocks blocking now, for the resolver. Call on `queue`.
     func resolverInputs() -> (filters: [Filter], blockDomains: Set<String>) {
         dispatchPrecondition(condition: .onQueue(queue))
-        return (controller.state.configuration.filters, controller.policy(at: Date()).dnsDomains)
+        return (controller.state.configuration.filters, controller.policy(at: now()).dnsDomains)
     }
 
     // MARK: XPC
@@ -86,7 +91,7 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     private func apply(_ request: DaemonRequest) -> DaemonReply {
         refreshClock()
         var rng = SystemRandomNumberGenerator()
-        let (answer, changed) = controller.handle(request, at: Date(), rng: &rng) { state in
+        let (answer, changed) = controller.handle(request, at: now(), rng: &rng) { state in
             do { try store.save(state) } catch {
                 log.error("save failed: \(String(describing: error), privacy: .public)")
                 throw error
@@ -99,6 +104,7 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         if case .refreshFilters = request { resolver?.sync(refreshAll: true) }
         if case var .status(report) = answer {
             report.resolver = resolver?.status()
+            report.clock = time.tamper
             return .status(report)
         }
         guard changed else { return answer }
@@ -106,6 +112,14 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         if case .done = answer { say("change: \(request.summary)") }
         report()
         return answer
+    }
+
+    /// Trusted time now; hands the observed time of the same reading to the lock engine, so waits and
+    /// unlocks count it. Call on `queue` before every decision.
+    private func now() -> Date {
+        let (date, observed) = time.instant()
+        controller.engine.observed = observed
+        return date
     }
 
     /// Picks up the current system time zone (cheap; also covers a missed change notification).
@@ -121,7 +135,7 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     /// Call on `queue`.
     func policy() -> EffectivePolicy {
         dispatchPrecondition(condition: .onQueue(queue))
-        let now = Date()
+        let now = now()
         // Log the agent going silent when it happens, not only at the next minute tick.
         if controller.usageReportsMissing(at: now) && !reportsMissing { report() }
         return controller.policy(at: now)
@@ -133,7 +147,8 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     func tick(reason: String) {
         dispatchPrecondition(condition: .onQueue(queue))
         refreshClock()
-        let now = Date()
+        let now = now()
+        time.save()
         let advanced = controller.tick(at: now)
         if advanced { say("lock state advanced (\(reason))") }
         if controller.pruneUsage(at: now) || advanced {
@@ -147,7 +162,7 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
 
     /// Logs blocks whose activity changed since the last report.
     private func report(reason: String? = nil) {
-        let status = controller.status(at: Date())
+        let status = controller.status(at: now())
         if status.usageReportsMissing && !reportsMissing {
             say("no usage reports from the agent for \(Int(Metering.silenceLimit)) s: allowances count as used up")
         }

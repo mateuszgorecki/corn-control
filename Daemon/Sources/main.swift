@@ -25,8 +25,9 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
            backstop: Bool = true, presets: Bool = false, system: SystemResolver? = nil,
            names: ResolverNames = .production, cooldown: TimeInterval = ResolverCooldown.standard) -> Never {
     let service: DaemonService
+    let time = TrustedTime(store: store)
     do {
-        service = try DaemonService(store: store, clients: clients, presets: presets)
+        service = try DaemonService(store: store, clients: clients, time: time, presets: presets)
     } catch {
         say("can't load the store in \(store.directory.path): \(error)")
         exit(1)
@@ -34,15 +35,15 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
     // The root test mode writes test preference domains no browser reads.
     let resolver = ResolverService(queue: service.queue, store: store.directory, names: names, system: system,
                                    policies: names == .test ? BrowserPolicies.test : BrowserPolicies.production,
-                                   cooldown: cooldown) { service.resolverInputs() }
+                                   cooldown: cooldown, instant: time.instant) { service.resolverInputs() }
     service.resolver = resolver
     let listener = NSXPCListener(machServiceName: endpoint.serviceName)
     listener.delegate = service
     listener.resume()
-    let ticker = Ticker(queue: service.queue) { reason in service.tick(reason: reason) }
+    let ticker = Ticker(queue: service.queue, now: time.now) { reason in service.tick(reason: reason) }
     ticker.start()
     resolver.start()
-    let watch = ProcessWatch(queue: service.queue, backstop: .current(onlyUID: onlyUID)) { service.policy() }
+    let watch = ProcessWatch(queue: service.queue, backstop: .current(onlyUID: onlyUID), now: time.now) { service.policy() }
     if backstop {
         watch.start()
     } else {

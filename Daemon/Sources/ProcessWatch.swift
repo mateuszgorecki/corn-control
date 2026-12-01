@@ -69,13 +69,15 @@ final class ProcessWatch: @unchecked Sendable {
     private let queue: DispatchQueue
     private let interval: TimeInterval
     private let policy: () -> EffectivePolicy
+    private let now: () -> Date
     private var backstop: ProcessBackstop
     private var timer: DispatchSourceTimer?
     private var bundleIDs = BundleIDReader()
 
-    init(queue: DispatchQueue, backstop: ProcessBackstop, interval: TimeInterval = 2,
+    init(queue: DispatchQueue, backstop: ProcessBackstop, interval: TimeInterval = 2, now: @escaping () -> Date,
          policy: @escaping () -> EffectivePolicy) {
         self.queue = queue
+        self.now = now
         self.interval = interval
         self.policy = policy
         self.backstop = backstop
@@ -94,7 +96,7 @@ final class ProcessWatch: @unchecked Sendable {
         let policy = policy()
         // Nothing to list while no blocking block has app rules.
         let processes = policy.hasBlockingAppRules ? ProcessList.all() : []
-        let actions = backstop.step(processes: processes, policy: policy, bundleID: { bundleIDs.bundleID(of: $0) }, at: Date())
+        let actions = backstop.step(processes: processes, policy: policy, bundleID: { bundleIDs.bundleID(of: $0) }, at: now())
         for action in actions {
             let p = action.process
             // The pid read again right before the signal: same process, still blocked, not protected.

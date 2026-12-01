@@ -12,6 +12,11 @@ final class PolicyFeed: @unchecked Sendable {
     private let lock = NSLock()
     /// The daemon's state, the meter and the report in flight; every access holds `lock`.
     private var account = UsageAccount()
+    /// The daemon's trusted time, read from a status reply; every access holds `lock`. The agent decides
+    /// with it, so setting the system clock doesn't change what the agent blocks or reports.
+    private var anchor: TimeAnchor?
+    /// Read the anchor again at the next use (a report was refused); the old one stays in use until then.
+    private var anchorDoubted = false
     private var reachable: Bool?
     private var reportsFailing = false
     private var timers: [DispatchSourceTimer] = []
@@ -28,6 +33,15 @@ final class PolicyFeed: @unchecked Sendable {
     }
 
     func start() { timers.forEach { $0.resume() } }
+
+    /// The daemon's trusted time now; the system clock until the daemon first answers.
+    func now() -> Date {
+        let monotonic = Self.monotonic()
+        return lock.withLock { anchor?.now(monotonic: monotonic) } ?? Date()
+    }
+
+    /// Seconds of a clock that keeps running through sleep and ignores the date.
+    static func monotonic() -> TimeInterval { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9 }
 
     /// The policy at `date` from the last known daemon state plus unreported use, with the configuration it
     /// was worked out from (`EffectivePolicy.configuration`); `nil` before the first answer.
@@ -49,6 +63,8 @@ final class PolicyFeed: @unchecked Sendable {
 
     private func fetch() {
         do {
+            // Before the first state, so the first policy already runs on the daemon's time.
+            try refreshAnchor()
             guard case let .snapshot(s) = try client.send(.snapshot) else { throw UnexpectedReply() }
             logIfChanged(lock.withLock { account.update(s) }, s)
             if reachable != true { AgentLog.say("connected to \(client.endpoint.serviceName)") }
@@ -59,13 +75,36 @@ final class PolicyFeed: @unchecked Sendable {
         }
     }
 
-    /// Sends the counted use; on failure it goes back to the meter for the next report.
+    /// Reads the daemon's time again when the anchor is missing or stale (30 s of monotonic time, so the
+    /// first use after a wake always reads it).
+    private func refreshAnchor() throws {
+        let stale = lock.withLock { anchorDoubted || (anchor?.isStale(monotonic: Self.monotonic()) ?? true) }
+        guard stale else { return }
+        guard case let .status(report) = try client.send(.status) else { throw UnexpectedReply() }
+        let next = TimeAnchor(time: report.at, monotonic: Self.monotonic())
+        lock.withLock {
+            anchor = next
+            anchorDoubted = false
+        }
+    }
+
+    /// Sends the counted use; on failure, a refusal included, it goes back to the meter for the next report.
+    /// The report is stamped with a fresh anchor, so one taken before a sleep can't make it look early or late.
     private func report() {
+        do { try refreshAnchor() } catch {
+            if !reportsFailing { AgentLog.say("can't read the daemon's time, keeping the use for the next report: \(error)") }
+            reportsFailing = true
+            return
+        }
         let seconds = lock.withLock { account.takeReport() }
         do {
-            guard case let .snapshot(s) = try client.send(.reportUsage(UsageReport(seconds: seconds, at: Date()))) else {
-                throw UnexpectedReply()
+            let reply = try client.send(.reportUsage(UsageReport(seconds: seconds, at: now())))
+            if case let .failed(why) = reply {
+                // Not recorded: read the daemon's time again before the next try.
+                lock.withLock { anchorDoubted = true }
+                throw Refused(description: why)
             }
+            guard case let .snapshot(s) = reply else { throw UnexpectedReply() }
             // One mutation under the lock: no tick sees the seconds gone from `inFlight` but not yet in the ledger.
             logIfChanged(lock.withLock { account.acknowledge(s) }, s)
             if reportsFailing { AgentLog.say("usage reports reach the daemon again") }
@@ -81,7 +120,11 @@ final class PolicyFeed: @unchecked Sendable {
         if changed { AgentLog.say("policy source updated: \(s.configuration.blocks.count) blocks") }
     }
 
+    struct Refused: Error, CustomStringConvertible {
+        var description: String
+    }
+
     struct UnexpectedReply: Error, CustomStringConvertible {
-        var description: String { "unexpected reply to a snapshot request" }
+        var description: String { "unexpected reply from the daemon" }
     }
 }
