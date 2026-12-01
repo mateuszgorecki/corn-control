@@ -40,10 +40,11 @@ public struct DaemonController: Sendable {
     public mutating func tick(at now: Date) -> Bool {
         let before = state.locks
         var locks: [UUID: LockState] = [:]
-        for block in state.configuration.blocks {
-            var s = state.lockState(block.id)
-            engine.tick(block, state: &s, at: now)
-            if s != LockState() { locks[block.id] = s }
+        let items: [any Lockable] = state.configuration.blocks + state.configuration.filters
+        for item in items {
+            var s = state.lockState(item.id)
+            engine.tick(item, state: &s, at: now)
+            if s != LockState() { locks[item.id] = s }
         }
         state.locks = locks
         return locks != before
@@ -81,10 +82,14 @@ public struct DaemonController: Sendable {
             }
             return BlockStatus(id: b.id, name: b.name, activity: activity, lock: lockStatus(b, at: now))
         }
-        return StatusReport(at: now, blocks: blocks, usageReportsMissing: usageReportsMissing(at: now))
+        let filters = state.configuration.filters.map {
+            FilterStatus(id: $0.id, name: $0.name, enabled: $0.enabled, lock: lockStatus($0, at: now))
+        }
+        return StatusReport(at: now, blocks: blocks, usageReportsMissing: usageReportsMissing(at: now), filters: filters)
     }
 
-    func lockStatus(_ b: Block, at now: Date) -> BlockStatus.LockStatus {
+    func lockStatus(_ b: some Lockable, at now: Date) -> BlockStatus.LockStatus {
+        if b.alwaysLocked { return .permanent }
         if b.lock == .none && b.lockWindow == nil { return .none }
         let s = state.lockState(b.id)
         if !engine.isLocked(b, state: s, at: now) { return .unlocked(until: s.unlockedUntil) }
@@ -168,6 +173,24 @@ public struct DaemonController: Sendable {
         case let .reportUsage(report):
             record(report, at: now)
             return .snapshot(redactedState)
+        case let .saveFilter(filter):
+            return save(filter, at: now)
+        case let .deleteFilter(ref):
+            return deleteFilter(ref, at: now)
+        case let .setFilterEnabled(ref, enabled):
+            return editFilter(ref, at: now) { f in
+                if f.enabled == enabled { return "\(f.name) is already \(enabled ? "on" : "off")" }
+                f.enabled = enabled
+                return "switched \(f.name) \(enabled ? "on" : "off")"
+            }
+        case let .unlockFilter(ref, text):
+            switch findFilter(ref) {
+            case let .found(i): return unlock(state.configuration.filters[i], text: text, at: now, rng: &rng)
+            case let .failed(reply): return reply
+            }
+        case .refreshFilters:
+            let on = state.configuration.filters.filter(\.enabled).count
+            return .done("refreshing the lists of \(on) filter\(on == 1 ? "" : "s") that are on")
         }
     }
 
@@ -218,12 +241,15 @@ public struct DaemonController: Sendable {
     }
 
     mutating func unlock<R: RandomNumberGenerator>(_ ref: String, text: String?, at now: Date, rng: inout R) -> DaemonReply {
-        let i: Int
         switch find(ref) {
-        case let .found(index): i = index
+        case let .found(i): return unlock(state.configuration.blocks[i], text: text, at: now, rng: &rng)
         case let .failed(reply): return reply
         }
-        let block = state.configuration.blocks[i]
+    }
+
+    /// Starts an unlock of a block or filter, or answers its random-text challenge.
+    mutating func unlock<R: RandomNumberGenerator>(_ block: some Lockable, text: String?, at now: Date, rng: inout R) -> DaemonReply {
+        if block.alwaysLocked { return .refused("\(block.name) stays locked and can't be unlocked") }
         if block.lock == .none && block.lockWindow == nil { return .done("\(block.name) has no lock") }
         var s = state.lockState(block.id)
         defer { state.locks[block.id] = s == LockState() ? nil : s }
@@ -251,6 +277,7 @@ public struct DaemonController: Sendable {
             case .lockWindow: return .refused("\(block.name) can't be unlocked at this time (lock window)")
             case .noChallenge: return .failed("no challenge pending for \(block.name); ask to unlock it first")
             case .wrongText: return .refused("wrong text for \(block.name)")
+            case .permanent: return .refused("\(block.name) stays locked and can't be unlocked")
             }
         }
     }
@@ -301,7 +328,10 @@ public struct DaemonController: Sendable {
     }
 
     /// Replaces the configuration if no locked block gets looser or disappears.
+    /// A configuration without filters keeps the current ones.
     mutating func importConfiguration(_ new: Configuration, at now: Date) -> DaemonReply {
+        var new = new
+        if new.filters.isEmpty { new.filters = state.configuration.filters }
         if let problem = new.problems.first { return .failed("the imported configuration is invalid: \(problem)") }
         var blocked: [String] = []
         for old in state.configuration.blocks {
@@ -311,8 +341,15 @@ public struct DaemonController: Sendable {
             } ?? engine.authorizeDeletion(of: old, state: lock, at: now)
             if decision == .needsUnlock { blocked.append(old.name) }
         }
+        for old in state.configuration.filters {
+            let lock = state.lockState(old.id)
+            let decision = new.filters.first(where: { $0.id == old.id }).map {
+                engine.authorize(from: old, to: $0, state: lock, at: now)
+            } ?? engine.authorizeDeletion(of: old, state: lock, at: now)
+            if decision == .needsUnlock { blocked.append(old.name) }
+        }
         guard blocked.isEmpty else {
-            return .refused("the import loosens locked blocks: \(blocked.joined(separator: ", ")); unlock them first")
+            return .refused("the import loosens locked blocks or filters: \(blocked.joined(separator: ", ")); unlock them first")
         }
         if let problem = install(new, at: now) { return .failed(problem) }
         return .done("imported \(new.blocks.count) block\(new.blocks.count == 1 ? "" : "s")")
@@ -324,9 +361,11 @@ public struct DaemonController: Sendable {
     /// to period keys the edit changed, so an edit never resets it.
     mutating func install(_ new: Configuration, at now: Date) -> String? {
         if let problem = new.problems.first { return problem }
-        let oldLocks = Dictionary(state.configuration.blocks.map { ($0.id, $0.lock) }, uniquingKeysWith: { a, _ in a })
+        let oldItems: [any Lockable] = state.configuration.blocks + state.configuration.filters
+        let newItems: [any Lockable] = new.blocks + new.filters
+        let oldLocks = Dictionary(oldItems.map { ($0.id, $0.lock) }, uniquingKeysWith: { a, _ in a })
         var locks: [UUID: LockState] = [:]
-        for b in new.blocks {
+        for b in newItems {
             guard var s = state.locks[b.id] else { continue }
             if oldLocks[b.id] != b.lock {
                 s.challenge = nil
@@ -338,6 +377,82 @@ public struct DaemonController: Sendable {
         state.configuration = new
         state.locks = locks
         return nil
+    }
+
+    // MARK: - Filters
+
+    /// Finds a filter by UUID or case-insensitive name.
+    func findFilter(_ ref: String) -> Lookup {
+        let filters = state.configuration.filters
+        if let id = UUID(uuidString: ref), let i = filters.firstIndex(where: { $0.id == id }) { return .found(i) }
+        let hits = filters.indices.filter { filters[$0].name.caseInsensitiveCompare(ref) == .orderedSame }
+        switch hits.count {
+        case 1: return .found(hits[0])
+        case 0: return .failed(.failed("no filter named \(ref)"))
+        default: return .failed(.failed("more than one filter is named \(ref); use its ID"))
+        }
+    }
+
+    /// Applies `change` to one filter if the lock rules allow it; `change` returns the message.
+    mutating func editFilter(_ ref: String, at now: Date, _ change: (inout Filter) -> String) -> DaemonReply {
+        let i: Int
+        switch findFilter(ref) {
+        case let .found(index): i = index
+        case let .failed(reply): return reply
+        }
+        let old = state.configuration.filters[i]
+        var new = old
+        let message = change(&new)
+        if new == old { return .done(message) }
+        if engine.authorize(from: old, to: new, state: state.lockState(old.id), at: now) == .needsUnlock {
+            return .refused(Self.lockedMessage(old))
+        }
+        var configuration = state.configuration
+        configuration.filters[i] = new
+        if let problem = install(configuration, at: now) { return .failed(problem) }
+        return .done(message)
+    }
+
+    static func lockedMessage(_ f: Filter) -> String {
+        f.alwaysLocked ? "\(f.name) stays locked; this change loosens it"
+            : "\(f.name) is locked and this change loosens it; unlock it first"
+    }
+
+    /// Creates `filter`, or replaces the filter with its ID if the lock rules allow the edit.
+    mutating func save(_ filter: Filter, at now: Date) -> DaemonReply {
+        var filter = filter
+        filter.name = filter.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        var configuration = state.configuration
+        let existing = configuration.filters.firstIndex(where: { $0.id == filter.id })
+        if let i = existing { configuration.filters[i] = filter } else { configuration.filters.append(filter) }
+        if let problem = configuration.problems.first { return .failed(problem) }
+        if let i = existing {
+            let old = state.configuration.filters[i]
+            if old == filter { return .done("\(filter.name) is unchanged") }
+            if engine.authorize(from: old, to: filter, state: state.lockState(old.id), at: now) == .needsUnlock {
+                return .refused(Self.lockedMessage(old))
+            }
+        }
+        if let problem = install(configuration, at: now) { return .failed(problem) }
+        return .done("saved filter \(filter.name)")
+    }
+
+    /// Deletes a filter if it isn't locked.
+    mutating func deleteFilter(_ ref: String, at now: Date) -> DaemonReply {
+        let i: Int
+        switch findFilter(ref) {
+        case let .found(index): i = index
+        case let .failed(reply): return reply
+        }
+        let old = state.configuration.filters[i]
+        if engine.authorizeDeletion(of: old, state: state.lockState(old.id), at: now) == .needsUnlock {
+            return .refused(old.alwaysLocked ? "\(old.name) stays locked and can't be deleted"
+                : "\(old.name) is locked; unlock it before deleting it")
+        }
+        var configuration = state.configuration
+        configuration.filters.remove(at: i)
+        if let problem = install(configuration, at: now) { return .failed(problem) }
+        return .done("deleted filter \(old.name)")
     }
 
     static func time(_ date: Date?) -> String {

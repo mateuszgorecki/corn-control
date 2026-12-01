@@ -18,6 +18,15 @@ public enum DaemonRequest: Codable, Hashable, Sendable {
     case deleteBlock(String)
     /// The agent's usage since its last report (also its heartbeat); answered with a snapshot.
     case reportUsage(UsageReport)
+    /// Creates a filter, or replaces the filter with the same ID through the lock rules.
+    case saveFilter(Filter)
+    /// Deletes a filter; deleting a locked filter needs an unlock.
+    case deleteFilter(String)
+    /// Switches a filter on (always allowed) or off (needs an unlock if it is locked).
+    case setFilterEnabled(filter: String, enabled: Bool)
+    case unlockFilter(filter: String, text: String?)
+    /// Fetches the lists of every filter that is on now, instead of at their next refresh.
+    case refreshFilters
 }
 
 /// The daemon's answer.
@@ -39,11 +48,13 @@ public struct StatusReport: Codable, Hashable, Sendable {
     public var blocks: [BlockStatus]
     /// The agent sent no usage report for `Metering.silenceLimit`, so every allowance counts as used up.
     public var usageReportsMissing: Bool
+    public var filters: [FilterStatus]
 
-    public init(at: Date, blocks: [BlockStatus], usageReportsMissing: Bool = false) {
+    public init(at: Date, blocks: [BlockStatus], usageReportsMissing: Bool = false, filters: [FilterStatus] = []) {
         self.at = at
         self.blocks = blocks
         self.usageReportsMissing = usageReportsMissing
+        self.filters = filters
     }
 
     /// The least allowance left among the active blocks counting one, `nil` when none counts.
@@ -73,6 +84,8 @@ public struct BlockStatus: Codable, Hashable, Sendable {
         case waiting(until: Date)
         /// A random-text challenge is waiting for an answer.
         case challenge
+        /// Can never be unlocked (the Protection filter).
+        case permanent
     }
 
     public var id: UUID
@@ -92,6 +105,21 @@ public struct BlockStatus: Codable, Hashable, Sendable {
         case .blocking, .metering, .allowanceUsedUp: true
         case .disabled, .inactive: false
         }
+    }
+}
+
+/// One filter's switch and lock.
+public struct FilterStatus: Codable, Hashable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var enabled: Bool
+    public var lock: BlockStatus.LockStatus
+
+    public init(id: UUID, name: String, enabled: Bool, lock: BlockStatus.LockStatus) {
+        self.id = id
+        self.name = name
+        self.enabled = enabled
+        self.lock = lock
     }
 }
 

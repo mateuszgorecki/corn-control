@@ -9,6 +9,16 @@ extension Configuration {
         for b in blocks where !seen.insert(b.id).inserted {
             problems.append("block ID \(b.id.uuidString) is used more than once")
         }
+        // Blocks and filters share the lock state, keyed by ID.
+        for f in filters where !seen.insert(f.id).inserted {
+            problems.append("filter ID \(f.id.uuidString) is used more than once")
+        }
+        var names = Set<String>()
+        for f in filters where !names.insert(f.name.lowercased()).inserted {
+            problems.append("more than one filter is named \(f.name)")
+        }
+        problems += filters.compactMap(\.problem)
+        if filters.filter({ $0.resolver != nil }).count > 1 { problems.append("only one filter can hold resolver settings") }
         for b in blocks {
             if !b.segments.allSatisfy(\.isInWeek) {
                 problems.append("\(b.name) has a segment outside the week")

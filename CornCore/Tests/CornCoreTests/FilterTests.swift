@@ -1,0 +1,337 @@
+import Foundation
+import Testing
+@testable import CornCore
+
+@Suite struct ListParserTests {
+    @Test func hostsKeepsBlockingAddressesOnly() {
+        let text = """
+            # comment
+            127.0.0.1 localhost
+            ::1 localhost
+            0.0.0.0 0.0.0.0
+            0.0.0.0 ads.example   # trailing comment
+            127.0.0.1\ttracker.example  pixel.example
+            192.168.1.1 router.example
+            0.0.0.0 ADS.example
+            0.0.0.0 broadcasthost
+            fe80::1%lo0 localhost
+            """
+        #expect(ListParser.parse(text, format: .hosts) == ["ads.example", "tracker.example", "pixel.example"])
+    }
+
+    @Test func domainsNormalizeWildcardsAndInternationalNames() {
+        let text = """
+            # Title: synthetic list
+            one.example
+            *.two.example
+            Bücher.example.
+            münchen.example
+            single
+            bad_.exa mple
+            one.example
+            0.0.0.0 three.example
+            -dash.example
+            *.example
+            """
+        #expect(ListParser.parse(text, format: .domains)
+            == ["one.example", "two.example", "xn--bcher-kva.example", "xn--mnchen-3ya.example", "three.example"])
+    }
+
+    @Test func adguardKeepsWholeDomainRulesOnly() {
+        let text = """
+            [Adblock Plus]
+            ! Title: synthetic
+            ||ads.example^
+            ||imp.example^$important
+            ||third.example^$third-party
+            @@||allowed.example^
+            ||path.example/banner^
+            example.org##.ad
+            /regex/
+            ||wild*.example^
+            ||end.example^|
+            ||ads.example^
+            """
+        #expect(ListParser.parse(text, format: .adguard) == ["ads.example", "imp.example", "wild*.example", "end.example"])
+    }
+
+    @Test func domainNames() {
+        #expect(DomainName.normalize("Bücher.de") == "xn--bcher-kva.de")
+        #expect(DomainName.normalize("*.reddit.com") == "reddit.com")
+        #expect(DomainName.normalize("com") == nil)
+        #expect(DomainName.normalize("a..b") == nil)
+        #expect(DomainName.normalize("ads.*") == nil)
+        #expect(DomainName.normalize(String(repeating: "a", count: 64) + ".example") == nil)
+        #expect(Punycode.encode("bücher") == "bcher-kva")
+        #expect(Punycode.encode("例え") == "r8jz45g")
+    }
+}
+
+@Suite struct ResolverFilesTests {
+    let listA = ListSource(url: "http://127.0.0.1/a.txt", format: .domains)
+    let listB = ListSource(url: "http://127.0.0.1/b.txt", format: .hosts)
+
+    func lines(_ text: String) -> [String] {
+        text.split(separator: "\n").map(String.init).filter { !$0.hasPrefix("#") }
+    }
+
+    @Test func blockedNamesComeFromFiltersThatAreOn() {
+        let on = Filter(name: "On", sources: [listA], extraDomains: ["Extra.example"])
+        let off = Filter(name: "Off", enabled: false, sources: [listB])
+        let lists = [listA: ["a.example", "b.example"], listB: ["off.example"]]
+        let files = ResolverFiles.render(filters: [on, off], lists: { lists[$0] }, blockDomains: ["reddit.com", "Bücher.de"])
+        #expect(lines(files.blockedNames) == ["a.example", "b.example", "extra.example"])
+        #expect(lines(files.blockDomains) == ["reddit.com", "xn--bcher-kva.de"])
+        #expect(lines(files.allowedNames).isEmpty)
+        #expect(files.blockedNames.hasPrefix("# Managed by corn-controld"))
+    }
+
+    @Test func allowlistStaysInsideItsFilter() {
+        let lists = [listA: ["example.com", "ads.example.net", "x.ads.example.net"], listB: ["other.example"]]
+        // `sub.example.com` sits under a list entry: only the global allowlist can let it through.
+        let f = Filter(name: "Ads", sources: [listA], allowlist: ["ads.example.net", "sub.example.com", "free.example.com"])
+        let files = ResolverFiles.render(filters: [f], lists: { lists[$0] }, blockDomains: [])
+        #expect(lines(files.blockedNames) == ["example.com"])
+        #expect(lines(files.allowedNames) == ["free.example.com", "sub.example.com"])
+
+        // Another filter blocking a parent, a child or the name itself, or a block domain, keeps it out.
+        let g = Filter(name: "Adult", sources: [listB], extraDomains: ["deep.sub.example.com"])
+        let both = ResolverFiles.render(filters: [f, g], lists: { lists[$0] }, blockDomains: ["free.example.com"])
+        #expect(lines(both.allowedNames).isEmpty)
+        #expect(lines(both.blockedNames) == ["deep.sub.example.com", "example.com", "other.example"])
+        let wild = Filter(name: "Wild", extraDomains: ["s*.example.com"])
+        #expect(lines(ResolverFiles.render(filters: [f, wild], lists: { lists[$0] }, blockDomains: []).allowedNames).isEmpty)
+    }
+
+    @Test func safeSearchFollowsProtection() {
+        var p = Filter.protection
+        p.sources = []
+        #expect(ResolverFiles.render(filters: [p], lists: { _ in nil }, blockDomains: []).cloakingRules
+            .contains("forcesafesearch.google.com"))
+        p.enabled = false
+        #expect(lines(ResolverFiles.render(filters: [p], lists: { _ in nil }, blockDomains: []).cloakingRules).isEmpty)
+    }
+
+    @Test func blockDomainsAreThePureDomainsOfBlockingBlocks() {
+        let config = Configuration(blocks: [
+            Block(name: "Social", web: ["reddit.com", "x.com/home", "news.example"], exceptions: ["news.example/ok"]),
+            Block(name: "Off", enabled: false, web: ["off.example"]),
+            Block(name: "Allowance", web: ["video.example"], continuousBreak: .allowance(minutes: 10, reset: .day)),
+        ])
+        let now = local(2026, 12, 1, 18, 0)
+        let counting = EffectivePolicy(configuration: config, at: now, clock: warsaw)
+        let files = ResolverFiles.render(filters: [], lists: { _ in nil }, blockDomains: counting.dnsDomains)
+        #expect(lines(files.blockDomains) == ["reddit.com"])
+        // With the agent silent, allowances count as used up and their domains go to DNS too.
+        let silent = EffectivePolicy(configuration: config, at: now, allowancesSuspended: true, clock: warsaw)
+        #expect(silent.dnsDomains == ["reddit.com", "video.example"])
+    }
+
+    @Test func writerReplacesFilesAtomicallyAndOnlyWhenChanged() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-control-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let writer = ResolverWriter(directory: dir.appendingPathComponent("resolver"))
+        var files = ResolverFiles.render(filters: [Filter(name: "F", extraDomains: ["a.example"])], lists: { _ in nil }, blockDomains: [])
+        #expect(try writer.write(files).count == 4)
+        #expect(try writer.write(files).isEmpty)
+        files = ResolverFiles.render(filters: [Filter(name: "F", extraDomains: ["a.example"])], lists: { _ in nil }, blockDomains: ["b.example"])
+        #expect(try writer.write(files) == [ResolverFiles.blockDomainsFile])
+        let url = writer.directory.appendingPathComponent(ResolverFiles.blockDomainsFile)
+        #expect(try String(contentsOf: url, encoding: .utf8).hasSuffix("b.example\n"))
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        #expect((attrs[.posixPermissions] as? Int) == 0o644)
+        // No temporary file is left behind.
+        #expect(try FileManager.default.contentsOfDirectory(atPath: writer.directory.path).sorted()
+            == ["allowed-names.txt", "block-domains.txt", "blocked-names.txt", "cloaking-rules.txt"])
+    }
+
+    @Test func atomicWriteFailureLeavesTheOldFile() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-control-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("blocked-names.txt")
+        try AtomicFile.write(Data("old\n".utf8), to: url, mode: 0o644)
+        // The target path is a non-empty directory: the rename fails and the temporary file goes away.
+        let blocker = dir.appendingPathComponent("dir")
+        try FileManager.default.createDirectory(at: blocker.appendingPathComponent("x"), withIntermediateDirectories: true)
+        #expect(throws: AtomicFileError.self) { try AtomicFile.write(Data("new\n".utf8), to: blocker, mode: 0o644) }
+        #expect(try String(contentsOf: url, encoding: .utf8) == "old\n")
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent(".dir.tmp").path))
+    }
+}
+
+@Suite struct ListCacheTests {
+    let source = ListSource(url: "http://127.0.0.1/list.txt", format: .domains)
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func body(_ names: [String]) -> ListFetch {
+        .body(Data(names.joined(separator: "\n").utf8), etag: "\"v1\"", lastModified: "Tue, 01 Dec 2026 10:00:00 GMT")
+    }
+
+    @Test func keepsTheLastGoodCopy() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-control-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var cache = ListCache(directory: dir)
+        #expect(cache.isDue(source, at: t0))
+        #expect(cache.entries(source) == nil)
+
+        let names = (1...10).map { "d\($0).example" }
+        #expect(try cache.apply(body(names), for: source, at: t0) == .updated(names))
+        #expect(cache.records[source]?.etag == "\"v1\"")
+        #expect(!cache.isDue(source, at: t0.addingTimeInterval(3600)))
+
+        let failures: [ListFetch] = [
+            .failed("HTTP 500"),
+            .body(Data("<html>not a list</html>".utf8), etag: nil, lastModified: nil),
+            body(["d1.example", "d2.example"]),  // under half: truncated
+        ]
+        for (i, f) in failures.enumerated() {
+            guard case .kept = try cache.apply(f, for: source, at: t0.addingTimeInterval(TimeInterval(i))) else {
+                Issue.record("failure \(i) replaced the good copy"); continue
+            }
+            #expect(cache.entries(source) == names)
+        }
+        #expect(cache.records[source]?.error != nil)
+        // A failed attempt waits for the retry interval, then the source is due again.
+        #expect(!cache.isDue(source, at: t0.addingTimeInterval(60)))
+
+        // A new process reads the same last good copy back.
+        var reloaded = ListCache(directory: dir)
+        reloaded.load()
+        #expect(reloaded.entries(source) == names)
+        #expect(reloaded.records[source]?.entries == 10)
+
+        #expect(try reloaded.apply(.notModified, for: source, at: t0.addingTimeInterval(86_400)) == .unchanged)
+        #expect(reloaded.records[source]?.error == nil)
+        #expect(reloaded.records[source]?.fetchedAt == t0.addingTimeInterval(86_400))
+        #expect(reloaded.isDue(source, at: t0.addingTimeInterval(2 * 86_400)))
+    }
+
+    @Test func notModifiedWithoutACopyIsAFailure() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-control-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var cache = ListCache(directory: dir)
+        guard case .kept = try cache.apply(.notModified, for: source, at: t0) else { Issue.record("304 without a copy"); return }
+        #expect(cache.entries(source) == nil)
+    }
+}
+
+@Suite struct FilterLockTests {
+    let t0 = local(2026, 12, 1, 18, 0)
+    let list = ListSource(url: "https://lists.example/a.txt", format: .domains)
+
+    @Test func tighteningAndLoosening() {
+        let old = Filter(name: "Ads", sources: [list], allowlist: ["ok.example"], extraDomains: ["more.example"], lock: .delay(minutes: 5))
+        func tightens(_ change: (inout Filter) -> Void) -> Bool {
+            var new = old
+            change(&new)
+            return ChangeClassifier.isTightening(from: old, to: new)
+        }
+        #expect(tightens { $0.extraDomains.append("new.example") })
+        #expect(tightens { $0.allowlist = [] })
+        #expect(tightens { $0.sources.append(ListSource(url: "https://lists.example/b.txt", format: .hosts)) })
+        #expect(tightens { $0.lock = .delay(minutes: 10) })
+        #expect(tightens { $0.name = "Renamed" })
+        #expect(!tightens { $0.enabled = false })
+        #expect(!tightens { $0.allowlist.append("free.example") })
+        #expect(!tightens { $0.extraDomains = [] })
+        #expect(!tightens { $0.sources = [] })
+        #expect(!tightens { $0.sources[0].format = .hosts })
+        #expect(!tightens { $0.lock = .none })
+        var off = old
+        off.enabled = false
+        #expect(ChangeClassifier.isTightening(from: off, to: old))
+    }
+
+    func controller(_ filters: [Filter]) -> DaemonController {
+        DaemonController(state: DaemonState(configuration: Configuration(filters: filters)),
+                         engine: LockEngine(clock: warsaw, unlockedDuration: 15 * 60), lastUsageReport: t0)
+    }
+
+    @Test func lockedFilterThroughRequests() {
+        let f = Filter(name: "Adult", enabled: false, sources: [list], lock: .delay(minutes: 30))
+        var c = controller([f])
+        #expect(c.handle(.setFilterEnabled(filter: "adult", enabled: true), at: t0) == .done("switched Adult on"))
+        guard case .refused = c.handle(.setFilterEnabled(filter: "Adult", enabled: false), at: t0) else {
+            Issue.record("switching off a locked filter"); return
+        }
+        var allow = c.state.configuration.filters[0]
+        allow.allowlist = ["ok.example"]
+        guard case .refused = c.handle(.saveFilter(allow), at: t0) else { Issue.record("allowlisting a locked filter"); return }
+        var extra = c.state.configuration.filters[0]
+        extra.extraDomains = ["more.example"]
+        #expect(c.handle(.saveFilter(extra), at: t0) == .done("saved filter Adult"))
+        guard case .refused = c.handle(.deleteFilter("Adult"), at: t0) else { Issue.record("deleting a locked filter"); return }
+
+        guard case .done = c.handle(.unlockFilter(filter: "Adult", text: nil), at: t0) else { Issue.record("unlock"); return }
+        #expect(c.status(at: t0).filters[0].lock == .waiting(until: t0.addingTimeInterval(30 * 60)))
+        // The minute tick keeps the filter's pending unlock and ends it after the delay.
+        c.tick(at: t0.addingTimeInterval(60))
+        #expect(c.state.lockState(f.id).unlockRequestedAt == t0)
+        let after = t0.addingTimeInterval(30 * 60)
+        #expect(c.handle(.setFilterEnabled(filter: "Adult", enabled: false), at: after) == .done("switched Adult off"))
+        #expect(c.handle(.setFilterEnabled(filter: "Nope", enabled: false), at: after) == .failed("no filter named Nope"))
+    }
+
+    @Test func protectionStaysLocked() {
+        var c = controller([Filter.protection])
+        #expect(c.handle(.unlockFilter(filter: "Protection", text: nil), at: t0)
+            == .refused("Protection stays locked and can't be unlocked"))
+        guard case .refused = c.handle(.setFilterEnabled(filter: "Protection", enabled: false), at: t0) else {
+            Issue.record("switching off Protection"); return
+        }
+        guard case .refused = c.handle(.deleteFilter("Protection"), at: t0) else { Issue.record("deleting Protection"); return }
+        var safe = c.state.configuration.filters[0]
+        safe.resolver?.safeSearch = false
+        guard case .refused = c.handle(.saveFilter(safe), at: t0) else { Issue.record("SafeSearch off"); return }
+        var more = c.state.configuration.filters[0]
+        more.extraDomains.append("bypass.example")
+        #expect(c.handle(.saveFilter(more), at: t0) == .done("saved filter Protection"))
+        #expect(c.status(at: t0).filters[0].lock == .permanent)
+        var second = Filter.protection
+        second.id = UUID()
+        second.name = "Second"
+        #expect(c.handle(.saveFilter(second), at: t0) == .failed("only one filter can hold resolver settings"))
+    }
+
+    @Test func importKeepsFiltersOrSendsThemThroughTheLocks() {
+        let locked = Filter(name: "Adult", sources: [list], lock: .delay(minutes: 30))
+        var c = controller([locked])
+        let blocks = Configuration(blocks: [Block(name: "Social", web: ["reddit.com"])])
+        #expect(c.handle(.importConfiguration(blocks), at: t0) == .done("imported 1 block"))
+        #expect(c.state.configuration.filters == [locked])
+
+        var off = locked
+        off.enabled = false
+        guard case .refused = c.handle(.importConfiguration(Configuration(blocks: blocks.blocks, filters: [off])), at: t0) else {
+            Issue.record("import switching off a locked filter"); return
+        }
+        let other = Filter(name: "Other", extraDomains: ["x.example"])
+        guard case .refused = c.handle(.importConfiguration(Configuration(filters: [other])), at: t0) else {
+            Issue.record("import dropping a locked filter"); return
+        }
+        #expect(c.handle(.importConfiguration(Configuration(filters: [locked, other])), at: t0) == .done("imported 0 blocks"))
+        #expect(c.state.configuration.filters.map(\.name) == ["Adult", "Other"])
+    }
+
+    @Test func filtersAreValidatedAndDecodedWithDefaults() throws {
+        var c = controller([])
+        #expect(c.handle(.saveFilter(Filter(name: "Bad", sources: [ListSource(url: "file:///etc/hosts", format: .hosts)])), at: t0)
+            == .failed("Bad: “file:///etc/hosts” is not an http(s) address"))
+        #expect(c.handle(.saveFilter(Filter(name: "Bad", extraDomains: ["com"])), at: t0) == .failed("Bad: “com” is not a domain"))
+        let block = Block(name: "B")
+        #expect(Configuration(blocks: [block], filters: [Filter(id: block.id, name: "F")]).problems
+            == ["filter ID \(block.id.uuidString) is used more than once"])
+
+        let json = """
+            {"version": 1, "blocks": [], "filters": [{"id": "F17E0000-0000-4000-8000-0000000000AA", "name": "Fixture",
+             "sources": [{"url": "http://127.0.0.1:8000/hosts.txt", "format": "hosts"}]}]}
+            """
+        let config = try JSONDecoder().decode(Configuration.self, from: Data(json.utf8))
+        #expect(config.filters[0].enabled && config.filters[0].lock == .none && config.filters[0].allowlist.isEmpty)
+        let old = try JSONDecoder().decode(Configuration.self, from: Data(#"{"version": 1, "blocks": []}"#.utf8))
+        #expect(old.filters.isEmpty)
+        #expect(Filter.presets.map(\.name) == ["Adult", "Ads & trackers", "Malware", "Protection"])
+        #expect(Configuration(filters: Filter.presets).problems.isEmpty)
+    }
+}
