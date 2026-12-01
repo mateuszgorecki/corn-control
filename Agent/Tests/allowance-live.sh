@@ -42,7 +42,8 @@ done
 work="$(mktemp -d -t corn-control-allowance)"
 store="$work/store"
 pid=""
-# Text identifying the tab the check opened and hasn't closed yet; empty when no test tab is open.
+# The fragment unique to this run that the test tab carries; `owned` is it while that tab is open.
+mark="cornlive$$x$RANDOM"
 owned=""
 site="https://example.com/"
 blocked_site="blocked.html?url=https%3A%2F%2Fexample.com"
@@ -51,8 +52,7 @@ cleanup() {
   pkill -f "$agent/Contents/MacOS/CornControlAgent" 2>/dev/null || true
   if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   if [[ -n "$owned" && -x "$work/browser-front" ]]; then
-    if "$work/browser-front" com.apple.Safari close-if "$owned" >/dev/null; then echo "cleanup: closed the test tab" >&2
-    else echo "cleanup: Safari's front tab is not the test tab, left it" >&2; fi
+    echo "cleanup: Safari: $("$work/browser-front" com.apple.Safari close-marked "$owned") of this run" >&2
   fi
   pkill -x Calculator 2>/dev/null || true
   if [[ -n "${AGENT_LOG:-}" ]]; then cat "$store/agent-before-restart.log" "$store/agent.log" >"$AGENT_LOG" 2>/dev/null || true; fi
@@ -93,8 +93,8 @@ grep -q "Calculator: allowance, 1 min left" <<<"$out" || fail "Calculator should
 
 # 1. The site: usable for a while, then the block page.
 start=$(date +%s)
-owned="example.com"
-open -a Safari "$site"
+owned="$mark"
+open -a Safari "$site#$mark"
 sleep 25
 u="$(front url)"
 [[ "$u" == "$site"* ]] || fail "Safari shows '$u' 25 s into a 1-minute allowance, not $site"
@@ -113,7 +113,7 @@ echo "site: the block page appeared ${took} s after the site was opened"
 # The daemon has the agent's last seconds after its next report (every 5 s).
 for _ in $(seq 20); do ctl status >"$work/status"; grep -q "Example site: blocking, allowance used up" "$work/status" && break; sleep 0.5; done
 grep -q "Example site: blocking, allowance used up" "$work/status" || fail "status: $(cat "$work/status")"
-front close-if "$blocked_site" >/dev/null || fail "could not close the block page tab"
+front close-if "$mark" >/dev/null || fail "could not close the block page tab"
 owned=""
 
 # 2. The app: open while the allowance lasts, closed once it is used up.

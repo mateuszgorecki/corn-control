@@ -10,6 +10,10 @@
 //   browser-front BUNDLE close-marked TEXT  selects each tab of the focused window in turn and closes
 //                                        those whose URL or address bar contains TEXT, wherever they
 //                                        are; then selects the tab that was selected before again
+//   browser-front BUNDLE close-front     ⌘W to the browser, whatever its front tab shows (the caller
+//                                        has made sure it is its own tab); waits like close-if
+//   browser-front BUNDLE new-tab         ⌘T to the browser (made active first); waits until the
+//                                        focused window has one tab more and prints the count before
 //   browser-front BUNDLE dump [DEPTH]    prints the focused window's Accessibility tree (roles, titles,
 //                                        values, URLs), for finding out how a browser lays it out
 import AppKit
@@ -118,7 +122,7 @@ guard AXIsProcessTrusted() else {
 }
 let args = CommandLine.arguments
 guard args.count > 2 else {
-    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | close-marked TEXT | dump [DEPTH]\n".utf8))
+    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | close-front | close-marked TEXT | new-tab | dump [DEPTH]\n".utf8))
     exit(64)
 }
 guard let browser = NSRunningApplication.runningApplications(withBundleIdentifier: args[1]).first else { exit(1) }
@@ -137,6 +141,8 @@ case "close-if" where args.count > 3:
     let before = frontURL(app)
     guard before.contains(args[3]) else { print("front tab is not \(args[3]): \(before)"); exit(1) }
     if !closeFront(app, pid: browser.processIdentifier, before: before) { print("tab not closed"); exit(1) }
+case "close-front":
+    if !closeFront(app, pid: browser.processIdentifier, before: frontURL(app)) { print("tab not closed"); exit(1) }
 case "close-marked" where args.count > 3:
     // Chromium takes ⌘W only while it is the active app.
     browser.activate()
@@ -158,10 +164,22 @@ case "close-marked" where args.count > 3:
     }
     if let selected { AXUIElementPerformAction(selected, kAXPressAction as CFString) }
     print("closed \(closed) tab\(closed == 1 ? "" : "s")")
+case "new-tab":
+    browser.activate()
+    usleep(300_000)
+    let before = tabCount(app)
+    for down in [true, false] {
+        let e = CGEvent(keyboardEventSource: nil, virtualKey: 0x11, keyDown: down)!
+        e.flags = .maskCommand
+        e.postToPid(browser.processIdentifier)
+    }
+    for _ in 0 ..< 30 where tabCount(app) <= before { usleep(100_000) }
+    guard tabCount(app) == before + 1 else { print("no new tab"); exit(1) }
+    print(before)
 case "dump":
     guard let w = value(app, kAXFocusedWindowAttribute) else { print("no focused window"); exit(1) }
     dump(w as! AXUIElement, depth: 0, max: args.count > 3 ? Int(args[3]) ?? 12 : 12)
 default:
-    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | close-marked TEXT | dump [DEPTH]\n".utf8))
+    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | close-front | close-marked TEXT | new-tab | dump [DEPTH]\n".utf8))
     exit(64)
 }

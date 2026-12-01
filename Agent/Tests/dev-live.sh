@@ -3,6 +3,8 @@
 #   1. each browser on the tier it picks itself — Safari and Chrome on tier 1 (Apple Events), Firefox
 #      and Zen on tier 2 (Accessibility): a youtube.com/shorts tab shows the block page within 2 s of
 #      being opened, and a /watch tab stays on /watch;
+#      for the browsers on tier 1, what the front tab URL getter answers on a loaded page and on a new
+#      blank tab (from the agent's log); a loaded page must answer with its URL;
 #   2. Calculator (in the "Calculator" block) is closed within 3 s of launch, and launches normally
 #      once the block is disabled;
 #   3. Safari on tier 2, forced by the agent's test switch `--tier2 com.apple.Safari`.
@@ -14,7 +16,9 @@
 # itself, and by the EXIT trap when an assertion fails, which visits every tab of that browser's front
 # window to find them (tabs that were open before are never closed).
 # Needs Accessibility for CornControlAgent and the Automation grants "CornControlAgent -> Safari" and
-# "-> Google Chrome"; without them the agent closes the browser (tier 4) and its checks fail. Needs a
+# "-> Google Chrome"; without them the agent falls back to another tier and the check fails
+# (ALLOW_TIER_FALLBACK=1 checks a browser whose Automation is denied on tier 2 instead, with a warning,
+# which is no proof of its tier 1). Needs a
 # real Short (YouTube sends other IDs from /shorts/ to /watch at once; set SHORT_ID to another one if
 # this one is gone), each browser past its first-run screens and YouTube's consent page answered in it.
 # Leaves screenshots in OUT (default: a temp dir, printed at the end).
@@ -80,9 +84,8 @@ own() {
   owned="$1 $tag"
 }
 
-# Waits until the agent settled on a tier for `bundle` and sets `tier` to it. A browser that should be
-# on tier 1 but whose Automation grant is missing falls to tier 2: that is checked instead, with a
-# warning (STRICT_TIERS=1 makes it a failure).
+# Waits until the agent settled on a tier for `bundle` and sets `tier` to it; another tier than `want`
+# fails, unless ALLOW_TIER_FALLBACK=1 and the browser fell from tier 1 to tier 2 for want of Automation.
 await_tier() {
   local bundle="$1" want="$2" line pattern
   pattern="${bundle//./\\.} \(pid [0-9]+\) uses tier"
@@ -91,8 +94,8 @@ await_tier() {
   line="$(grep -E "$pattern" "$store/agent.log" | tail -1)"
   tier="$(grep -oE "uses tier [0-9]" <<<"$line" | cut -c6-)"
   [[ "$tier" == "$want" ]] && return
-  if [[ "$want" == "tier 1" && "$tier" == "tier 2" && "$line" == *"Automation denied"* && "${STRICT_TIERS:-}" != 1 ]]; then
-    echo "WARN: $bundle has no Automation grant for CornControlAgent, so tier 1 is not checked; checking tier 2 instead" >&2
+  if [[ "$want" == "tier 1" && "$tier" == "tier 2" && "$line" == *"Automation denied"* && "${ALLOW_TIER_FALLBACK:-}" == 1 ]]; then
+    echo "WARN: $bundle has no Automation grant for CornControlAgent, so tier 1 is NOT checked; checking tier 2 instead" >&2
     return
   fi
   fail "$bundle is not on $want: ${line:-no tier logged}"
@@ -146,6 +149,37 @@ check_watch() {
   shoot "$app" "$out/$name-${tier// /}-watch-stays.png"
   front "$bundle" close-if "$tag" >/dev/null || fail "$name: could not close the watch tab"
   owned=""
+}
+
+# The kind of answer the agent last logged for `bundle`'s tier 1 front tab URL getter.
+last_answer() {
+  grep -E "${1//./\\.} \(pid [0-9]+\) tier 1 front tab URL: " "$store/agent.log" | tail -1 | sed -E 's/.*tier 1 front tab URL: //'
+}
+
+# Tier 1's URL getter on a loaded page and on a new blank tab. Only the kind of change is logged, so
+# the last line after a few scans is the current answer. A loaded page that answers like an empty tab
+# ("no such object", -1728/-1719) fails: FrontTab would take it for an empty tab.
+probe_getter() {
+  local name="$1" app="$2" bundle="$3" tag loaded blank before u
+  own "$bundle"
+  open -a "$app" "https://example.com/#$tag"
+  for _ in $(seq 40); do [[ "$(front "$bundle" url)" == *"$tag" ]] && break; sleep 0.25; done
+  sleep 2.5
+  loaded="$(last_answer "$bundle")"
+  front "$bundle" close-if "$tag" >/dev/null || fail "$name: could not close the probe tab"
+  owned=""
+  before="$(front "$bundle" new-tab)" || fail "$name: could not open a new tab"
+  sleep 2.5
+  blank="$(last_answer "$bundle")"
+  u="$(front "$bundle" url)"
+  # The new tab carries no marker: close it only while it is the extra, front tab and shows no page.
+  if [[ "$(front "$bundle" tabs)" == $((before + 1)) && ! "$u" =~ ^(https?|file): ]]; then
+    front "$bundle" close-front >/dev/null || fail "$name: could not close the new tab"
+  else
+    fail "$name: the new tab is not in front (front shows '$u'), left it"
+  fi
+  echo "$name tier 1 URL getter: loaded page -> $loaded; new blank tab -> $blank"
+  [[ "$loaded" == "a https: URL" ]] || fail "$name: a loaded page answered '$loaded' instead of its URL"
 }
 
 # Captures the browser's front window only, so dialogs of other apps don't cover the page.
@@ -203,9 +237,10 @@ for b in "${browsers[@]}"; do
   await_tier "$bundle" "$tier"
   check_short "$name" "$app" "$bundle" "$tier" "$kind"
   check_watch "$name" "$app" "$bundle" "$tier" "$process"
+  if [[ "$tier" == "tier 1" ]]; then probe_getter "$name" "$app" "$bundle"
+  else echo "$name: no tier 1 URL getter ($(grep -oE "${bundle//./\\.} \(pid [0-9]+\) uses $tier.*" "$store/agent.log" | tail -1 | sed -E 's/.*uses //'))"; fi
 done
 grep -E "refused (file|http) block page" "$store/agent.log" || echo "no browser refused the file:// block page"
-grep -E "tier 1 front tab URL" "$store/agent.log" || true
 
 # 2. App blocking.
 start=$(date +%s)
