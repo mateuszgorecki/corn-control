@@ -72,9 +72,8 @@ public final class ResolverGuard {
             state = .failed("the resolver settings can't be used: \(problem)")
             return
         }
-        let changed: Bool
         do {
-            changed = try writeFiles(settings)
+            try writeFiles(settings)
         } catch {
             state = .failed("can't write the resolver's files: \(error)")
             return
@@ -84,23 +83,25 @@ public final class ResolverGuard {
             return
         }
         do {
-            if changed { restartPending = true }
             try run(system, at: now)
         } catch {
             state = .failed("\(error)")
         }
     }
 
-    /// Writes the config, the plist and the pf rules; returns whether the config or the rules changed.
-    func writeFiles(_ settings: ResolverSettings) throws -> Bool {
+    /// Writes the config, the plist and the pf rules. A new config makes a restart due, and new rules a
+    /// reload of the anchor, as soon as the file is on disk, so a later step that throws can't lose them.
+    func writeFiles(_ settings: ResolverSettings) throws {
         let flags = system?.flags
         try FileManager.default.createDirectory(at: paths.directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o755])
-        let config = try GuardedFile.write(Data(DnscryptConfig.render(settings, paths: paths).utf8), to: paths.config, flags: flags)
+        try GuardedFile.write(Data(DnscryptConfig.render(settings, paths: paths).utf8), to: paths.config, flags: flags) {
+            restartPending = true
+        }
         try GuardedFile.write(Data(ResolverJob.plist(paths: paths).utf8), to: paths.plist, flags: flags)
-        let rules = try GuardedFile.write(Data(PFAnchor.render(bootstrap: settings.bootstrap).utf8), to: paths.anchorRules, flags: flags)
-        anchorChanged = anchorChanged || rules
-        return config
+        try GuardedFile.write(Data(PFAnchor.render(bootstrap: settings.bootstrap).utf8), to: paths.anchorRules, flags: flags) {
+            anchorChanged = true
+        }
     }
 
     /// Set when the pf rules changed and are not loaded yet.

@@ -95,14 +95,17 @@ final class SystemResolver: ResolverSystem, @unchecked Sendable {
     func loadAnchor(_ anchor: String, rules: URL) throws {
         let check = run("/sbin/pfctl", "-q", "-n", "-a", anchor, "-f", rules.path)
         guard check.status == 0 else { throw SystemError("pf rejected \(rules.path): \(check.output)") }
-        let main = run("/sbin/pfctl", "-s", "rules", errors: false).output
-        if !PFAnchor.isReferenced(anchor, in: main) {
-            // The active main ruleset (or /etc/pf.conf when none is loaded) with our anchor appended, so
-            // anchors others added at runtime stay referenced.
-            let ruleset = PFAnchor.mainRuleset(rules: main, nat: run("/sbin/pfctl", "-s", "nat", errors: false).output,
-                                               pfConf: (try? String(contentsOfFile: "/etc/pf.conf", encoding: .utf8)) ?? "",
-                                               appending: anchor)
-            let r = run("/sbin/pfctl", "-q", "-f", "-", input: ruleset)
+        let main = run("/sbin/pfctl", "-s", "rules", errors: false)
+        guard main.status == 0 else { throw SystemError("can't read pf's filter rules") }
+        if !PFAnchor.isReferenced(anchor, in: main.output) {
+            // The active filter rules (or /etc/pf.conf when nothing is loaded) with our anchor appended, so
+            // anchors others added at runtime stay referenced and NAT, tables and options stay as they are.
+            let nat = run("/sbin/pfctl", "-s", "nat", errors: false)
+            guard nat.status == 0 else { throw SystemError("can't read pf's NAT rules") }
+            let load = PFAnchor.mainLoad(rules: main.output, nat: nat.output,
+                                         pfConf: (try? String(contentsOfFile: "/etc/pf.conf", encoding: .utf8)) ?? "",
+                                         appending: anchor)
+            let r = run("/sbin/pfctl", load.arguments, input: load.ruleset)
             guard r.status == 0 else { throw SystemError("pf rejected the main ruleset with our anchor: \(r.output)") }
         }
         let r = run("/sbin/pfctl", "-q", "-a", anchor, "-f", rules.path)
@@ -152,6 +155,11 @@ struct SystemError: Error, CustomStringConvertible {
 /// `errors` is false).
 @discardableResult
 func run(_ path: String, _ args: String..., input: String? = nil, errors: Bool = true) -> (status: Int32, output: String) {
+    run(path, args, input: input, errors: errors)
+}
+
+@discardableResult
+func run(_ path: String, _ args: [String], input: String? = nil, errors: Bool = true) -> (status: Int32, output: String) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = args

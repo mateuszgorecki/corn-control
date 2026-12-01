@@ -43,21 +43,38 @@ private let settings = ResolverSettings(upstream: "filtering-upstream", bootstra
         #expect(PFAnchor.isReferenced("corn_controld", in: rules + "anchor \"corn_controld\" all\n"))
     }
 
-    @Test func theAnchorReferenceIsAddedToTheActiveRulesetKeepingWhatOthersAdded() {
-        let rules = "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\nanchor \"someone_else\" all\n"
+    @Test func theAnchorReferenceReplacesOnlyTheFilterRulesKeepingNATTablesAndOptions() {
+        let rules = "anchor \"com.apple/*\" all\nscrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"someone_else\" all\n"
+            + "block drop in quick from <bad_hosts> to any\n"
         let nat = "nat-anchor \"com.apple/*\" all\nrdr-anchor \"com.apple/*\" all\n"
-        #expect(PFAnchor.mainRuleset(rules: rules, nat: nat, pfConf: "ignored\n", appending: "corn_controld") == """
+        let load = PFAnchor.mainLoad(rules: rules, nat: nat, pfConf: "ignored\n", appending: "corn_controld")
+        // -R loads only the normalization and filter rules: the NAT rules, the tables (here <bad_hosts>)
+        // and the options are not part of the load, so pf keeps them as they are; -m resets no option.
+        #expect(load.arguments == ["-q", "-m", "-R", "-f", "-"])
+        #expect(load.ruleset == """
             scrub-anchor "com.apple/*" all fragment reassemble
-            nat-anchor "com.apple/*" all
-            rdr-anchor "com.apple/*" all
             anchor "com.apple/*" all
             anchor "someone_else" all
+            block drop in quick from <bad_hosts> to any
             anchor "corn_controld"
 
             """)
-        // With nothing loaded, the system's pf.conf is the base.
-        #expect(PFAnchor.mainRuleset(rules: "", nat: "", pfConf: "anchor \"com.apple/*\"", appending: "x")
-            == "anchor \"com.apple/*\"\nanchor \"x\"\n")
+        #expect(!load.ruleset.contains("nat-anchor") && !load.ruleset.contains("table") && !load.ruleset.contains("set "))
+    }
+
+    @Test func aNATOnlyRulesetIsKeptWhenTheAnchorIsAdded() {
+        let nat = "nat on en0 from 10.0.0.0/24 to any -> (en0)\n"
+        let load = PFAnchor.mainLoad(rules: "", nat: nat, pfConf: "anchor \"com.apple/*\"\nnat-anchor \"com.apple/*\"\n",
+                                     appending: "corn_controld")
+        // The active (empty) filter rules plus the reference; neither the NAT rule nor pf.conf is loaded.
+        #expect(load.arguments == ["-q", "-m", "-R", "-f", "-"])
+        #expect(load.ruleset == "anchor \"corn_controld\"\n")
+    }
+
+    @Test func withNothingLoadedPfConfIsTheBaseAndKeepsTheOptionsItDoesNotSet() {
+        let load = PFAnchor.mainLoad(rules: "\n", nat: "", pfConf: "anchor \"com.apple/*\"", appending: "x")
+        #expect(load.arguments == ["-q", "-m", "-f", "-"])
+        #expect(load.ruleset == "anchor \"com.apple/*\"\nanchor \"x\"\n")
     }
 
     @Test func onlyAnExplicitlyDisabledJobIsEnabled() {
@@ -311,8 +328,11 @@ final class FakeResolverSystem: ResolverSystem, @unchecked Sendable {
 final class FakeFlags: FileFlags, @unchecked Sendable {
     var immutable: Set<String> = []
     var log: [String] = []
+    /// Setting uchg on a file with this name throws.
+    var failing: String?
     func setImmutable(_ url: URL, _ on: Bool) throws {
         log.append("\(on ? "uchg" : "nouchg") \(url.lastPathComponent)")
+        if on, url.lastPathComponent == failing { throw Minisign.Failure(description: "uchg refused") }
         if on { immutable.insert(url.path) } else { immutable.remove(url.path) }
     }
 }
@@ -439,6 +459,33 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         g.reconcile(settings: moved, reload: true, at: Date())
         #expect(system.calls == ["reload", "restart"])
         #expect(!g.restartPending && !g.reloadPending)
+    }
+
+    @Test(arguments: ["dnscrypt-proxy.toml", "pl.mateusz.corncontrol.dnscrypt-proxy.plist", "corn_controld.pf"])
+    func aWriteThatFailsAfterANewConfigKeepsTheRestartDue(failing: String) {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.answers = true
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        g.reconcile(settings: settings, at: Date())
+        #expect(g.state == .running)
+        // The new config is on disk, then a later step of the same write throws (the config's own uchg,
+        // the plist's or the rules').
+        var moved = settings
+        moved.bootstrap = ["192.0.2.99"]
+        system.fakeFlags.failing = failing
+        system.calls = []
+        g.reconcile(settings: moved, at: Date())
+        #expect(g.state == .failed("can't write the resolver's files: uchg refused"))
+        #expect(g.restartPending)
+        #expect(system.calls.isEmpty)
+        // The next pass finds the config already on disk, yet still restarts, then loads the new rules.
+        system.fakeFlags.failing = nil
+        g.reconcile(settings: moved, at: Date())
+        g.reconcile(settings: moved, at: Date())
+        #expect(system.calls == ["check", "restart", "anchor corn_controld"])
+        #expect(!g.restartPending && g.state == .running)
     }
 
     @Test func aBlockedProbeAnswerCountsAsAResolverThatAnswers() {

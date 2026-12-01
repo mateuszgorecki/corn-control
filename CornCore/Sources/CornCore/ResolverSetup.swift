@@ -199,18 +199,31 @@ public enum PFAnchor {
     }
 }
 
+/// A `pfctl` call that loads a ruleset from standard input.
+public struct PFLoad: Equatable, Sendable {
+    /// The arguments, `-f -` included.
+    public var arguments: [String]
+    public var ruleset: String
+}
+
 extension PFAnchor {
-    /// The main ruleset to load so it references `anchor` too: the active one rebuilt from `pfctl -s rules`
-    /// and `pfctl -s nat` (normalization, then translation, then filtering, as pf wants them), or
-    /// `pfConf` when no rules are loaded.
-    public static func mainRuleset(rules: String, nat: String, pfConf: String, appending anchor: String) -> String {
-        let ruleLines = rules.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty }
+    /// How to make the main ruleset reference `anchor` too, leaving everything else in pf as it is.
+    /// When anything is loaded (`pfctl -s rules` / `pfctl -s nat` output), only the normalization and
+    /// filter rules are replaced (`-R`), by the active ones plus the reference: the NAT rules, the tables
+    /// and the options stay untouched. When nothing is loaded, `pfConf` plus the reference is loaded in
+    /// full, and `-m` keeps the options it doesn't set.
+    public static func mainLoad(rules: String, nat: String, pfConf: String, appending anchor: String) -> PFLoad {
+        let lines = { (s: String) in s.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty } }
+        let ruleLines = lines(rules)
         let line = "anchor \"\(anchor)\"\n"
-        guard !ruleLines.isEmpty else { return pfConf + (pfConf.hasSuffix("\n") || pfConf.isEmpty ? "" : "\n") + line }
-        let scrub = ruleLines.filter { $0.hasPrefix("scrub") }
-        let filter = ruleLines.filter { !$0.hasPrefix("scrub") }
-        let translation = nat.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty }
-        return (scrub + translation + filter).map { $0 + "\n" }.joined() + line
+        guard ruleLines.isEmpty, lines(nat).isEmpty else {
+            // pf wants normalization before filtering.
+            let scrub = ruleLines.filter { $0.hasPrefix("scrub") }
+            let filter = ruleLines.filter { !$0.hasPrefix("scrub") }
+            return PFLoad(arguments: ["-q", "-m", "-R", "-f", "-"], ruleset: (scrub + filter).map { $0 + "\n" }.joined() + line)
+        }
+        return PFLoad(arguments: ["-q", "-m", "-f", "-"],
+                      ruleset: pfConf + (pfConf.hasSuffix("\n") || pfConf.isEmpty ? "" : "\n") + line)
     }
 
     /// Whether the main ruleset (`pfctl -s rules` output) references exactly this anchor.
