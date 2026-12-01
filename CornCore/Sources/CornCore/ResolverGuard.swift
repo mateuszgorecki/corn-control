@@ -242,6 +242,14 @@ public final class ResolverGuard {
         state = .running
     }
 
+    /// Whether nothing of the resolver is up: the service isn't loaded, the anchor is gone and no pf enable
+    /// reference is held. Always true without a system (dev mode).
+    public var isDown: Bool {
+        guard let system else { return true }
+        guard let held = try? heldReferences(system) else { return false }
+        return held.isEmpty && !system.serviceLoaded(paths.names.label) && !system.anchorPresent(paths.names.anchor)
+    }
+
     /// Takes down pf, the DNS settings and the service (no enforced filter has resolver settings).
     private func removeAll() {
         guard let system else { return }

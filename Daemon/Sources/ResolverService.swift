@@ -46,6 +46,14 @@ final class ResolverService: @unchecked Sendable {
     private var migrationStep: String?
     /// Why the last migration failed, shown while the script is still installed; on `queue`.
     private var migrationFailure: String?
+    /// Whether the daemon is uninstalled (its state is the tombstone), read on `queue`.
+    private let uninstalled: () -> Bool
+    /// The last guard pass ran without a filter and found the service, pf, DNS and policies down; on `queue`.
+    private var systemDown = false
+    /// The store's resolver side was removed (`takeDown`); on `queue`.
+    private var wiped = false
+    /// Called on `queue` after every guard pass (the daemon finishes a waiting uninstall from it).
+    var onPass: (() -> Void)?
 
     /// `system` nil: dev mode, only files are written and no browser policy. `policies`: the preference
     /// domains written while Protection is on. `cooldown`: how long a loosening change waits.
@@ -53,8 +61,10 @@ final class ResolverService: @unchecked Sendable {
          policies: [DomainPolicy] = BrowserPolicies.production, cooldown: TimeInterval = ResolverCooldown.standard,
          scriptLayout: ScriptLayout = .production,
          instant: @escaping @Sendable () -> (date: Date, observed: TimeInterval),
+         uninstalled: @escaping () -> Bool = { false },
          inputs: @escaping () -> (filters: [Filter], blockDomains: Set<String>)) {
         self.queue = queue
+        self.uninstalled = uninstalled
         self.system = system
         self.scriptLayout = scriptLayout
         self.instant = instant
@@ -186,10 +196,87 @@ final class ResolverService: @unchecked Sendable {
         }
     }
 
+    // MARK: Uninstall
+
+    /// Whether a waiting uninstall can finish: no filter enforced or waiting, and the last guard pass found
+    /// everything down. Call on `queue`.
+    var uninstallReady: Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return Uninstall.resolverGone(cooldown, systemDown: systemDown)
+    }
+
+    /// When the last waiting filter change applies (an uninstall waits for it), `nil` when none waits.
+    var cooldownEnds: Date? {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return cooldown.appliesAt(cooldown: cooldownLength).values.max()
+    }
+
+    /// Takes down whatever is still up and, once all of it is down, removes the resolver's side of the
+    /// store (`Uninstall.storeItems`), clearing the immutable flags; then calls `done` on `queue` with
+    /// whether it all went. The daemon runs it before it writes the tombstone, so nothing is left once the
+    /// app unregisters it; a start from the tombstone runs it again with the guard's interval until it
+    /// succeeds. Call on `queue`.
+    func takeDown(_ done: @escaping @Sendable (Bool) -> Void = { _ in }) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard !takingDown else { return }
+        takingDown = true
+        lastGuardPass = now()
+        queuedPass = nil
+        let store = paths.directory.deletingLastPathComponent()
+        guardQueue.async { [self] in
+            resolverGuard.reconcile(settings: nil, at: now())
+            policyGuard?.reconcile(protection: false)
+            let removed: Bool
+            if resolverGuard.isDown && policiesDown {
+                do {
+                    try Uninstall.remove(Uninstall.storeItems(store, resolver: paths), flags: system?.flags)
+                    removed = true
+                } catch {
+                    say("can't remove the resolver's files: \(error)")
+                    removed = false
+                }
+            } else {
+                say("the resolver or the browser policies are still up; trying again")
+                removed = false
+            }
+            let state = resolverGuard.state
+            queue.async { [self] in
+                guardState = state
+                takingDown = false
+                wiped = removed
+                if removed {
+                    cooldown = ResolverCooldown()
+                    entries = [:]
+                    rendered = nil
+                    cache = ListCache(directory: Directory(store: store).lists)
+                    say("removed the resolver's files, the lists and the browser policies' copies")
+                }
+                done(removed)
+            }
+        }
+    }
+
+    private var takingDown = false
+
+    /// The browser policies are restored, or left to the script; true without a writer (dev mode). Call on
+    /// the guard's queue.
+    private var policiesDown: Bool {
+        guard let policyGuard else { return true }
+        if case .scriptInstall = policyGuard.state { return true }
+        return policyGuard.state == .off
+    }
+
     /// Fetches due sources (every source that is on when `refreshAll`) and rewrites the files if the
-    /// enforced filters, a list or the block domains changed. Call on `queue`.
+    /// enforced filters, a list or the block domains changed. Uninstalled, it only takes everything down
+    /// (`wipe`). Call on `queue`.
     func sync(refreshAll: Bool = false) {
         dispatchPrecondition(condition: .onQueue(queue))
+        if uninstalled() {
+            let due = lastGuardPass.map { now().timeIntervalSince($0) >= Self.guardInterval } ?? true
+            if !wiped && due { takeDown() }
+            return
+        }
+        wiped = false
         let (now, observed) = instant()
         let (desired, blockDomains) = inputs()
         if cooldown.update(desired: desired, at: now, observed: observed, cooldown: cooldownLength) { saveCooldown() }
@@ -251,13 +338,16 @@ final class ResolverService: @unchecked Sendable {
                 policyGuard.reconcile(protection: settings != nil)
                 if policyGuard.state != before { say("browser policies: \(policyGuard.state.summary)") }
             }
+            let down = settings == nil && resolverGuard.isDown && policiesDown
             queue.async { [self] in
                 guardState = state
+                systemDown = down
                 guardBusy = false
                 if let next = queuedPass {
                     queuedPass = nil
                     pass(settings: next.settings, reload: next.reload)
                 }
+                onPass?()
             }
         }
     }

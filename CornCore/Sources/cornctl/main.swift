@@ -24,6 +24,11 @@ let usage = """
       filters refresh              Fetch the lists of the filters that are on now.
       migrate                      Take over from corn-control-macos.sh (needs the root daemon, the script
                                    unlocked, Protection and Adult on); waits until it is done.
+      uninstall [--cancel]         Ask the daemon to take everything down (refused while a block is active,
+                                   or a filter other than Protection is on, under a closed lock; filters that
+                                   are on wait out their cooldown first). The configuration is not kept.
+                                   The app unregisters the services once it is done. --cancel stops a waiting
+                                   uninstall, or sets the daemon up again after one that is done.
 
     offline:
       policy --config FILE [--at …] [--url …]...   Same as policy, for a configuration file.
@@ -129,6 +134,18 @@ func status(_ client: DaemonClient) throws {
             print("  \(w.filter): loosening change applies at \(w.at.formatted(date: .omitted, time: .standard))")
         }
     }
+    if let u = report.uninstall, u != .available { print(u.summary) }
+}
+
+/// Asks the daemon to uninstall (or, with `--cancel`, to stop or undo it) and says where it stands.
+func uninstall(_ args: inout [String], _ client: DaemonClient) throws {
+    let cancel = args.first == "--cancel"
+    if cancel { args.removeFirst() }
+    try noMoreArguments(args)
+    printMessage(try send(cancel ? .cancelUninstall : .requestUninstall, client))
+    guard !cancel, case let .status(report) = try send(.status, client), let u = report.uninstall else { return }
+    print(u.summary)
+    if case .done = u { print("corn-control unregisters the daemon and the agent the next time it runs: open it now") }
 }
 
 func snapshot(_ client: DaemonClient) throws -> DaemonState {
@@ -303,6 +320,8 @@ do {
     case "migrate":
         try noMoreArguments(args)
         try migrate(client)
+    case "uninstall":
+        try uninstall(&args, client)
     case nil, "help", "-h", "--help":
         print(usage)
     default:

@@ -3,7 +3,8 @@
 # folder, launches it without --dev so it registers corn-controld (LaunchDaemon) and CornControlAgent
 # (LaunchAgent), and reports each service's state from the app's log: `running` (enabled) or
 # `waiting for approval…` (requiresApproval; allowing it needs a click in System Settings → Login Items).
-# At the end it unregisters both (`--unregister-services`, Debug builds only), quits the app and
+# At the end it unregisters both (`--unregister-services`, Debug builds only: the same
+# `ServicesModel.unregisterAll` the app runs once the daemon says it is uninstalled), quits the app and
 # removes the copy; if unregistering fails, the script fails and keeps the copy for a retry. Installs nothing by hand: no launchctl, no files in /Library.
 #
 #   SIGN_IDENTITY=<name or SHA-1> App/Tests/services-live.sh     (default "-": ad-hoc)
