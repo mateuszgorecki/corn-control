@@ -44,6 +44,9 @@ final class Agent {
     private var lastMeterTick = Date()
     /// The blocks the last meter tick counted, so changes are logged once.
     private var counting: Set<UUID> = []
+    /// Which block notices are due; its posted keys are saved to `noticeFile` so a restart repeats none.
+    private var notices: NoticePlanner
+    private let noticeFile: URL
 
     /// Tier 1: front tab about once a second, every tab every `fullScanInterval` seconds.
     /// Tier 2: the focused window every `tier2Interval` seconds (no background tabs), so a blocked page
@@ -51,8 +54,11 @@ final class Agent {
     private let fullScanInterval: TimeInterval = 10
     private let tier2Interval: TimeInterval = 0.5
 
-    init(feed: PolicyFeed, pages: [BlockPage], forceTier2: Set<String> = [], assumeActive: Bool = false) {
+    init(feed: PolicyFeed, pages: [BlockPage], noticeFile: URL, noticeLeadMinutes: Int, forceTier2: Set<String> = [],
+         assumeActive: Bool = false) {
         self.feed = feed
+        self.noticeFile = noticeFile
+        notices = NoticePlanner(leadMinutes: noticeLeadMinutes, posted: Self.loadPosted(noticeFile))
         self.pages = pages
         self.forceTier2 = forceTier2
         self.assumeActive = assumeActive
@@ -87,6 +93,7 @@ final class Agent {
         }
         if !forceTier2.isEmpty { AgentLog.say("test switch: tier 1 ignored for \(forceTier2.sorted().joined(separator: ", "))") }
         if assumeActive { AgentLog.say("test switch: the user counts as active") }
+        AgentLog.say("notices \(Int(notices.lead / 60)) min ahead, posted ones kept in \(noticeFile.path)")
         AgentLog.say("agent started, Accessibility \(trusted ? "allowed" : "not allowed"), block pages \(pages.map(\.base.absoluteString).joined(separator: ", "))")
     }
 
@@ -94,6 +101,7 @@ final class Agent {
         let now = Date()
         guard let policy = feed.policy(at: now) else { return }
         meter(policy, at: now)
+        postNotices(policy)
         enforceProcesses(policy)
         scanTabs(policy, tier: .appleEvents)
     }
@@ -241,11 +249,56 @@ final class Agent {
 
     // MARK: Notifications
 
+    /// Posts the block notices due under `policy` (the daemon's state plus unreported use), each once.
+    private func postNotices(_ policy: EffectivePolicy) {
+        guard let configuration = feed.configuration() else { return }
+        let due = notices.due(configuration: configuration, policy: policy, clock: WeekClock.system())
+        guard !due.isEmpty else { return }
+        savePosted()
+        for notice in due {
+            AgentLog.say("notice due: \(notice.title) (\(notice.key))")
+            post(notice.title, notice.body, identifier: notice.key)
+        }
+    }
+
     private func notify(_ message: String) {
+        post("CornControl", message, identifier: UUID().uuidString)
+    }
+
+    /// Posts a notification and logs it once the notification centre lists it as delivered.
+    private func post(_ title: String, _ body: String, identifier: String) {
         let content = UNMutableNotificationContent()
-        content.title = "CornControl"
-        content.body = message
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+        content.title = title
+        content.body = body
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil)) { error in
+            if let error {
+                AgentLog.say("notification \(identifier) not posted: \(error.localizedDescription)")
+                return
+            }
+            UNUserNotificationCenter.current().getDeliveredNotifications { delivered in
+                let shown = delivered.contains { $0.request.identifier == identifier }
+                AgentLog.say("notification \(identifier) \(shown ? "delivered" : "posted, not listed as delivered"): \(title)")
+            }
+        }
+    }
+
+    private static func loadPosted(_ url: URL) -> [String: Date] {
+        guard let data = try? Data(contentsOf: url) else { return [:] }
+        do {
+            return try JSONDecoder().decode([String: Date].self, from: data)
+        } catch {
+            AgentLog.say("can't read \(url.path), starting without posted notices: \(error)")
+            return [:]
+        }
+    }
+
+    private func savePosted() {
+        do {
+            try FileManager.default.createDirectory(at: noticeFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(notices.posted).write(to: noticeFile, options: .atomic)
+        } catch {
+            AgentLog.say("can't save posted notices to \(noticeFile.path): \(error)")
+        }
     }
 }
 

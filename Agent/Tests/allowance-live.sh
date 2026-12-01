@@ -4,7 +4,9 @@
 #      allowance lasts, and the block page appears after about a minute of use;
 #   2. a block with a 1-minute allowance on Calculator: it stays open while the allowance lasts and is
 #      closed after about a minute in front;
-#   3. `cornctl status` shows the minutes left, then "allowance used up".
+#   3. `cornctl status` shows the minutes left, then "allowance used up";
+#   4. the agent posts an "allowance used up" notification for each block, the notification centre lists
+#      it as delivered (read back by the agent, see its log), and a restarted agent doesn't post it again.
 # The agent runs with the dev test switch `--assume-active`, so no input events are needed. The
 # allowances reset per week, so the check doesn't depend on midnight (Monday 00:00 still resets them).
 # Needs the same grants as dev-live.sh (Automation and Accessibility for CornControlAgent, Accessibility
@@ -109,4 +111,21 @@ for _ in $(seq 50); do alive Calculator || break; sleep 0.1; done
 for _ in $(seq 20); do ctl status >"$work/status"; grep -q "Calculator: blocking, allowance used up" "$work/status" && break; sleep 0.5; done
 cat "$work/status"
 grep -q "Calculator: blocking, allowance used up" "$work/status" || fail "status should show Calculator's allowance used up"
+# 4. Notifications: posted once per used-up allowance and listed by the notification centre.
+for name in "Example site" Calculator; do
+  grep -q "notice due: $name: allowance used up" "$store/agent.log" || fail "no notice for $name's used-up allowance"
+  for _ in $(seq 20); do grep -qE "notification out/[^ ]+ delivered: $name: allowance used up" "$store/agent.log" && break; sleep 0.5; done
+  grep -E "notification out/[^ ]+ [a-z ,]+: $name: allowance used up" "$store/agent.log" || fail "the agent didn't log posting the notice for $name"
+  grep -qE "notification out/[^ ]+ delivered: $name: allowance used up" "$store/agent.log" \
+    || fail "the notification centre doesn't list $name's notice (notifications allowed for CornControlAgent?)"
+  (($(grep -c "notice due: $name: allowance used up" "$store/agent.log") == 1)) || fail "$name's notice was posted twice"
+done
+pkill -f "$agent/Contents/MacOS/CornControlAgent"
+for _ in $(seq 50); do pgrep -f "$agent/Contents/MacOS/CornControlAgent" >/dev/null || break; sleep 0.1; done
+open -n "$agent" --args --dev "$store" --assume-active
+for _ in $(seq 50); do grep -q "policy source updated" "$store/agent.log" 2>/dev/null && break; sleep 0.2; done
+grep -q "policy source updated" "$store/agent.log" || fail "the restarted agent didn't reach the daemon"
+sleep 4
+! grep -q "notice due:" "$store/agent.log" || fail "the restarted agent posted a notice again: $(grep "notice due:" "$store/agent.log")"
+echo "notifications: posted once, delivered, not repeated after a restart"
 echo "allowance-live: ok"

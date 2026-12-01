@@ -45,6 +45,11 @@ public struct StatusReport: Codable, Hashable, Sendable {
         self.blocks = blocks
         self.usageReportsMissing = usageReportsMissing
     }
+
+    /// The least allowance left among the active blocks counting one, `nil` when none counts.
+    public var leastAllowanceLeft: TimeInterval? {
+        blocks.compactMap { if case let .metering(remaining) = $0.activity { remaining } else { nil } }.min()
+    }
 }
 
 public struct BlockStatus: Codable, Hashable, Sendable {

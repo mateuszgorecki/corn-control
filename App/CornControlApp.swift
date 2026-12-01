@@ -25,8 +25,16 @@ struct CornControlApp: App {
             BlockListView(model: model, services: services)
                 .frame(minWidth: 560, minHeight: 380)
         }
-        MenuBarExtra("corn-control", systemImage: "leaf") {
+        MenuBarExtra {
             MenuBarContent(model: model, services: services)
+        } label: {
+            // The least allowance left among blocks counting one, next to the icon.
+            if let left = model.status?.leastAllowanceLeft {
+                Image(systemName: "leaf")
+                Text("\(Int((left / 60).rounded(.up))) min")
+            } else {
+                Image(systemName: "leaf")
+            }
         }
     }
 }
