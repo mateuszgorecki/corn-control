@@ -61,6 +61,7 @@ struct MainView: View {
     let services: ServicesModel
     @State private var section = Section.blocks
     @State private var uninstalling = false
+    @State private var editingNotBrowsers = false
 
     enum Section: String, CaseIterable {
         case blocks = "Blocks"
@@ -101,12 +102,18 @@ struct MainView: View {
                 .accessibilityIdentifier("main.section")
             }
             ToolbarItem(placement: .primaryAction) {
+                Button("Not Browsers…") { editingNotBrowsers = true }
+                    .help("Apps that are never treated as browsers")
+                    .accessibilityIdentifier("main.notBrowsers")
+            }
+            ToolbarItem(placement: .primaryAction) {
                 Button("Uninstall…") { uninstalling = true }
                     .help(model.status?.uninstall?.summary ?? "Uninstall corn-control")
                     .accessibilityIdentifier("main.uninstall")
             }
         }
         .sheet(isPresented: $uninstalling) { UninstallSheet(model: model, services: services) }
+        .sheet(isPresented: $editingNotBrowsers) { NotBrowsersSheet(model: model) }
     }
 }
 
