@@ -114,6 +114,7 @@ sudo pfctl -a corn_control -s rules -v                               # counters 
   ```
 
   If `/usr/local/corn-control/etc/managed/` has `.plist.orig` backups, copy them back into `/Library/Managed Preferences` before deleting the folder.
+- *Moving from the script to the app*: once the app's daemon runs and its lists are downloaded, run `sudo corn-control-unlock` (30 minutes), then `cornctl migrate`. The daemon takes over DNS, pf and the browser policies with one short pause in name resolution, brings your extra domains and allowed names into the Adult filter and the blocked page into a block "From the script" (30-minute delay lock), then removes the script's files. If its own resolver doesn't answer, the script's comes back as it was. It refuses while the script is locked and says why.
 
 ## Native app (in development)
 
