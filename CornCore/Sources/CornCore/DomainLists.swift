@@ -42,6 +42,35 @@ public enum DomainName {
     public static func isWithin(_ name: String, _ parent: String) -> Bool {
         name == parent || name.hasSuffix("." + parent)
     }
+
+    /// Whether two names, each covering its subdomains and possibly holding `*`, could cover a common
+    /// name. Literal names overlap when one is within the other. With a wildcard only the fixed part after
+    /// its last `*` is compared, as a plain string suffix either way; an empty or dotless fixed part
+    /// overlaps everything. When in doubt: overlap.
+    public static func mayOverlap(_ x: String, _ y: String) -> Bool {
+        if !x.contains("*") && !y.contains("*") { return isWithin(x, y) || isWithin(y, x) }
+        let tx = fixedTail(x), ty = fixedTail(y)
+        if !tx.contains(".") || !ty.contains(".") { return true }
+        return tx.hasSuffix(ty) || ty.hasSuffix(tx)
+    }
+
+    /// The part after the last `*`, or the whole name without one.
+    static func fixedTail(_ name: String) -> String {
+        guard let star = name.lastIndex(of: "*") else { return name }
+        return String(name[name.index(after: star)...])
+    }
+
+    /// Whether the resolver entry `entry` (which may hold `*`) blocks `name`: `name` or one of its parent
+    /// domains is the entry, or matches the entry's wildcard.
+    static func entryBlocks(_ entry: String, _ name: String) -> Bool {
+        guard entry.contains("*") else { return isWithin(name, entry) }
+        var rest = Substring(name)
+        while true {
+            if glob(entry, String(rest)) { return true }
+            guard let dot = rest.firstIndex(of: ".") else { return false }
+            rest = rest[rest.index(after: dot)...]
+        }
+    }
 }
 
 /// How a list source writes its domains.

@@ -103,6 +103,51 @@ import Testing
         #expect(lines(ResolverFiles.render(filters: [f, wild], lists: { lists[$0] }, blockDomains: []).allowedNames).isEmpty)
     }
 
+    @Test func wildcardAllowlistNeverOverridesAnotherFilterOrABlock() {
+        let a = Filter(name: "A", sources: [listA], allowlist: ["s*.example.com"])
+        let lists = [listA: ["example.com"], listB: ["secret.example.com"]]
+        // Alone, the wildcard needs the global allowlist (its own list blocks the parent).
+        #expect(lines(ResolverFiles.render(filters: [a], lists: { lists[$0] }, blockDomains: ["unrelated.example"]).allowedNames)
+            == ["s*.example.com"])
+        let b = Filter(name: "B", sources: [listB])
+        let withB = ResolverFiles.render(filters: [a, b], lists: { lists[$0] }, blockDomains: [])
+        #expect(lines(withB.allowedNames).isEmpty)
+        #expect(lines(withB.blockedNames).contains("secret.example.com"))
+        let withBlock = ResolverFiles.render(filters: [a], lists: { lists[$0] }, blockDomains: ["secret.example.com"])
+        #expect(lines(withBlock.allowedNames).isEmpty)
+        // A wildcard allowlist entry drops the literal entries it covers from its own filter.
+        let own = Filter(name: "Own", sources: [listB], allowlist: ["s*.example.com"])
+        #expect(lines(ResolverFiles.render(filters: [own], lists: { lists[$0] }, blockDomains: []).blockedNames).isEmpty)
+    }
+
+    @Test func literalAllowlistLetsThroughAWildcardListEntry() {
+        let lists = [listA: ["ad*.example.com"], listB: ["ads.example.com"]]
+        let f = Filter(name: "Ads", sources: [listA], allowlist: ["ads.example.com", "other.example.org"])
+        let files = ResolverFiles.render(filters: [f], lists: { lists[$0] }, blockDomains: [])
+        #expect(lines(files.blockedNames) == ["ad*.example.com"])
+        #expect(lines(files.allowedNames) == ["ads.example.com"])
+        // Not when another filter blocks the same name.
+        let g = Filter(name: "Other", sources: [listB])
+        #expect(lines(ResolverFiles.render(filters: [f, g], lists: { lists[$0] }, blockDomains: []).allowedNames).isEmpty)
+    }
+
+    @Test func blockDomainsSkipDomainsAnExceptionCanReach() {
+        func domains(_ web: [WebRule], _ exceptions: [WebRule]) -> Set<String> {
+            EffectivePolicy(configuration: Configuration(blocks: [Block(name: "B", web: web, exceptions: exceptions)]),
+                            at: local(2026, 12, 1, 18, 0), clock: warsaw).dnsDomains
+        }
+        // An exception on a parent domain reaches the subdomain rule.
+        #expect(domains(["sub.example.com", "other.example"], ["example.com/ok"]) == ["other.example"])
+        // A wildcard exception may reach any domain.
+        #expect(domains(["sub.example.com", "other.example"], ["*/ok"]).isEmpty)
+        #expect(domains(["sub.example.com"], ["*item=42*"]).isEmpty)
+        // A wildcard exception whose fixed part can't reach the domain leaves it in.
+        #expect(domains(["sub.example.com", "other.example"], ["*.other.example/ok"]) == ["sub.example.com"])
+        // Unrelated exceptions leave it in; one on a subdomain keeps it out, as before.
+        #expect(domains(["example.com"], ["elsewhere.example/ok"]) == ["example.com"])
+        #expect(domains(["example.com"], ["a.example.com/ok"]).isEmpty)
+    }
+
     @Test func safeSearchFollowsProtection() {
         var p = Filter.protection
         p.sources = []
@@ -176,7 +221,7 @@ import Testing
         #expect(cache.entries(source) == nil)
 
         let names = (1...10).map { "d\($0).example" }
-        #expect(try cache.apply(body(names), for: source, at: t0) == .updated(names))
+        #expect(cache.apply(body(names), for: source, at: t0) == .updated(names))
         #expect(cache.records[source]?.etag == "\"v1\"")
         #expect(!cache.isDue(source, at: t0.addingTimeInterval(3600)))
 
@@ -186,7 +231,7 @@ import Testing
             body(["d1.example", "d2.example"]),  // under half: truncated
         ]
         for (i, f) in failures.enumerated() {
-            guard case .kept = try cache.apply(f, for: source, at: t0.addingTimeInterval(TimeInterval(i))) else {
+            guard case .kept = cache.apply(f, for: source, at: t0.addingTimeInterval(TimeInterval(i))) else {
                 Issue.record("failure \(i) replaced the good copy"); continue
             }
             #expect(cache.entries(source) == names)
@@ -201,17 +246,67 @@ import Testing
         #expect(reloaded.entries(source) == names)
         #expect(reloaded.records[source]?.entries == 10)
 
-        #expect(try reloaded.apply(.notModified, for: source, at: t0.addingTimeInterval(86_400)) == .unchanged)
+        #expect(reloaded.apply(.notModified, for: source, at: t0.addingTimeInterval(86_400)) == .unchanged)
         #expect(reloaded.records[source]?.error == nil)
         #expect(reloaded.records[source]?.fetchedAt == t0.addingTimeInterval(86_400))
         #expect(reloaded.isDue(source, at: t0.addingTimeInterval(2 * 86_400)))
+    }
+
+    @Test func aRealShrinkIsAcceptedOnceItStaysTheSame() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-control-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var cache = ListCache(directory: dir)
+        let names = (1...10).map { "d\($0).example" }
+        #expect(cache.apply(body(names), for: source, at: t0) == .updated(names))
+        let small = body(["d1.example", "d2.example"])
+        guard case .kept = cache.apply(small, for: source, at: t0.addingTimeInterval(100)) else { Issue.record("first shrink"); return }
+        guard case .kept = cache.apply(small, for: source, at: t0.addingTimeInterval(1800)) else { Issue.record("too soon"); return }
+        // A different shrunk download starts the wait again.
+        guard case .kept = cache.apply(body(["d3.example"]), for: source, at: t0.addingTimeInterval(1900)) else {
+            Issue.record("other shrink"); return
+        }
+        guard case .kept = cache.apply(small, for: source, at: t0.addingTimeInterval(4000)) else { Issue.record("restarted"); return }
+        #expect(cache.apply(small, for: source, at: t0.addingTimeInterval(4000 + 3600)) == .updated(["d1.example", "d2.example"]))
+        #expect(cache.records[source]?.entries == 2)
+    }
+
+    @Test func oversizedDownloadsAreRefusedUnparsed() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-control-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var cache = ListCache(directory: dir)
+        let huge = Data(count: ListCache.maxSize + 1)
+        #expect(cache.apply(.body(huge, etag: nil, lastModified: nil), for: source, at: t0) == .kept("the download is larger than 64 MiB"))
+    }
+
+    @Test func storageFailuresStayCoherent() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-control-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var cache = ListCache(directory: dir)
+        let names = (1...4).map { "d\($0).example" }
+        // index.json can't be written (a non-empty directory sits at its path): the new copy still counts.
+        try FileManager.default.createDirectory(at: cache.indexURL.appendingPathComponent("x"), withIntermediateDirectories: true)
+        #expect(cache.apply(body(names), for: source, at: t0) == .updated(names))
+        #expect(cache.indexError != nil)
+        #expect(cache.entries(source) == names)
+        try FileManager.default.removeItem(at: cache.indexURL)
+        #expect(cache.apply(.notModified, for: source, at: t0.addingTimeInterval(60)) == .unchanged)
+        #expect(cache.indexError == nil)
+
+        // The copy can't be written: the last good one and its record stay.
+        try FileManager.default.removeItem(at: cache.copyURL(source))
+        try FileManager.default.createDirectory(at: cache.copyURL(source).appendingPathComponent("x"), withIntermediateDirectories: true)
+        guard case .kept = cache.apply(body(names + ["d5.example"]), for: source, at: t0.addingTimeInterval(120)) else {
+            Issue.record("a copy that can't be written was accepted"); return
+        }
+        #expect(cache.records[source]?.entries == 4)
+        #expect(cache.records[source]?.fetchedAt == t0.addingTimeInterval(60))
     }
 
     @Test func notModifiedWithoutACopyIsAFailure() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-control-test-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         var cache = ListCache(directory: dir)
-        guard case .kept = try cache.apply(.notModified, for: source, at: t0) else { Issue.record("304 without a copy"); return }
+        guard case .kept = cache.apply(.notModified, for: source, at: t0) else { Issue.record("304 without a copy"); return }
         #expect(cache.entries(source) == nil)
     }
 }
@@ -333,5 +428,9 @@ import Testing
         #expect(old.filters.isEmpty)
         #expect(Filter.presets.map(\.name) == ["Adult", "Ads & trackers", "Malware", "Protection"])
         #expect(Configuration(filters: Filter.presets).problems.isEmpty)
+        #expect(Filter.missingPresets(in: Configuration()) == Filter.presets)
+        // A store an interrupted start left with only some presets gets Protection.
+        #expect(Filter.missingPresets(in: Configuration(filters: [Filter.adult])) == [Filter.protection])
+        #expect(Filter.missingPresets(in: Configuration(filters: [Filter.adult, Filter.protection])).isEmpty)
     }
 }

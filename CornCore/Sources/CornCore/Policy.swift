@@ -67,15 +67,16 @@ public struct EffectivePolicy: Sendable {
         }
     }
 
-    /// Domains that can safely be blocked in DNS: domain-only rules of blocking blocks
-    /// with no exception inside that domain (DNS can't see paths).
+    /// Domains that can safely be blocked in DNS: domain-only rules of blocking blocks with no exception
+    /// that could let through any URL on that domain (DNS can't see paths). An exception on the domain, a
+    /// subdomain or a parent domain, and any wildcard exception that might reach it (`*/ok`), keep it out.
     public var dnsDomains: Set<String> {
         var out = Set<String>()
         for a in active where a.isBlocking {
-            let exceptionHosts = a.block.exceptions.compactMap { NormalizedURL("https://" + $0.pattern.replacingOccurrences(of: "*", with: "x"))?.host }
+            let exceptionHosts = a.block.exceptions.map(\.hostPattern)
             for rule in a.block.web {
                 guard let d = rule.domain else { continue }
-                if exceptionHosts.contains(where: { $0 == d || $0.hasSuffix("." + d) }) { continue }
+                if exceptionHosts.contains(where: { DomainName.mayOverlap($0, d) }) { continue }
                 out.insert(d)
             }
         }

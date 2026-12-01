@@ -119,6 +119,14 @@ extension Filter {
         )
     }
 
+    /// The built-in filters `configuration` lacks: all of them for a store without filters, else the
+    /// Protection filter if none holds resolver settings (it can't be deleted, so it was never installed).
+    public static func missingPresets(in configuration: Configuration) -> [Filter] {
+        if configuration.filters.isEmpty { return presets }
+        if !configuration.filters.contains(where: { $0.resolver != nil || $0.id == protectionID }) { return [protection] }
+        return []
+    }
+
     /// Why this filter can't be saved, or `nil`.
     public var problem: String? {
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "a filter needs a name" }

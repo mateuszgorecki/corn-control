@@ -32,11 +32,12 @@ public struct ResolverFiles: Hashable, Sendable {
     /// The files for the filters that are on, with `lists` giving the last good entries of each source
     /// (`nil`: none yet) and `blockDomains` the pure domains of blocking blocks.
     ///
-    /// A filter's allowlist removes its own list entries at or under an allowlisted name. An allowlisted
-    /// name under one of the filter's list entries goes to `allowed-names` only when nothing else (another
-    /// filter, the filter's extra domains, a block domain) blocks that name, a parent or a child of it:
-    /// the resolver's allowlist is global, so one filter's allowlist must never let through what another
-    /// filter or a block still blocks.
+    /// A filter's allowlist removes its own list entries that lie entirely inside an allowlisted name. An
+    /// allowlisted name its own lists still block (through a parent domain or a wildcard entry) goes to
+    /// `allowed-names` only when nothing else (another filter, the filter's extra domains, a block domain)
+    /// could block any name it covers: the resolver's allowlist is global, so one filter's allowlist must
+    /// never let through what another filter or a block still blocks. Wildcards count as overlapping when
+    /// in doubt (`DomainName.mayOverlap`).
     public static func render(filters: [Filter], lists: (ListSource) -> [String]?, blockDomains: Set<String>) -> ResolverFiles {
         let on = filters.filter(\.enabled)
         let blocks = Set(blockDomains.compactMap(DomainName.normalize))
@@ -44,17 +45,16 @@ public struct ResolverFiles: Hashable, Sendable {
         var extras: [Set<String>] = []
         var allow: [[String]] = []
         for f in on {
-            let allowlist = f.allowlist.compactMap(DomainName.normalize)
             var entries = Set<String>()
             for s in f.sources { entries.formUnion(lists(s) ?? []) }
             listed.append(entries)
             extras.append(Set(f.extraDomains.compactMap(DomainName.normalize)))
-            allow.append(allowlist)
+            allow.append(f.allowlist.compactMap(DomainName.normalize))
         }
         var own: [Set<String>] = []
         for (i, entries) in listed.enumerated() {
             let a = allow[i]
-            let kept = a.isEmpty ? entries : entries.filter { e in !a.contains { DomainName.isWithin(e, $0) } }
+            let kept = a.isEmpty ? entries : entries.filter { e in !a.contains { lets($0, through: e) } }
             own.append(kept.union(extras[i]))
         }
         var blocked = Set<String>()
@@ -62,7 +62,12 @@ public struct ResolverFiles: Hashable, Sendable {
 
         var allowed = Set<String>()
         for (i, names) in allow.enumerated() {
-            for a in names where hasStrictParent(a, in: listed[i]) {
+            let wildcards = listed[i].filter { $0.contains("*") }
+            for a in names {
+                let stillBlocked = a.contains("*")
+                    ? listed[i].contains { DomainName.mayOverlap(a, $0) && !lets(a, through: $0) }
+                    : hasStrictParent(a, in: listed[i]) || wildcards.contains { DomainName.entryBlocks($0, a) }
+                guard stillBlocked else { continue }
                 let others = own.indices.filter { $0 != i }.map { own[$0] } + [extras[i], blocks]
                 if !others.contains(where: { related(a, $0) }) { allowed.insert(a) }
             }
@@ -72,6 +77,13 @@ public struct ResolverFiles: Hashable, Sendable {
         if on.contains(where: { $0.resolver?.safeSearch == true }) { cloaking += safeSearchRules }
         return ResolverFiles(blockedNames: text(blocked), allowedNames: text(allowed), blockDomains: text(blocks),
                              cloakingRules: cloaking)
+    }
+
+    /// Whether allowlist entry `allow` lets through everything list entry `entry` blocks, so the entry can
+    /// simply be left out.
+    static func lets(_ allow: String, through entry: String) -> Bool {
+        if !allow.contains("*") { return DomainName.isWithin(entry, allow) }
+        return !entry.contains("*") && DomainName.entryBlocks(allow, entry)
     }
 
     /// Whether a domain above `name` (not `name` itself) is in `set`.
@@ -84,19 +96,11 @@ public struct ResolverFiles: Hashable, Sendable {
         return false
     }
 
-    /// Whether `set` blocks `name`, a parent or a child of it. A wildcard entry counts when the fixed part
-    /// after its last `*` could reach `name` (when in doubt, related).
+    /// Whether `set` could block any name `name` covers (the name, a parent or a child of it, wildcards on
+    /// either side counted as in `DomainName.mayOverlap`).
     static func related(_ name: String, _ set: Set<String>) -> Bool {
-        if set.contains(name) || hasStrictParent(name, in: set) { return true }
-        for e in set {
-            if DomainName.isWithin(e, name) { return true }
-            guard let star = e.lastIndex(of: "*") else { continue }
-            var tail = e[e.index(after: star)...]
-            if tail.hasPrefix(".") { tail = tail.dropFirst() }
-            let t = String(tail)
-            if !t.contains(".") || DomainName.isWithin(name, t) || DomainName.isWithin(t, name) { return true }
-        }
-        return false
+        if !name.contains("*") && (set.contains(name) || hasStrictParent(name, in: set)) { return true }
+        return set.contains { DomainName.mayOverlap(name, $0) }
     }
 
     /// Forced SafeSearch: the name apps ask for, and the host they get.

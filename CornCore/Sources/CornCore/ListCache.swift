@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// What the daemon knows about one list source's downloads.
@@ -13,6 +14,16 @@ public struct ListRecord: Codable, Hashable, Sendable {
     public var error: String?
     /// Entries in the last good copy.
     public var entries: Int
+    /// A download refused for shrinking under half the last good copy; the same download seen again
+    /// `ListCache.shrinkConfirmation` later is accepted as a real shrink.
+    public var shrink: Shrink?
+
+    public struct Shrink: Codable, Hashable, Sendable {
+        /// SHA-256 of the refused download.
+        public var digest: String
+        public var entries: Int
+        public var firstSeen: Date
+    }
 
     public init(source: ListSource) {
         self.source = source
@@ -36,11 +47,16 @@ public struct ListCache: Sendable {
     public static let refreshInterval: TimeInterval = 24 * 3600
     /// After a failed attempt, the next one waits this long.
     public static let retryInterval: TimeInterval = 15 * 60
-    /// Bigger downloads are refused.
+    /// Bigger downloads are refused (the daemon also stops downloading past it).
     public static let maxSize = 64 << 20
+    /// How long a shrunk download must stay the same before it replaces the last good copy.
+    public static let shrinkConfirmation: TimeInterval = 3600
 
     public let directory: URL
     public private(set) var records: [ListSource: ListRecord] = [:]
+    /// Why the last `apply` could not save `index.json`, `nil` when it could. The records in memory and the
+    /// returned outcome stay valid; the index is written again with the next `apply`.
+    public private(set) var indexError: String?
 
     public init(directory: URL) {
         self.directory = directory
@@ -86,10 +102,12 @@ public struct ListCache: Sendable {
         case kept(String)
     }
 
-    /// Records a download of `source` and stores a new good copy. A body is accepted when it parses into at
-    /// least one entry and not into fewer than half the entries of the last good copy (a truncated or
-    /// wrong download). Throws only when the cache can't be written.
-    public mutating func apply(_ fetch: ListFetch, for source: ListSource, at now: Date) throws -> Outcome {
+    /// Records a download of `source` and stores a new good copy. A body is accepted when it is at most
+    /// `maxSize`, parses into at least one entry and not into fewer than half the entries of the last good
+    /// copy (a truncated or wrong download), unless the very same shrunk download has been seen
+    /// `shrinkConfirmation` earlier. A copy that can't be written keeps the last good one; an index that
+    /// can't be written is reported in `indexError` and doesn't change the outcome.
+    public mutating func apply(_ fetch: ListFetch, for source: ListSource, at now: Date) -> Outcome {
         var r = records[source] ?? ListRecord(source: source)
         r.attemptedAt = now
         let outcome: Outcome
@@ -101,37 +119,65 @@ public struct ListCache: Sendable {
             } else {
                 r.fetchedAt = now
                 r.error = nil
+                r.shrink = nil
                 outcome = .unchanged
             }
         case let .failed(why):
             r.error = why
             outcome = .kept(why)
         case let .body(data, etag, lastModified):
-            let entries = ListParser.parse(Self.text(data), format: source.format)
-            if data.count > Self.maxSize {
-                r.error = "the download is larger than \(Self.maxSize >> 20) MiB"
-                outcome = .kept(r.error!)
-            } else if entries.isEmpty {
-                r.error = "the download holds no \(source.format.rawValue) entries"
-                outcome = .kept(r.error!)
-            } else if r.fetchedAt != nil, entries.count * 2 < r.entries {
-                r.error = "the download has \(entries.count) entries, under half of the last good copy's \(r.entries)"
-                outcome = .kept(r.error!)
-            } else {
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                        attributes: [.posixPermissions: 0o700])
-                try AtomicFile.write(data, to: copyURL(source), mode: 0o600)
-                r.etag = etag
-                r.lastModified = lastModified
-                r.fetchedAt = now
-                r.error = nil
-                r.entries = entries.count
-                outcome = .updated(entries)
-            }
+            outcome = accept(data, etag: etag, lastModified: lastModified, for: source, record: &r, at: now)
         }
         records[source] = r
-        try saveIndex()
+        do {
+            try saveIndex()
+            indexError = nil
+        } catch {
+            indexError = "can't save \(indexURL.path): \(error)"
+        }
         return outcome
+    }
+
+    private func accept(_ data: Data, etag: String?, lastModified: String?, for source: ListSource,
+                        record r: inout ListRecord, at now: Date) -> Outcome {
+        guard data.count <= Self.maxSize else {
+            r.error = "the download is larger than \(Self.maxSize >> 20) MiB"
+            return .kept(r.error!)
+        }
+        let entries = ListParser.parse(Self.text(data), format: source.format)
+        if entries.isEmpty {
+            r.error = "the download holds no \(source.format.rawValue) entries"
+            return .kept(r.error!)
+        }
+        if r.fetchedAt != nil, entries.count * 2 < r.entries {
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            if let seen = r.shrink, seen.digest == digest {
+                if now.timeIntervalSince(seen.firstSeen) < Self.shrinkConfirmation {
+                    r.error = "the download has \(entries.count) entries, under half of the last good copy's \(r.entries); "
+                        + "the same download is accepted from \(seen.firstSeen.addingTimeInterval(Self.shrinkConfirmation))"
+                    return .kept(r.error!)
+                }
+            } else {
+                r.shrink = ListRecord.Shrink(digest: digest, entries: entries.count, firstSeen: now)
+                r.error = "the download has \(entries.count) entries, under half of the last good copy's \(r.entries)"
+                return .kept(r.error!)
+            }
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            try AtomicFile.write(data, to: copyURL(source), mode: 0o600)
+        } catch {
+            r.error = "can't store the copy: \(error)"
+            return .kept(r.error!)
+        }
+        r.etag = etag
+        r.lastModified = lastModified
+        r.fetchedAt = now
+        r.error = nil
+        r.shrink = nil
+        r.entries = entries.count
+        return .updated(entries)
     }
 
     func saveIndex() throws {

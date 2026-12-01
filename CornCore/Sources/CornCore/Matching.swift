@@ -42,6 +42,9 @@ extension WebRule {
     /// The domain a domain-only rule covers.
     public var domain: String? { domainOnly ? parts.host : nil }
 
+    /// The host part of the pattern, wildcards kept (for a whole-URL wildcard, the whole pattern).
+    var hostPattern: String { parts.host }
+
     /// Whether this rule can ever match an `http(s)` URL (`file://*` entries can't).
     public var isWebRule: Bool {
         let p = pattern.trimmingCharacters(in: .whitespaces).lowercased()

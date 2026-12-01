@@ -30,12 +30,16 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         self.clients = clients
         // The agent gets `Metering.silenceLimit` from now to send its first usage report.
         controller = DaemonController(state: try store.load(), engine: LockEngine(clock: .system()), lastUsageReport: Date())
-        if presets && controller.state.configuration.filters.isEmpty {
+        let missing = presets ? Filter.missingPresets(in: controller.state.configuration) : []
+        if !missing.isEmpty {
+            // One state change saved at once, so an interrupted start adds all of them or none, and the next
+            // start tries again.
+            var config = controller.state.configuration
+            config.filters += missing
             var rng = SystemRandomNumberGenerator()
-            for f in Filter.presets {
-                _ = controller.handle(.saveFilter(f), at: Date(), rng: &rng) { try store.save($0) }
-            }
-            say("added the built-in filters: \(controller.state.configuration.filters.map(\.name).joined(separator: ", "))")
+            let (reply, _) = controller.handle(.importConfiguration(config), at: Date(), rng: &rng) { try store.save($0) }
+            guard case .done = reply else { throw PresetError(description: "can't add the built-in filters: \(reply)") }
+            say("added the built-in filters: \(missing.map(\.name).joined(separator: ", "))")
         }
     }
 
@@ -145,6 +149,10 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         }
         lastActive = now
     }
+}
+
+struct PresetError: Error, CustomStringConvertible {
+    var description: String
 }
 
 extension DaemonRequest {

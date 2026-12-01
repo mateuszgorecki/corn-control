@@ -98,42 +98,81 @@ final class ResolverService: @unchecked Sendable {
             if let modified = r.lastModified { request.setValue(modified, forHTTPHeaderField: "If-Modified-Since") }
         }
         inFlight.insert(source)
-        session.dataTask(with: request) { [weak self] data, response, error in
-            let result: ListFetch
-            if let error {
-                result = .failed(error.localizedDescription)
-            } else if let http = response as? HTTPURLResponse {
-                switch http.statusCode {
-                case 304: result = .notModified
-                case 200..<300:
-                    result = .body(data ?? Data(), etag: http.value(forHTTPHeaderField: "ETag"),
-                                   lastModified: http.value(forHTTPHeaderField: "Last-Modified"))
-                default: result = .failed("HTTP \(http.statusCode)")
-                }
-            } else {
-                result = .failed("no HTTP response")
-            }
+        let task = session.dataTask(with: request)
+        task.delegate = CappedDownload(limit: ListCache.maxSize) { [weak self] result in
             guard let self else { return }
             self.queue.async { self.finish(source, result) }
-        }.resume()
+        }
+        task.resume()
     }
 
     private func finish(_ source: ListSource, _ result: ListFetch) {
         inFlight.remove(source)
-        do {
-            switch try cache.apply(result, for: source, at: Date()) {
-            case let .updated(list):
-                say("list \(source.url): \(list.count) entries")
-                entries[source] = list
-                rendered = nil
-                sync()
-            case .unchanged:
-                say("list \(source.url): not modified")
-            case let .kept(why):
-                say("list \(source.url): \(why); keeping the last good copy")
+        let outcome = cache.apply(result, for: source, at: Date())
+        if let problem = cache.indexError { say(problem) }
+        switch outcome {
+        case let .updated(list):
+            say("list \(source.url): \(list.count) entries")
+            entries[source] = list
+            rendered = nil
+            sync()
+        case .unchanged:
+            say("list \(source.url): not modified")
+        case let .kept(why):
+            say("list \(source.url): \(why); keeping the last good copy")
+        }
+    }
+}
+
+/// Collects one download and cancels it once it passes `limit` bytes, so a huge or endless list never
+/// fills memory.
+final class CappedDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let limit: Int
+    private let done: @Sendable (ListFetch) -> Void
+    private var data = Data()
+    private var tooLarge = false
+
+    init(limit: Int, done: @escaping @Sendable (ListFetch) -> Void) {
+        self.limit = limit
+        self.done = done
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if response.expectedContentLength > Int64(limit) {
+            tooLarge = true
+            completionHandler(.cancel)
+        } else {
+            completionHandler(.allow)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        guard !tooLarge else { return }
+        if data.count + chunk.count > limit {
+            tooLarge = true
+            data = Data()
+            dataTask.cancel()
+        } else {
+            data.append(chunk)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        if tooLarge {
+            done(.failed("the download is larger than \(limit >> 20) MiB"))
+        } else if let error {
+            done(.failed(error.localizedDescription))
+        } else if let http = task.response as? HTTPURLResponse {
+            switch http.statusCode {
+            case 304: done(.notModified)
+            case 200..<300:
+                done(.body(data, etag: http.value(forHTTPHeaderField: "ETag"),
+                           lastModified: http.value(forHTTPHeaderField: "Last-Modified")))
+            default: done(.failed("HTTP \(http.statusCode)"))
             }
-        } catch {
-            say("can't store the list \(source.url): \(error)")
+        } else {
+            done(.failed("no HTTP response"))
         }
     }
 }
