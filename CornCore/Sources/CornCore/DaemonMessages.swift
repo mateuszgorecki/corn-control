@@ -27,6 +27,8 @@ public enum DaemonRequest: Codable, Hashable, Sendable {
     case unlockFilter(filter: String, text: String?)
     /// Fetches the lists of every filter that is on now, instead of at their next refresh.
     case refreshFilters
+    /// Takes over from `corn-control-macos.sh` (`ScriptMigration`); `status` follows its progress.
+    case migrateFromScript
 }
 
 /// The daemon's answer.
@@ -190,6 +192,11 @@ public struct ResolverStatus: Codable, Hashable, Sendable {
         /// The resolver of `corn-control-macos.sh` is installed (the evidence); the daemon leaves it alone.
         case scriptInstall(String)
         case failed(String)
+        /// `cornctl migrate` is taking over from `corn-control-macos.sh` (the step it is at).
+        case migrating(String)
+        /// The last migration failed while the script is still installed (why; it says which resolver serves DNS:
+        /// the script's after a refusal or rollback, the daemon's after a failure past the handover).
+        case migrationFailed(String)
     }
 
     /// A filter change that loosens it and applies at `at`.
@@ -236,6 +243,8 @@ public struct ResolverStatus: Codable, Hashable, Sendable {
         case .noProtection: "off (no filter with resolver settings is on)"
         case let .scriptInstall(why): "not started: corn-control-macos.sh's resolver is installed (\(why))"
         case let .failed(why): "failed: \(why)"
+        case let .migrating(step): "migrating from corn-control-macos.sh: \(step)"
+        case let .migrationFailed(why): "migration from corn-control-macos.sh failed: \(why)"
         }
     }
 }

@@ -34,6 +34,8 @@ public struct ResolverPaths: Hashable, Sendable {
     /// The pf enable references the daemon took (`pfctl -E`), one per line (`PFEnableReferences`), so
     /// a later daemon can release them (`pfctl -X`) when the resolver goes.
     public var pfTokens: URL
+    /// The config of the migration's warm-up run (another loopback port), removed after it.
+    public var warmUpConfig: URL
 
     public init(store: URL, names: ResolverNames = .production) {
         self.names = names
@@ -46,6 +48,7 @@ public struct ResolverPaths: Hashable, Sendable {
         resolverCache = directory.appendingPathComponent("public-resolvers.md")
         cooldownState = store.appendingPathComponent("resolver-cooldown.json")
         pfTokens = directory.appendingPathComponent("pf-enable-tokens.txt")
+        warmUpConfig = directory.appendingPathComponent("dnscrypt-proxy-warmup.toml")
     }
 
     /// A resolver list file the service reads.
@@ -101,11 +104,12 @@ public enum DnscryptConfig {
     /// The config for `settings`: listen on 127.0.0.1:53, the encrypted upstream only, bootstrap and
     /// connectivity probe through the bootstrap addresses (the only plain DNS pf lets out), and the
     /// resolver files of `paths`.
-    public static func render(_ settings: ResolverSettings, paths: ResolverPaths) -> String {
+    /// `port` other than 53 is for the migration's warm-up, which runs next to the script's resolver.
+    public static func render(_ settings: ResolverSettings, paths: ResolverPaths, port: Int = 53) -> String {
         let bootstrap = settings.bootstrap.map { toml(IPAddress.endpoint($0, port: 53)) }.joined(separator: ", ")
         return """
             # Managed by corn-controld; edits are overwritten.
-            listen_addresses = ['127.0.0.1:53']
+            listen_addresses = ['127.0.0.1:\(port)']
             max_clients = 250
 
             server_names = [\(toml(settings.upstream))]
@@ -286,21 +290,79 @@ public enum ResolverJob {
     }
 }
 
-/// The resolver install of `corn-control-macos.sh`. While it is present the daemon runs no resolver of
-/// its own and leaves pf alone (migration comes later).
+/// The install of `corn-control-macos.sh`. While any of it is present the daemon runs no resolver of its
+/// own, leaves pf alone and writes no browser policy; `cornctl migrate` takes it over (`ScriptMigration`).
 public enum ScriptInstall {
-    public static let label = "local.corn-control.dnscrypt-proxy"
-    public static let files = [
-        "/Library/LaunchDaemons/local.corn-control.dnscrypt-proxy.plist",
-        "/usr/local/corn-control/bin/dnscrypt-proxy",
-        "/usr/local/corn-control/etc/dnscrypt-proxy.toml",
-    ]
+    /// The script's resolver job.
+    public static let label = ScriptLayout.resolverLabel
+    /// Its launchd jobs: the resolver, the guard that puts things back, the daily list update.
+    public static let labels = [ScriptLayout.resolverLabel, ScriptLayout.guardLabel, ScriptLayout.updateLabel]
+    /// The files that show it is installed (on the real system).
+    public static var files: [String] { ScriptLayout.production.evidenceFiles.map(\.path) }
 
-    /// What shows the script's install is there (its launchd job loaded, or one of its files), or `nil`.
-    public static func evidence(fileExists: (String) -> Bool, labelLoaded: (String) -> Bool) -> String? {
-        if labelLoaded(label) { return "launchd job \(label) is loaded" }
-        if let f = files.first(where: fileExists) { return "\(f) exists" }
+    /// What shows the script's install is there (one of its launchd jobs loaded, one of its files, or its
+    /// pf anchor), or `nil`.
+    public static func evidence(layout: ScriptLayout = .production, fileExists: (String) -> Bool, labelLoaded: (String) -> Bool,
+                                anchorPresent: (String) -> Bool = { _ in false }) -> String? {
+        if let l = labels.first(where: labelLoaded) { return "launchd job \(l) is loaded" }
+        if let f = layout.evidenceFiles.first(where: { fileExists($0.path) }) { return "\(f.path) exists" }
+        if anchorPresent(ScriptLayout.anchor) { return "the pf anchor \(ScriptLayout.anchor) is loaded" }
         return nil
+    }
+}
+
+/// Where `corn-control-macos.sh` put its files, under `root` (`/` on the real system; tests use a
+/// temporary folder).
+public struct ScriptLayout: Hashable, Sendable {
+    public static let resolverLabel = "local.corn-control.dnscrypt-proxy"
+    public static let guardLabel = "local.corn-control.guard"
+    public static let updateLabel = "local.corn-control.update"
+    /// Its pf anchor.
+    public static let anchor = "corn_control"
+    /// The commands it linked into `/usr/local/bin`.
+    public static let commands = ["corn-control-lock", "corn-control-unlock", "corn-control-update-blocklist"]
+
+    public static let production = ScriptLayout(root: URL(fileURLWithPath: "/", isDirectory: true))
+
+    /// `/usr/local/corn-control`: everything of the script but its launchd plists, links and policies.
+    public var prefix: URL
+    public var launchDaemons: URL
+    /// Where the script linked its commands.
+    public var links: URL
+
+    public init(root: URL) {
+        prefix = root.appendingPathComponent("usr/local/corn-control", isDirectory: true)
+        launchDaemons = root.appendingPathComponent("Library/LaunchDaemons", isDirectory: true)
+        links = root.appendingPathComponent("usr/local/bin", isDirectory: true)
+    }
+
+    public var bin: URL { prefix.appendingPathComponent("bin", isDirectory: true) }
+    public var etc: URL { prefix.appendingPathComponent("etc", isDirectory: true) }
+    public var binary: URL { bin.appendingPathComponent("dnscrypt-proxy") }
+    public var config: URL { etc.appendingPathComponent("dnscrypt-proxy.toml") }
+    /// Present while the script is locked (`corn-control-lock`).
+    public var lockMarker: URL { etc.appendingPathComponent("locked") }
+    /// The files `corn-control-lock` makes immutable, one path per line (`#` comments).
+    public var lockedFilesList: URL { etc.appendingPathComponent("locked-files") }
+    /// The user's extra blocked domains (with the script's canary domains).
+    public var extraBlocked: URL { etc.appendingPathComponent("extra-blocked.txt") }
+    public var allowedNames: URL { etc.appendingPathComponent("allowed-names.txt") }
+    /// The script's copies of the policy files it wrote (`<domain>.plist`) and of the files that were there
+    /// before (`<domain>.plist.orig`).
+    public var managedCopies: URL { etc.appendingPathComponent("managed", isDirectory: true) }
+    /// dnscrypt-proxy's cache of the public resolver list, and its signature.
+    public var resolverCache: URL { prefix.appendingPathComponent("var/public-resolvers.md") }
+    public var resolverCacheSignature: URL { prefix.appendingPathComponent("var/public-resolvers.md.minisig") }
+
+    public func plist(_ label: String) -> URL { launchDaemons.appendingPathComponent("\(label).plist") }
+    public func link(_ command: String) -> URL { links.appendingPathComponent(command) }
+
+    /// Files whose presence shows the script is installed.
+    public var evidenceFiles: [URL] {
+        ScriptInstall.labels.map(plist) + [
+            binary, bin.appendingPathComponent("corn-control-guard"), bin.appendingPathComponent("corn-control-update-blocklist"),
+            config, lockMarker, lockedFilesList,
+        ]
     }
 }
 

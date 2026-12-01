@@ -40,6 +40,9 @@ out="$(ctl status)"; echo "$out"
 grep -q "Social: blocking · locked" <<<"$out" || fail "Social should be blocking and locked"
 grep -q "Video: allowance, 7 min left" <<<"$out" || fail "Video should be metering with 7 min left"
 grep -q "Never · no lock" <<<"$out" || fail "Never should be inactive"
+# A dev daemon runs no resolver, so it refuses to take over from the script and says why.
+if out="$(ctl migrate 2>&1)"; then fail "migrate on a dev daemon succeeded: $out"; fi
+grep -q "refused.*dev mode" <<<"$out" || fail "migrate should be refused for dev mode: $out"
 
 if ctl remove-site Social social.example 2>"$work/err"; then fail "remove-site on a locked block succeeded"; fi
 grep -q "refused" "$work/err" || fail "remove-site should be refused: $(cat "$work/err")"

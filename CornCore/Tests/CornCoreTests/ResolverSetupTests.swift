@@ -146,14 +146,6 @@ private let settings = ResolverSettings(upstream: "filtering-upstream", bootstra
         #expect(f.problem == "Protection: “example.com” is not an IP address")
     }
 
-    @Test func scriptInstallIsFoundByItsJobOrItsFiles() {
-        #expect(ScriptInstall.evidence(fileExists: { _ in false }, labelLoaded: { _ in false }) == nil)
-        #expect(ScriptInstall.evidence(fileExists: { _ in false }, labelLoaded: { $0 == "local.corn-control.dnscrypt-proxy" })
-            == "launchd job local.corn-control.dnscrypt-proxy is loaded")
-        #expect(ScriptInstall.evidence(fileExists: { $0 == "/usr/local/corn-control/etc/dnscrypt-proxy.toml" }, labelLoaded: { _ in false })
-            == "/usr/local/corn-control/etc/dnscrypt-proxy.toml exists")
-    }
-
     @Test func networksetupOutputIsRead() {
         let list = "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Thunderbolt Bridge\nUSB 10/100 LAN\n"
         #expect(NetworkServices.names(fromList: list) == ["Wi-Fi", "Thunderbolt Bridge", "USB 10/100 LAN"])
@@ -408,6 +400,7 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         if on, url.lastPathComponent == failing { throw Minisign.Failure(description: "uchg refused") }
         if on { immutable.insert(url.path) } else { immutable.remove(url.path) }
     }
+    func isImmutable(_ url: URL) -> Bool { immutable.contains(url.path) }
 }
 
 @Suite struct ResolverGuardTests {

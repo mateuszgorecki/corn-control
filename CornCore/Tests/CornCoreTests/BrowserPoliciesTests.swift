@@ -234,6 +234,20 @@ final class FakePolicySystem: PolicySystem, @unchecked Sendable {
         #expect(system.reloads == 2)
     }
 
+    @Test func aRestoreRecreatesTheFolderTheSystemRemoved() throws {
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakePolicySystem()
+        try write(["HomepageLocation": "https://example.com"], to: paths.managedFile("test.chromium"))
+        let original = try Data(contentsOf: paths.managedFile("test.chromium"))
+        let g = makeGuard(system)
+        g.reconcile(protection: true)
+        // macOS cleared the whole folder at boot, then Protection went away.
+        try FileManager.default.removeItem(at: paths.managed)
+        g.reconcile(protection: false)
+        #expect(g.state == .off)
+        #expect(try Data(contentsOf: paths.managedFile("test.chromium")) == original)
+    }
+
     @Test func aDomainNoLongerTargetedGetsItsFileBack() throws {
         defer { try? FileManager.default.removeItem(at: dir) }
         let system = FakePolicySystem()
