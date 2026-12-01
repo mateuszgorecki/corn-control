@@ -40,6 +40,9 @@ targets:
             subpath: Contents/Library/LaunchAgents
     dependencies:
       - package: CornCore
+        product: CornCore
+      - package: CornCore
+        product: CornXPC
       - target: CornControlAgent
         embed: true
         copy:
@@ -97,6 +100,21 @@ targets:
         PRODUCT_NAME: corn-controld
         SKIP_INSTALL: YES
 
+  CornControlUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources:
+      - path: UITests
+        excludes:
+          - "*.sh"
+    dependencies:
+      - target: CornControl
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_PREFIX).uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: CornControl
+
 schemes:
   CornControl:
     build:
@@ -105,3 +123,12 @@ schemes:
     test:
       targets:
         - package: CornCore/CornCoreTests
+  # The UI test needs a dev daemon and a GUI session: run it through UITests/ui-test.sh.
+  CornControlUITests:
+    build:
+      targets:
+        CornControl: all
+        CornControlUITests: [test]
+    test:
+      targets:
+        - CornControlUITests

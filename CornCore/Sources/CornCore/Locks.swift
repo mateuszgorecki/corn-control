@@ -161,7 +161,8 @@ public enum ChangeClassifier {
 
     /// Every minute the old block covered is still covered, with an allowance no more generous.
     static func scheduleAtLeastAsStrict(old: Block, new: Block) -> Bool {
-        let oldRules = minuteRules(old), newRules = minuteRules(new)
+        // A schedule outside the week can't be compared: never call it stricter.
+        guard let oldRules = minuteRules(old), let newRules = minuteRules(new) else { return false }
         for m in 0..<minutesPerWeek {
             guard let o = oldRules[m] else { continue }
             guard let n = newRules[m] else { return false }
@@ -183,8 +184,11 @@ public enum ChangeClassifier {
         switch r { case .segment: 0; case .day: 1; case .week: 2 }
     }
 
-    static func minuteRules(_ b: Block) -> [Break?] {
+    /// The break rule at each minute of the week, `nil` entries outside the schedule; `nil` when a
+    /// segment lies outside the week.
+    static func minuteRules(_ b: Block) -> [Break?]? {
         if b.mode == .continuous { return Array(repeating: b.continuousBreak, count: minutesPerWeek) }
+        guard b.segments.allSatisfy(\.isInWeek) else { return nil }
         var map = [Break?](repeating: nil, count: minutesPerWeek)
         for s in b.segments {
             var m = s.start

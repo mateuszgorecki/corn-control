@@ -126,6 +126,10 @@ public struct DaemonController: Sendable {
             return unlock(ref, text: text, at: now, rng: &rng)
         case let .importConfiguration(new):
             return importConfiguration(new, at: now)
+        case let .saveBlock(block):
+            return save(block, at: now)
+        case let .deleteBlock(ref):
+            return delete(ref, at: now)
         }
     }
 
@@ -171,7 +175,7 @@ public struct DaemonController: Sendable {
             if let problem = install(configuration) { return .failed(problem) }
             return .done(message)
         case .needsUnlock:
-            return .refused("\(old.name) is locked and this change loosens it; run `cornctl unlock \(old.name)` first")
+            return .refused("\(old.name) is locked and this change loosens it; unlock it first")
         }
     }
 
@@ -207,10 +211,55 @@ public struct DaemonController: Sendable {
         } catch {
             switch error {
             case .lockWindow: return .refused("\(block.name) can't be unlocked at this time (lock window)")
-            case .noChallenge: return .failed("no challenge pending for \(block.name); run `cornctl unlock \(block.name)` first")
+            case .noChallenge: return .failed("no challenge pending for \(block.name); ask to unlock it first")
             case .wrongText: return .refused("wrong text for \(block.name)")
             }
         }
+    }
+
+    /// Creates `block`, or replaces the block with its ID if the lock rules allow the edit.
+    mutating func save(_ block: Block, at now: Date) -> DaemonReply {
+        var block = block
+        block.name = block.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !block.name.isEmpty else { return .failed("a block needs a name") }
+        let blocks = state.configuration.blocks
+        if blocks.contains(where: { $0.id != block.id && $0.name.caseInsensitiveCompare(block.name) == .orderedSame }) {
+            return .failed("a block named \(block.name) already exists")
+        }
+        if let problem = block.web.lazy.compactMap(\.problem).first ?? block.exceptions.lazy.compactMap(\.problem).first {
+            return .failed(problem)
+        }
+        var configuration = state.configuration
+        let existing = blocks.firstIndex(where: { $0.id == block.id })
+        if let i = existing { configuration.blocks[i] = block } else { configuration.blocks.append(block) }
+        // Validate before the lock rules look at the schedule, as import does.
+        if let problem = configuration.problems.first { return .failed(problem) }
+        if let i = existing {
+            let old = blocks[i]
+            if old == block { return .done("\(block.name) is unchanged") }
+            if engine.authorize(from: old, to: block, state: state.lockState(old.id), at: now) == .needsUnlock {
+                return .refused("\(old.name) is locked and this change loosens it; unlock it first")
+            }
+        }
+        if let problem = install(configuration) { return .failed(problem) }
+        return .done("saved \(block.name)")
+    }
+
+    /// Deletes a block if it isn't locked.
+    mutating func delete(_ ref: String, at now: Date) -> DaemonReply {
+        let i: Int
+        switch find(ref) {
+        case let .found(index): i = index
+        case let .failed(reply): return reply
+        }
+        let old = state.configuration.blocks[i]
+        if engine.authorizeDeletion(of: old, state: state.lockState(old.id), at: now) == .needsUnlock {
+            return .refused("\(old.name) is locked; unlock it before deleting it")
+        }
+        var configuration = state.configuration
+        configuration.blocks.remove(at: i)
+        if let problem = install(configuration) { return .failed(problem) }
+        return .done("deleted \(old.name)")
     }
 
     /// Replaces the configuration if no locked block gets looser or disappears.

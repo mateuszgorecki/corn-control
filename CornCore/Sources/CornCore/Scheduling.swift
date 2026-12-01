@@ -76,7 +76,7 @@ extension Block {
     public var coverage: [Bool] {
         if mode == .continuous { return Array(repeating: true, count: minutesPerWeek) }
         var map = Array(repeating: false, count: minutesPerWeek)
-        for s in segments {
+        for s in segments where s.isInWeek {
             var m = s.start
             for _ in 0..<s.duration { map[m] = true; m = (m + 1) % minutesPerWeek }
         }
@@ -87,7 +87,7 @@ extension Block {
     public var overlappingSegments: [Int] {
         var owner = Array(repeating: -1, count: minutesPerWeek)
         var bad = Set<Int>()
-        for (i, s) in segments.enumerated() {
+        for (i, s) in segments.enumerated() where s.isInWeek {
             var m = s.start
             for _ in 0..<s.duration {
                 if owner[m] >= 0 { bad.insert(i); bad.insert(owner[m]) } else { owner[m] = i }

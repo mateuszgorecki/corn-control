@@ -130,7 +130,7 @@ import Testing
         longer.lock = .randomText(length: 40, kind: .characters, hidden: true, clearOnError: true)
         #expect(c.handle(.importConfiguration(Configuration(blocks: [longer])), at: t0) == .done("imported 1 block"))
         #expect(c.state.lockState(short.id).challenge == nil)
-        #expect(c.handle(.unlock(block: "News", text: text), at: t0) == .failed("no challenge pending for News; run `cornctl unlock News` first"))
+        #expect(c.handle(.unlock(block: "News", text: text), at: t0) == .failed("no challenge pending for News; ask to unlock it first"))
         guard case .refused = c.handle(.setEnabled(block: "News", enabled: false), at: t0) else {
             Issue.record("the strengthened block must stay locked"); return
         }

@@ -12,6 +12,10 @@ public enum DaemonRequest: Codable, Hashable, Sendable {
     case unlock(block: String, text: String?)
     /// Replaces the whole configuration; every changed or removed block goes through the lock rules.
     case importConfiguration(Configuration)
+    /// Creates a block, or replaces the block with the same ID through the lock rules.
+    case saveBlock(Block)
+    /// Deletes a block; deleting a locked block needs an unlock.
+    case deleteBlock(String)
 }
 
 /// The daemon's answer.
