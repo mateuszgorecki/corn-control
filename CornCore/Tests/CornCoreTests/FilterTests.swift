@@ -505,6 +505,26 @@ import Testing
         #expect(d.problems.isEmpty)
     }
 
+    @Test func aLockWindowTheDaemonAcceptedNeverBlocksAnUnrelatedEdit() {
+        // Protection hides its window controls, so a window the editor would refuse must save as it is.
+        var protection = Filter.protection
+        protection.lockWindow = LockWindow(kind: .unlockableOnlyDuring, startMinute: 2_000, endMinute: 60, days: [])
+        // The daemon accepts it (validation is configuration-wide, so refusing it would block every later save).
+        #expect(Configuration(filters: [protection]).problems.isEmpty)
+        var d = FilterDraft(protection)
+        #expect(d.problems.isEmpty)
+        #expect(d.filter == protection)
+        #expect(d.addDomains("more.example", toAllowlist: false).isEmpty)
+        #expect(d.filter?.lockWindow == protection.lockWindow)
+        // A changed window is checked against the editor's rules.
+        d.lock.window.kind = .lockedDuring
+        #expect(d.problems == ["the lock window needs at least one day", "lock window start must be a time like 09:30"])
+        d.lock.window.days = [0]
+        d.lock.window.from = "22:00"
+        #expect(d.problems.isEmpty)
+        #expect(d.filter?.lockWindow == LockWindow(kind: .lockedDuring, startMinute: 22 * 60, endMinute: 60, days: [0]))
+    }
+
     @Test func formProblems() {
         var d = FilterDraft()
         d.lock.kind = .delay
