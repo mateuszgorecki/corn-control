@@ -19,10 +19,10 @@ setvbuf(stdout, nil, _IOLBF, 0)
 /// false (a dev test switch) runs none.
 /// `presets` gives a store without filters the built-in ones (production only: a dev store stays as tests
 /// set it up, so no list is fetched from the internet).
-/// `system` runs the resolver for real (production and the root test mode); without it only its files are
-/// written. `cooldown` is how long a loosening filter change waits.
+/// `system` runs the resolver and writes the browser policies for real (production and the root test mode,
+/// which uses test names and test preference domains); without it only the resolver's files are written. `cooldown` is how long a loosening filter change waits.
 func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID: UInt32? = nil,
-           backstop: Bool = true, presets: Bool = false, system: (any ResolverSystem)? = nil,
+           backstop: Bool = true, presets: Bool = false, system: SystemResolver? = nil,
            names: ResolverNames = .production, cooldown: TimeInterval = ResolverCooldown.standard) -> Never {
     let service: DaemonService
     do {
@@ -31,7 +31,9 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
         say("can't load the store in \(store.directory.path): \(error)")
         exit(1)
     }
+    // The root test mode writes test preference domains no browser reads.
     let resolver = ResolverService(queue: service.queue, store: store.directory, names: names, system: system,
+                                   policies: names == .test ? BrowserPolicies.test : BrowserPolicies.production,
                                    cooldown: cooldown) { service.resolverInputs() }
     service.resolver = resolver
     let listener = NSXPCListener(machServiceName: endpoint.serviceName)

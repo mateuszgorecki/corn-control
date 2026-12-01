@@ -14,7 +14,13 @@
 #      of the block starting, and resolves normally again within a few seconds of it ending;
 #   5. switching a filter off waits out the cooldown: its domain stays blocked, `cornctl status` shows the
 #      waiting change, and it resolves once the cooldown is over;
-#   6. with the daemon killed, the resolver and pf keep blocking.
+#   6. with the daemon killed, the resolver and pf keep blocking;
+#   7. the browser policies: the test preference domains pl.mateusz.corncontrol.test.gecko and
+#      pl.mateusz.corncontrol.test.chromium (no browser reads them) are in /Library/Managed Preferences with
+#      the policy keys, uchg, the foreign key seeded into the Chromium file before the start kept; a file
+#      removed while the daemon runs is back within one 30 s pass; once Protection is gone (taken out of the
+#      stopped daemon's state.json, then the cooldown) the Chromium file is the seeded one again, byte for
+#      byte, and the Gecko file, which wasn't there before, is removed.
 # pf's refusals are proven by the packet counters of the anchor's own rules (pfctl -vsr): a probe that gets
 # no answer must also be counted by the block rule for its protocol and port, so a network that already
 # blocks plain DNS before the machine doesn't pass for pf. Where plain DNS to 8.8.8.8 works before the test,
@@ -51,6 +57,9 @@ cooldown=20
 block_domain=example.org     # blocked by the block "Live"
 filter_domain=example.net    # blocked by the filter "Loosen"
 bootstrap=185.228.168.10     # the Protection filter's first bootstrap address
+managed="/Library/Managed Preferences"
+gecko_policy="$managed/pl.mateusz.corncontrol.test.gecko.plist"
+chromium_policy="$managed/pl.mateusz.corncontrol.test.chromium.plist"
 work="$(mktemp -d /private/var/tmp/corn-control-resolver.XXXXXX)"
 store="$work/store"
 resolver="$store/resolver"
@@ -79,6 +88,11 @@ cleanup() {
     if [[ -n "${servers// /}" ]]; then networksetup -setdnsservers "$svc" $servers; else networksetup -setdnsservers "$svc" Empty; fi
   done <"$dns_saved"
   dscacheutil -flushcache; killall -HUP mDNSResponder 2>/dev/null
+  # The test preference domains didn't exist before the test (checked), nor maybe the folder.
+  chflags nouchg "$gecko_policy" "$chromium_policy" 2>/dev/null
+  rm -f "$gecko_policy" "$chromium_policy"
+  (( managed_existed )) || rmdir "$managed" 2>/dev/null
+  killall cfprefsd 2>/dev/null
   chflags -R nouchg "$work" 2>/dev/null
   if (( restored )); then
     rm -rf "$work"
@@ -137,6 +151,11 @@ for f in /Library/LaunchDaemons/local.corn-control.dnscrypt-proxy.plist /usr/loc
   /usr/local/corn-control/etc/dnscrypt-proxy.toml; do
   [[ -e "$f" ]] && fail "corn-control-macos.sh's resolver is installed ($f); run this on a machine without it"
 done
+for f in "$gecko_policy" "$chromium_policy"; do
+  [[ -e "$f" ]] && fail "$f exists before the test; remove it (chflags nouchg, rm) or run this on a clean machine"
+done
+managed_existed=0
+[[ -d "$managed" ]] && managed_existed=1
 if lsof -nP -iUDP:53 2>/dev/null | awk 'NR>1 && $9 ~ /:53$/' | grep -q .; then fail "something already listens on port 53"; fi
 # Where plain DNS works before the test, step 3 also checks that it stops working; where the network
 # already blocks it, the rule counters alone tell pf's refusal from the network's.
@@ -163,6 +182,20 @@ while IFS= read -r svc; do
 done < <(services)
 trap cleanup EXIT
 
+# A Chromium policy file with a foreign key, as an admin might have left it, kept to compare after restore.
+mkdir -p "$managed"
+cat >"$chromium_policy" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>HomepageLocation</key><string>https://example.com/</string>
+  <key>DnsOverHttpsMode</key><string>secure</string>
+</dict>
+</plist>
+EOF
+cp -p "$chromium_policy" "$work/chromium-policy-seed.plist"
+
 cat >"$work/config.json" <<'EOF'
 {
   "version": 1,
@@ -185,10 +218,13 @@ cat >"$work/config.json" <<'EOF'
 EOF
 
 mkdir -p "$store"
-"$daemon" --dev "$store" --system --cooldown "$cooldown" --no-backstop >>"$work/daemon.out" 2>&1 &
-pid=$!
-for _ in $(seq 50); do ctl status >/dev/null 2>&1 && break; sleep 0.2; done
-ctl status >/dev/null || fail "daemon did not answer"
+start_daemon() {
+  "$daemon" --dev "$store" --system --cooldown "$cooldown" --no-backstop >>"$work/daemon.out" 2>&1 &
+  pid=$!
+  for _ in $(seq 50); do ctl status >/dev/null 2>&1 && break; sleep 0.2; done
+  ctl status >/dev/null || fail "daemon did not answer"
+}
+start_daemon
 ctl import --from "$work/config.json"
 
 echo "1. the daemon installs and starts dnscrypt-proxy"
@@ -267,5 +303,47 @@ stop
 sleep 3
 is_blocked "$block_domain" || fail "$block_domain is not blocked with the daemon gone"
 pf_refuses udp 53 "plain DNS to 8.8.8.8 with the daemon gone" plain_udp
+
+echo "7. the browser policies are written, put back and restored"
+# plist_value FILE KEYPATH prints the value (empty when missing).
+plist_value() { plutil -extract "$2" raw -o - "$1" 2>/dev/null || true; }
+for f in "$gecko_policy" "$chromium_policy"; do
+  [[ -f "$f" ]] || fail "$f was not written"
+  [[ "$(stat -f %Sf "$f")" == *uchg* ]] || fail "$f is not uchg"
+  if (echo "# tampered" >>"$f") 2>/dev/null; then fail "root could append to $f"; fi
+done
+[[ "$(plist_value "$gecko_policy" EnterprisePoliciesEnabled)" == true ]] || fail "the Gecko file lacks EnterprisePoliciesEnabled"
+[[ "$(plist_value "$gecko_policy" DNSOverHTTPS.Enabled)" == false ]] || fail "the Gecko file doesn't turn DoH off"
+[[ "$(plist_value "$chromium_policy" DnsOverHttpsMode)" == off ]] || fail "the Chromium file doesn't turn DoH off"
+[[ "$(plist_value "$chromium_policy" 'ExtensionSettings.*.blocked_permissions.1')" == vpnProvider ]] \
+  || fail "the Chromium file doesn't block VPN extensions"
+[[ "$(plist_value "$chromium_policy" HomepageLocation)" == "https://example.com/" ]] || fail "the Chromium file lost its foreign key"
+[[ -f "$store/policies/originals/pl.mateusz.corncontrol.test.chromium.plist.orig" ]] || fail "no .orig kept for the Chromium file"
+[[ -f "$store/policies/originals/pl.mateusz.corncontrol.test.gecko.none" ]] || fail "no .none kept for the Gecko file"
+start_daemon
+for _ in $(seq 60); do ctl status | grep -q "resolver: running" && break; sleep 1; done
+chflags nouchg "$gecko_policy"
+rm "$gecko_policy"
+start=$SECONDS
+for _ in $(seq 40); do [[ -f "$gecko_policy" ]] && break; sleep 1; done
+[[ -f "$gecko_policy" ]] || fail "the removed Gecko file is not back 40 s later"
+[[ "$(stat -f %Sf "$gecko_policy")" == *uchg* ]] || fail "the Gecko file put back is not uchg"
+echo "   the removed file is back after $((SECONDS - start)) s"
+stop
+jq 'del(.configuration.filters[] | select(.resolver != null))' "$store/state.json" >"$work/state.json" \
+  || fail "can't take Protection out of $store/state.json"
+cat "$work/state.json" >"$store/state.json"
+start_daemon
+start=$SECONDS
+for _ in $(seq $((cooldown + 45))); do
+  [[ ! -e "$gecko_policy" ]] && cmp -s "$chromium_policy" "$work/chromium-policy-seed.plist" && break
+  sleep 1
+done
+[[ ! -e "$gecko_policy" ]] || fail "the Gecko file, which wasn't there before, is still there $((SECONDS - start)) s after Protection went"
+cmp -s "$chromium_policy" "$work/chromium-policy-seed.plist" || fail "the Chromium file is not the seeded one again"
+[[ "$(stat -f %Sf "$chromium_policy")" != *uchg* ]] || fail "the restored Chromium file is still uchg"
+(( SECONDS - start >= cooldown - 1 )) || fail "the policies were restored after $((SECONDS - start)) s, before the cooldown"
+echo "   restored after $((SECONDS - start)) s"
+stop
 
 echo "resolver-live: ok"

@@ -46,6 +46,16 @@ public final class PolicyGuard {
         case off
         case scriptInstall(String)
         case failed(String)
+
+        /// One line for the log.
+        public var summary: String {
+            switch self {
+            case .applied: "written"
+            case .off: "off (Protection is not on)"
+            case let .scriptInstall(why): "left to corn-control-macos.sh (\(why))"
+            case let .failed(why): "failed: \(why)"
+            }
+        }
     }
 
     public let paths: PolicyPaths
