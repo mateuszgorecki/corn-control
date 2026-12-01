@@ -9,6 +9,10 @@ import CornXPC
 ///         [--tier2 ID[,ID…]]        dev test switch: ignore tier 1 for these bundle IDs, so tier 2 runs
 ///         [--assume-active]         dev test switch (Debug builds only): the user counts as active for metering
 ///
+/// Notices warn `NoticeLeadMinutes` (user default of the agent's bundle ID, default 5) before a block starts
+/// and when that much allowance is left: `defaults write <agent bundle ID> NoticeLeadMinutes -int 10`.
+/// The keys of posted notices live in `notices.json` (Application Support, or the dev directory).
+///
 /// In dev, start it with `open -n CornControlAgent.app --args --dev DIR` so macOS asks for Automation
 /// on behalf of the agent's own bundle, not the terminal.
 final class AgentDelegate: NSObject, NSApplicationDelegate {
@@ -21,10 +25,14 @@ final class AgentDelegate: NSObject, NSApplicationDelegate {
             var endpoint = DaemonEndpoint.production
             var forceTier2: Set<String> = []
             var assumeActive = false
+            let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            var noticeFile = support.appendingPathComponent(Bundle.main.bundleIdentifier ?? "CornControlAgent")
+                .appendingPathComponent("notices.json")
             if let i = args.firstIndex(of: "--dev"), i + 1 < args.count {
                 let dir = URL(fileURLWithPath: args[i + 1], isDirectory: true)
                 endpoint = .dev(directory: dir)
                 AgentLog.useFile(URL(fileURLWithPath: DaemonEndpoint.devPath(dir)).appendingPathComponent("agent.log"))
+                noticeFile = URL(fileURLWithPath: DaemonEndpoint.devPath(dir)).appendingPathComponent("notices.json")
                 if let j = args.firstIndex(of: "--tier2"), j + 1 < args.count {
                     forceTier2 = Set(args[j + 1].split(separator: ",").map(String.init))
                 }
@@ -46,7 +54,10 @@ final class AgentDelegate: NSObject, NSApplicationDelegate {
                 AgentLog.say("can't serve the block page on 127.0.0.1; browsers that refuse file:// will be closed")
             }
             self.server = server
-            let agent = Agent(feed: PolicyFeed(endpoint: endpoint), pages: pages, forceTier2: forceTier2, assumeActive: assumeActive)
+            let lead = UserDefaults.standard.integer(forKey: "NoticeLeadMinutes")
+            let agent = Agent(feed: PolicyFeed(endpoint: endpoint), pages: pages, noticeFile: noticeFile,
+                              noticeLeadMinutes: (1...120).contains(lead) ? lead : NoticeTiming.defaultLeadMinutes,
+                              forceTier2: forceTier2, assumeActive: assumeActive)
             agent.start()
             self.agent = agent
         }

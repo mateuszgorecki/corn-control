@@ -8,16 +8,14 @@ public struct UsageAccount: Sendable {
     public private(set) var state: DaemonState?
     public private(set) var meter = UsageMeter()
     /// Seconds taken from the meter for the report being sent.
-    public private(set) var inFlight: [UUID: TimeInterval] = [:]
+    public private(set) var inFlight: [AllowancePeriod: TimeInterval] = [:]
 
     public init() {}
 
     /// The policy at `date` from the last known daemon state plus unreported use; `nil` before the first answer.
     public func policy(at date: Date, clock: WeekClock) -> EffectivePolicy? {
         guard let state else { return nil }
-        var unreported = meter.pending
-        for (id, s) in inFlight { unreported[id, default: 0] += s }
-        let usage = state.usage.adding(unreported, configuration: state.configuration, at: date, clock: clock)
+        let usage = state.usage.adding(meter.pending).adding(inFlight)
         return EffectivePolicy(configuration: state.configuration, at: date, usage: usage, clock: clock)
     }
 
@@ -28,7 +26,7 @@ public struct UsageAccount: Sendable {
     }
 
     /// Moves the meter's seconds into `inFlight` and returns them for a report.
-    public mutating func takeReport() -> [UUID: TimeInterval] {
+    public mutating func takeReport() -> [AllowancePeriod: TimeInterval] {
         inFlight = meter.take()
         return inFlight
     }

@@ -58,10 +58,10 @@ public struct DaemonController: Sendable {
     /// Adds the agent's report to the ledger (capped by the wall-clock time since the previous report)
     /// and marks the agent alive. A clock that went back caps the report to nothing.
     mutating func record(_ report: UsageReport, at now: Date) {
-        let cap = meteredUntil.map { now.timeIntervalSince($0) } ?? 0
+        let since = meteredUntil ?? now
         lastUsageReport = now
         meteredUntil = now
-        _ = state.usage.record(report, cap: cap, policy: policy(at: now))
+        _ = state.usage.record(report, since: since, at: now, configuration: state.configuration, clock: clock)
     }
 
     public func status(at now: Date) -> StatusReport {
