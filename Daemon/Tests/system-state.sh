@@ -7,7 +7,8 @@
 # those tokens (-X). It never loads NAT, tables, options or pf.conf. The snapshot it then compares covers
 # everything a load could have touched: filter, NAT and dummynet rules, every anchor with its rules, NAT
 # rules, dummynet rules and tables, table contents, options (timeouts, limits, skipped interfaces, debug
-# level, the log interface without its counters) and whether pf is on.
+# level, the log interface without its counters) and whether pf is on. pf_dns_packets reads the anchor's
+# rule counters, so the test can tell that its probes hit the daemon's DNS rules.
 
 # pf_snapshot DIR: pf's state as pfctl shows it, into DIR/pf-*.txt. Fails when any of it can't be read.
 pf_snapshot() {
@@ -121,4 +122,33 @@ launchd_restore() {
   fi
   now="$(launchd_state "$1")" || { echo "RESTORE FAILED: can't read launchd's overrides for $1" >&2; return 1; }
   [[ "$now" == "$2" ]] || { echo "RESTORE FAILED: launchd has $1 $now, before the test it was $2" >&2; return 1; }
+}
+
+# pf_dns_packets ANCHOR ACTION PROTO PORT: how many packets the ANCHOR's DNS rule for PROTO (tcp, udp) and
+# PORT (53, 853) has matched, from its counters (pfctl -vsr). ACTION "block" is the rule refusing that port
+# to any address, "pass" the one letting it reach <dns_ok>. pfctl writes one rule per protocol and port,
+# the port by number or by its /etc/services name. Fails when pf can't be read or the rule isn't there, so
+# a missing rule (or one without counters) never counts as zero.
+pf_dns_packets() {
+  local anchor=$1 action=$2 proto=$3 port=$4 to name out
+  case "$action" in
+    block) to="any" ;;
+    pass) to="<dns_ok>" ;;
+    *) return 1 ;;
+  esac
+  case "$port" in
+    53) name=domain ;;
+    853) name=domain-s ;;
+    *) name=$port ;;
+  esac
+  out="$(pfctl -a "$anchor" -v -s rules 2>/dev/null)" || return 1
+  awk -v action="$action" -v proto="$proto" -v to="$to" -v port="$port" -v name="$name" '
+    /^[^[:space:]]/ {
+      rule = ($1 == action && index($0, " proto " proto " ") > 0 \
+        && (index($0 " ", " to " to " port = " port " ") > 0 || index($0 " ", " to " to " port = " name " ") > 0))
+      next
+    }
+    rule && /Packets:/ { found = 1; for (i = 1; i < NF; i++) if ($i == "Packets:") sum += $(i + 1) }
+    END { if (!found) exit 1; print sum + 0 }
+  ' <<<"$out"
 }

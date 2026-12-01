@@ -8,13 +8,18 @@
 #   1. the daemon downloads and verifies dnscrypt-proxy, starts it and reports `resolver: running`;
 #   2. the config, the pf rules, the plist, the binary and the files the resolver reads are uchg, and even
 #      root can't write to them;
-#   3. the system's DNS goes through 127.0.0.1, plain DNS to another server is refused by pf, and the
-#      bootstrap address still answers;
+#   3. the system's DNS goes through 127.0.0.1, plain DNS (UDP and TCP) and DoT to another server are
+#      refused by pf, and the bootstrap address is let through;
 #   4. a block's domain gets the block answer (while an allowed name still resolves) within a few seconds
 #      of the block starting, and resolves normally again within a few seconds of it ending;
 #   5. switching a filter off waits out the cooldown: its domain stays blocked, `cornctl status` shows the
 #      waiting change, and it resolves once the cooldown is over;
 #   6. with the daemon killed, the resolver and pf keep blocking.
+# pf's refusals are proven by the packet counters of the anchor's own rules (pfctl -vsr): a probe that gets
+# no answer must also be counted by the block rule for its protocol and port, so a network that already
+# blocks plain DNS before the machine doesn't pass for pf. Where plain DNS to 8.8.8.8 works before the test,
+# the same probe must also stop working; where the bootstrap address answers before, it must still answer.
+# No step needs plain DNS to anything but 127.0.0.1.
 # Step 4 also checks that a changed list reaches dnscrypt-proxy by SIGHUP: same PID, "Received SIGHUP" in
 # its log. Before anything changes it saves pf (filter, NAT and dummynet rules, every anchor, tables with
 # their addresses, options, on/off) and the test job's launchd override, and refuses to run when it
@@ -89,8 +94,26 @@ fail() {
   exit 1
 }
 ctl() { "$cornctl" --dev "$store" "$@"; }
-# A records SERVER NAME answers (empty when blocked or refused).
-dq() { dig +short +time=2 +tries=1 "@$1" "$2" A 2>/dev/null | grep -E '^[0-9]+(\.[0-9]+){3}$' || true; }
+# A records SERVER NAME answers (empty when blocked or refused); extra arguments go to dig (e.g. +tcp).
+dq() { dig +short +time=2 +tries=1 "@$1" "$2" A "${@:3}" 2>/dev/null | grep -E '^[0-9]+(\.[0-9]+){3}$' || true; }
+# Probes that succeed when they get through to 8.8.8.8: plain DNS over UDP and TCP, a DoT connection.
+plain_udp() { [[ -n "$(dq 8.8.8.8 apple.com)" ]]; }
+plain_tcp() { [[ -n "$(dq 8.8.8.8 apple.com +tcp)" ]]; }
+dot_connects() { nc -z -G 2 8.8.8.8 853 >/dev/null 2>&1; }
+# pf_refuses PROTO PORT WHAT PROBE...: PROBE must not get through and the anchor's block rule for PROTO and
+# PORT must count its packets, so the refusal is pf's own and not the network's.
+pf_refuses() {
+  local proto=$1 port=$2 what=$3 before after
+  shift 3
+  before="$(pf_dns_packets "$anchor" block "$proto" "$port")" \
+    || fail "can't read the counters of $anchor's block rule for $proto port $port"
+  if "$@"; then fail "$what still gets through"; fi
+  after="$(pf_dns_packets "$anchor" block "$proto" "$port")" \
+    || fail "can't read the counters of $anchor's block rule for $proto port $port"
+  (( after > before )) \
+    || fail "$what got no answer, but $anchor's block rule for $proto port $port counted none of it ($before -> $after packets): the refusal is not pf's"
+  echo "   $what: refused by pf ($proto port $port block rule: $before -> $after packets)"
+}
 resolves() { [[ -n "$(dq 127.0.0.1 "$1")" ]]; }
 # NAME gets dnscrypt-proxy's block answer at 127.0.0.1 (NOERROR with the "locally blocked" HINFO), while
 # an unrelated allowed name resolves at the same time, so a dead resolver doesn't pass for a block.
@@ -115,7 +138,15 @@ for f in /Library/LaunchDaemons/local.corn-control.dnscrypt-proxy.plist /usr/loc
   [[ -e "$f" ]] && fail "corn-control-macos.sh's resolver is installed ($f); run this on a machine without it"
 done
 if lsof -nP -iUDP:53 2>/dev/null | awk 'NR>1 && $9 ~ /:53$/' | grep -q .; then fail "something already listens on port 53"; fi
-[[ -n "$(dq 8.8.8.8 apple.com)" ]] || fail "plain DNS to 8.8.8.8 does not work before the test, so pf can't be checked"
+# Where plain DNS works before the test, step 3 also checks that it stops working; where the network
+# already blocks it, the rule counters alone tell pf's refusal from the network's.
+if plain_udp; then
+  echo "plain DNS to 8.8.8.8 works before the test: pf's refusal is checked by the answers and the rule counters"
+else
+  echo "plain DNS to 8.8.8.8 does not work before the test (blocked by the network): pf's refusal is checked by the rule counters"
+fi
+bootstrap_before=0
+if [[ -n "$(dq "$bootstrap" apple.com)" ]]; then bootstrap_before=1; fi
 
 # From here on the system changes; cleanup puts back each network service's DNS servers, pf's filter and
 # NAT rules, whether pf was on, and the test job's launchd override. Nothing starts unless all of it was
@@ -186,8 +217,19 @@ if [[ "$(cat "$pf_saved/pf-enabled.txt")" == 0 ]]; then
 else
   [[ ! -s "$resolver/pf-enable-tokens.txt" ]] || fail "pf was already on, yet the daemon took an enable reference"
 fi
-[[ -z "$(dq 8.8.8.8 apple.com)" ]] || fail "plain DNS to 8.8.8.8 still works"
-[[ -n "$(dq "$bootstrap" apple.com)" ]] || fail "the bootstrap address $bootstrap does not answer"
+pf_refuses udp 53 "plain DNS to 8.8.8.8 over UDP" plain_udp
+pf_refuses tcp 53 "plain DNS to 8.8.8.8 over TCP" plain_tcp
+pf_refuses tcp 853 "DoT to 8.8.8.8" dot_connects
+passed_before="$(pf_dns_packets "$anchor" pass udp 53)" || fail "can't read the counters of $anchor's pass rule for udp port 53"
+answer="$(dq "$bootstrap" apple.com)"
+passed_after="$(pf_dns_packets "$anchor" pass udp 53)" || fail "can't read the counters of $anchor's pass rule for udp port 53"
+(( passed_after > passed_before )) || fail "a query to the bootstrap address $bootstrap did not go through $anchor's pass rule"
+if (( bootstrap_before )); then
+  [[ -n "$answer" ]] || fail "the bootstrap address $bootstrap answered before the test, now it doesn't"
+else
+  echo "   the bootstrap address $bootstrap did not answer before the test either; only pf's pass rule is checked"
+fi
+echo "   the bootstrap address $bootstrap: let through by pf ($passed_before -> $passed_after packets)"
 is_blocked "$filter_domain" || fail "$filter_domain (filter Loosen) does not get the block answer"
 
 echo "4. a block's domain follows the block within seconds, reread by SIGHUP"
@@ -224,6 +266,6 @@ becomes_blocked "$block_domain" 10 || fail "$block_domain is not blocked after t
 stop
 sleep 3
 is_blocked "$block_domain" || fail "$block_domain is not blocked with the daemon gone"
-[[ -z "$(dq 8.8.8.8 apple.com)" ]] || fail "plain DNS to 8.8.8.8 works with the daemon gone"
+pf_refuses udp 53 "plain DNS to 8.8.8.8 with the daemon gone" plain_udp
 
 echo "resolver-live: ok"
