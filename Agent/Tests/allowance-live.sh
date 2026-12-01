@@ -10,8 +10,10 @@
 # Needs the same grants as dev-live.sh (Automation and Accessibility for CornControlAgent, Accessibility
 # for the process running the check). Takes about 3 minutes. Every tab it opens is closed again.
 #
-#   Agent/Tests/allowance-live.sh
+#   [AGENT_LOG=path] Agent/Tests/allowance-live.sh
 #
+# AGENT_LOG keeps a copy of the agent's log (e.g. to see which tier read Safari when Automation for the
+# agent is denied: the site must run out the same way).
 # Run checks.sh (or xcodebuild) and `swift build --product cornctl` in CornCore first.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -35,6 +37,7 @@ cleanup() {
     else echo "cleanup: Safari's front tab is not the test tab, left it" >&2; fi
   fi
   pkill -x Calculator 2>/dev/null || true
+  if [[ -n "${AGENT_LOG:-}" ]]; then cp "$store/agent.log" "$AGENT_LOG" 2>/dev/null || true; fi
   rm -rf "$work"
 }
 trap cleanup EXIT

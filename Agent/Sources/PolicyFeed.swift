@@ -10,10 +10,8 @@ final class PolicyFeed: @unchecked Sendable {
     private let client: DaemonClient
     private let queue = DispatchQueue(label: "pl.mateusz.corncontrol.agent.policy")
     private let lock = NSLock()
-    private var state: DaemonState?
-    private var meter = UsageMeter()
-    /// Seconds taken from the meter for the report being sent.
-    private var inFlight: [UUID: TimeInterval] = [:]
+    /// The daemon's state, the meter and the report in flight; every access holds `lock`.
+    private var account = UsageAccount()
     private var reachable: Bool?
     private var reportsFailing = false
     private var timers: [DispatchSourceTimer] = []
@@ -33,27 +31,20 @@ final class PolicyFeed: @unchecked Sendable {
 
     /// The policy at `date` from the last known daemon state plus unreported use; `nil` before the first answer.
     func policy(at date: Date) -> EffectivePolicy? {
-        let (state, unreported) = lock.withLock { () -> (DaemonState?, [UUID: TimeInterval]) in
-            var all = meter.pending
-            for (id, s) in inFlight { all[id, default: 0] += s }
-            return (state, all)
-        }
-        guard let state else { return nil }
         let clock = WeekClock.system()
-        let usage = state.usage.adding(unreported, configuration: state.configuration, at: date, clock: clock)
-        return EffectivePolicy(configuration: state.configuration, at: date, usage: usage, clock: clock)
+        return lock.withLock { account.policy(at: date, clock: clock) }
     }
 
     /// Counts one meter tick (see `UsageMeter.tick`); returns the blocks counted.
     func meter(elapsed: TimeInterval, idle: TimeInterval, app: AppIdentity?, url: String?, tabUnreadable: Bool,
                policy: EffectivePolicy) -> Set<UUID> {
-        lock.withLock { meter.tick(elapsed: elapsed, idle: idle, app: app, url: url, tabUnreadable: tabUnreadable, policy: policy) }
+        lock.withLock { account.tick(elapsed: elapsed, idle: idle, app: app, url: url, tabUnreadable: tabUnreadable, policy: policy) }
     }
 
     private func fetch() {
         do {
             guard case let .snapshot(s) = try client.send(.snapshot) else { throw UnexpectedReply() }
-            update(s)
+            logIfChanged(lock.withLock { account.update(s) }, s)
             if reachable != true { AgentLog.say("connected to \(client.endpoint.serviceName)") }
             reachable = true
         } catch {
@@ -64,35 +55,23 @@ final class PolicyFeed: @unchecked Sendable {
 
     /// Sends the counted use; on failure it goes back to the meter for the next report.
     private func report() {
-        let seconds = lock.withLock { () -> [UUID: TimeInterval] in
-            inFlight = meter.take()
-            return inFlight
-        }
+        let seconds = lock.withLock { account.takeReport() }
         do {
             guard case let .snapshot(s) = try client.send(.reportUsage(UsageReport(seconds: seconds, at: Date()))) else {
                 throw UnexpectedReply()
             }
-            // One lock section: no tick may see the seconds gone from `inFlight` but not yet in the ledger.
-            update(s) { inFlight = [:] }
+            // One mutation under the lock: no tick sees the seconds gone from `inFlight` but not yet in the ledger.
+            logIfChanged(lock.withLock { account.acknowledge(s) }, s)
             if reportsFailing { AgentLog.say("usage reports reach the daemon again") }
             reportsFailing = false
         } catch {
-            lock.withLock {
-                meter.restore(inFlight)
-                inFlight = [:]
-            }
+            lock.withLock { account.reportFailed() }
             if !reportsFailing { AgentLog.say("usage report failed, keeping the use for the next one: \(error)") }
             reportsFailing = true
         }
     }
 
-    /// Takes the daemon's state; `alongside` runs in the same lock section.
-    private func update(_ s: DaemonState, alongside: () -> Void = {}) {
-        let changed = lock.withLock { () -> Bool in
-            alongside()
-            defer { state = s }
-            return state?.configuration != s.configuration || state?.locks != s.locks
-        }
+    private func logIfChanged(_ changed: Bool, _ s: DaemonState) {
         if changed { AgentLog.say("policy source updated: \(s.configuration.blocks.count) blocks") }
     }
 

@@ -20,9 +20,8 @@ final class Agent {
         var lastFullScan: Date = .distantPast
         /// Index into `pages` of the first block page this browser accepted.
         var firstPage = 0
-        /// The front tab's URL from the last scan, and when it was read (for metering).
-        var frontURL: String?
-        var frontURLRead: Date = .distantPast
+        /// The front tab's URL from the last scan that read it, and when (for metering).
+        var front = FrontTabRecord()
     }
 
     private let feed: PolicyFeed
@@ -51,8 +50,6 @@ final class Agent {
     /// lands on the block page within 2 s of loading.
     private let fullScanInterval: TimeInterval = 10
     private let tier2Interval: TimeInterval = 0.5
-    /// A front tab URL older than this doesn't count for metering (the browser stopped answering).
-    private let frontURLMaxAge: TimeInterval = 3
 
     init(feed: PolicyFeed, pages: [BlockPage], forceTier2: Set<String> = [], assumeActive: Bool = false) {
         self.feed = feed
@@ -119,7 +116,11 @@ final class Agent {
             if let b = browsers[front.processIdentifier] {
                 // A browser whose front tab wasn't read lately (no tier reads it, or reads failed) counts
                 // against every web allowance: fail closed.
-                if now.timeIntervalSince(b.frontURLRead) <= frontURLMaxAge { url = b.frontURL } else { unreadable = true }
+                switch b.front.reading(at: now, tier: b.tiers.active(accessibilityTrusted: trusted)) {
+                case let .present(read): url = read
+                case .absent: break
+                case .unreadable: unreadable = true
+                }
             }
         }
         let counted = feed.meter(elapsed: elapsed, idle: idle, app: app, url: url, tabUnreadable: unreadable, policy: policy)
@@ -221,10 +222,7 @@ final class Agent {
     private func finished(pid: pid_t, tier: Tier, _ result: ScanResult) {
         guard var b = browsers[pid] else { return }
         b.scanning = false
-        if result.frontRead {
-            b.frontURL = result.frontURL
-            b.frontURLRead = Date()
-        }
+        b.front.record(read: result.frontRead, url: result.frontURL, at: Date())
         let before = b.tiers.active(accessibilityTrusted: trusted)
         if let outcome = result.outcome { b.tiers.record(outcome, for: tier) }
         if let page = result.acceptedPage, page != b.firstPage {

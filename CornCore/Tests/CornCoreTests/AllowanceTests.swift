@@ -258,6 +258,36 @@ import Testing
         #expect(c.policy(at: evening).isBlocked(url: "https://video.example/"))
     }
 
+    /// The same edit when another segment already uses the weekly key: the evening starts counting a period
+    /// that exists (no new key), and it must still start at the use the morning left.
+    @Test func resetEditCarriesUseIntoAKeyAnotherSegmentAlreadyUses() throws {
+        let perDay = Break.allowance(minutes: 5, reset: .day)
+        let locked = Block(name: "Video", mode: .scheduled, web: ["video.example"],
+                           segments: [Segment(day: 1, startMinute: 9 * 60, endMinute: 10 * 60, breakRule: perDay),
+                                      Segment(day: 1, startMinute: 13 * 60, endMinute: 14 * 60, breakRule: .allowance(minutes: 5, reset: .week)),
+                                      Segment(day: 1, startMinute: 17 * 60, endMinute: 23 * 60, breakRule: perDay)],
+                           lock: .delay(minutes: 60))
+        let morning = local(2026, 12, 1, 9, 30), noon = local(2026, 12, 1, 12, 0), evening = local(2026, 12, 1, 18, 0)
+        let day = try #require(locked.allowancePeriod(at: morning, clock: warsaw)).period
+        var weekly = locked
+        weekly.segments[2].breakRule = .allowance(minutes: 5, reset: .week)
+        #expect(ChangeClassifier.isTightening(from: locked, to: weekly))
+
+        var c = controller([locked], usage: [day: 300], reported: noon)
+        #expect(c.handle(.saveBlock(weekly), at: noon) == .done("saved Video"))
+        #expect(c.state.usage[AllowancePeriod(blockID: locked.id, reset: .week, start: warsaw.startOfWeek(noon))] == 300)
+        _ = c.handle(report([:], at: evening), at: evening)
+        #expect(c.status(at: evening).blocks[0].activity == .allowanceUsedUp)
+        #expect(c.policy(at: evening).isBlocked(url: "https://video.example/"))
+
+        // An edit that leaves every minute on the period it counted before moves nothing (here: fewer minutes).
+        var fewer = locked
+        fewer.segments[1].breakRule = .allowance(minutes: 3, reset: .week)
+        var c2 = controller([locked], usage: [day: 300], reported: noon)
+        #expect(c2.handle(.saveBlock(fewer), at: noon) == .done("saved Video"))
+        #expect(c2.state.usage == [day: 300])
+    }
+
     /// A report whose save fails is rolled back with the cap's watermark, so the agent's retry (the same
     /// seconds plus new ones) is capped from the last saved report and nothing is lost.
     @Test func failedSaveKeepsTheCapWatermark() {
@@ -272,6 +302,49 @@ import Testing
         let retried = c.handle(report([video.id: 10], at: t0 + 10), at: t0 + 10, rng: &rng) { _ in }
         #expect(retried.changed)
         #expect(c.state.usage[period] == 10)
+    }
+
+    /// The agent's use changes hands (meter → report in flight → the daemon's ledger) without the policy
+    /// ever showing more allowance left than the step before, also with ticks between taking and
+    /// acknowledging a report.
+    @Test func acknowledgingAReportNeverRestoresAllowance() throws {
+        let video = Block(name: "Video", web: ["video.example"], continuousBreak: .allowance(minutes: 5, reset: .day))
+        var daemon = controller([video], reported: t0)
+        var account = UsageAccount()
+        account.update(daemon.state)
+        var last = TimeInterval.infinity
+        func remaining(_ at: Date) throws -> TimeInterval {
+            let policy = try #require(account.policy(at: at, clock: warsaw))
+            guard case let .metering(_, left) = policy.active[0].state else { return 0 }
+            return left
+        }
+        func step(_ at: Date, _ why: Comment) throws {
+            let now = try remaining(at)
+            #expect(now <= last, why)
+            last = now
+        }
+        func tick(_ at: Date) throws {
+            let policy = try #require(account.policy(at: at, clock: warsaw))
+            _ = account.tick(elapsed: 1, idle: 0, app: nil, url: "https://video.example/", tabUnreadable: false, policy: policy)
+            try step(at, "tick")
+        }
+        try step(t0, "start")
+        for s in 1...3 { try tick(t0 + TimeInterval(s)) }
+        #expect(try remaining(t0 + 3) == 297)
+        let seconds = account.takeReport()
+        try step(t0 + 3, "report taken")
+        try tick(t0 + 4)  // a tick while the report is on its way
+        _ = daemon.handle(report(seconds, at: t0 + 4), at: t0 + 4)
+        account.acknowledge(daemon.state)
+        try step(t0 + 4, "acknowledged")
+        #expect(try remaining(t0 + 4) == 296)
+
+        // A failed report keeps its seconds in the meter.
+        try tick(t0 + 5)
+        _ = account.takeReport()
+        account.reportFailed()
+        try step(t0 + 5, "report failed")
+        #expect(try remaining(t0 + 5) == 295)
     }
 
     // MARK: Agent meter
