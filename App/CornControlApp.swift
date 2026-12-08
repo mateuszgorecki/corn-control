@@ -21,10 +21,13 @@ struct CornControlApp: App {
     @State private var model: DaemonModel
     /// Registers the daemon and the agent with `SMAppService`, except in dev mode.
     @State private var services: ServicesModel
+    /// Sparkle's updater, except in dev mode.
+    @State private var updates: Updates
 
     init() {
         let model = DaemonModel()
-        let services = ServicesModel(managed: DaemonModel.endpoint() == .production)
+        let production = DaemonModel.endpoint() == .production
+        let services = ServicesModel(managed: production)
         // Unregister once the daemon is uninstalled, unless this launch registered the services again: then
         // the user decides in the uninstall sheet (unregister, or set up again).
         model.onUninstalled = { [weak services] in
@@ -34,6 +37,7 @@ struct CornControlApp: App {
         }
         _model = State(initialValue: model)
         _services = State(initialValue: services)
+        _updates = State(initialValue: Updates(running: production))
     }
 
     var body: some Scene {
@@ -41,8 +45,11 @@ struct CornControlApp: App {
             MainView(model: model, services: services)
                 .frame(minWidth: 620, minHeight: 420)
         }
+        .commands {
+            CommandGroup(after: .appInfo) { CheckForUpdatesButton(updates: updates) }
+        }
         MenuBarExtra {
-            MenuBarContent(model: model, services: services)
+            MenuBarContent(model: model, services: services, updates: updates)
         } label: {
             // The least allowance left among blocks counting one, next to the icon.
             if let left = model.status?.leastAllowanceLeft {
@@ -131,6 +138,7 @@ extension UninstallStatus {
 struct MenuBarContent: View {
     let model: DaemonModel
     let services: ServicesModel
+    let updates: Updates
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -160,6 +168,7 @@ struct MenuBarContent: View {
             openWindow(id: "main")
             NSApplication.shared.activate(ignoringOtherApps: true)
         }
+        CheckForUpdatesButton(updates: updates)
         Button("Quit corn-control") { NSApplication.shared.terminate(nil) }
     }
 }
