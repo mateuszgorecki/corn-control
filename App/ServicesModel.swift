@@ -4,7 +4,9 @@ import ServiceManagement
 import SwiftUI
 
 /// The daemon and the agent as `SMAppService` services: registers them on launch when they aren't yet,
-/// and re-reads their state whenever the app becomes active (e.g. back from System Settings).
+/// and re-reads their state whenever the app becomes active (e.g. back from System Settings) and every few
+/// seconds. `enabled` only means allowed: macOS may leave an approved agent unstarted until the next login,
+/// so the app asks launchd whether the agent runs and, when it doesn't, starts it (`AgentStart`).
 /// Dev mode (`--dev DIR`) manages nothing: the dev daemon and agent are started by hand.
 /// Both are unregistered only once the daemon says it is uninstalled (`UninstallStatus.done`): removing
 /// the daemon any earlier would bypass the locks.
@@ -16,8 +18,15 @@ final class ServicesModel {
         let title: String
         let service: SMAppService
         var state: ServiceState
-        /// Why the last registration failed, in words; `nil` after a success.
+        /// Why the last registration (or, for the agent, the last start) failed, in words; `nil` after a success.
         var problem: String?
+        /// The agent only: whether launchd runs it, `nil` before the app asked.
+        var run: JobRun?
+
+        /// The line after the title: the `SMAppService` state, for the agent also whether it runs.
+        var line: String { id == "agent" ? state.agentLine(run: run) : state.summary }
+        /// Allowed and, for the agent, running.
+        var isUp: Bool { state == .enabled && (id != "agent" || run?.isRunning == true) }
     }
 
     /// Whether this app instance manages the services (production) or not (dev mode).
@@ -32,8 +41,16 @@ final class ServicesModel {
     /// Both services were unregistered after the uninstall.
     private(set) var unregistered = false
 
+    /// Ways of starting the agent tried since it last ran (cleared when it runs or the user asks again).
+    private var startsTried: Set<AgentStart> = []
+    private var poll: Timer?
+
     static let daemonPlist = "pl.mateusz.corncontrol.daemon.plist"
     static let agentPlist = "pl.mateusz.corncontrol.agent.plist"
+    /// The agent's launchd label (`Label` in its plist).
+    static let agentLabel = "pl.mateusz.corncontrol.agent"
+    /// How often the app re-reads the services' state while its process runs.
+    static let pollInterval: TimeInterval = 5
 
     init(managed: Bool) {
         self.managed = managed
@@ -49,25 +66,114 @@ final class ServicesModel {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
+        // Approval happens in System Settings, often without coming back to this app: keep looking.
+        poll = Timer.scheduledTimer(withTimeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
     }
 
-    /// Every managed service is registered and allowed to run.
-    var allRunning: Bool { services.allSatisfy { $0.state == .enabled } }
+    /// Every managed service is allowed to run, and the agent runs.
+    var allRunning: Bool { services.allSatisfy(\.isUp) }
+
+    /// The agent is allowed but launchd doesn't run it.
+    var agentStalled: Bool { services.contains { $0.id == "agent" && $0.state == .enabled && $0.run?.isRunning == false } }
 
     /// Some service waits for the user in System Settings → Login Items.
     var needsApproval: Bool { services.contains { $0.state.needsApproval } }
 
-    /// Re-reads each service's state.
+    /// Re-reads each service's state, asks launchd whether the agent runs, and starts an allowed agent that doesn't.
     func refresh() {
+        guard managed else { return }
+        readStates()
+        startAgentIfStalled()
+    }
+
+    private func readStates() {
         for i in services.indices {
             let state = ServiceState(rawStatus: services[i].service.status.rawValue)
             if state != services[i].state || !didLogStates {
                 Self.note("service \(services[i].id): \(state.summary)")
             }
+            if state != services[i].state { startsTried = [] }
             services[i].state = state
-            if services[i].state == .enabled || services[i].state == .requiresApproval { services[i].problem = nil }
+            if services[i].id == "agent" { readAgentRun(at: i) }
+            if services[i].state == .requiresApproval || (services[i].state == .enabled && services[i].run?.isRunning != false) {
+                services[i].problem = nil
+            }
         }
         didLogStates = true
+    }
+
+    private func readAgentRun(at i: Int) {
+        guard services[i].state == .enabled else { services[i].run = nil; return }
+        let r = Self.launchctl("print", "\(Self.guiDomain)/\(Self.agentLabel)")
+        let run = JobRun(printStatus: r.status, output: r.output)
+        if run != services[i].run, !(run.isRunning && services[i].run?.isRunning == true) {
+            Self.note("agent run: \(services[i].state.agentLine(run: run))")
+        }
+        if run.isRunning { startsTried = [] }
+        services[i].run = run
+    }
+
+    /// Tries the next way of starting an allowed agent that launchd doesn't run, one per refresh, so the
+    /// following refresh sees its effect; gives up (with the reason in the line) once every way was tried.
+    private func startAgentIfStalled() {
+        guard let i = services.firstIndex(where: { $0.id == "agent" }), let run = services[i].run else { return }
+        guard let step = AgentStart.next(service: services[i].state, run: run, tried: startsTried) else {
+            if !run.isRunning, !startsTried.isEmpty, services[i].problem == nil {
+                services[i].problem = "macOS didn't start it; log out and back in"
+            }
+            return
+        }
+        startsTried.insert(step)
+        Self.note("agent start: \(step.rawValue)")
+        let failure: String?
+        switch step {
+        case .register:
+            do { try services[i].service.register(); failure = nil } catch {
+                // Already registered is expected here: the point is the load it may trigger.
+                failure = (error as NSError).code == Int(kSMErrorAlreadyRegistered) ? nil : Self.describe(error)
+            }
+        case .bootstrap:
+            let plist = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents/\(Self.agentPlist)")
+            let r = Self.launchctl("bootstrap", Self.guiDomain, plist.path)
+            failure = r.status == 0 ? nil : "launchctl bootstrap: \(Self.lastLine(r.output, status: r.status))"
+        case .kickstart:
+            let r = Self.launchctl("kickstart", "\(Self.guiDomain)/\(Self.agentLabel)")
+            failure = r.status == 0 ? nil : "launchctl kickstart: \(Self.lastLine(r.output, status: r.status))"
+        }
+        if let failure { Self.note("agent start \(step.rawValue) failed: \(failure)", error: true) }
+        readStates()
+        if !(services[i].run?.isRunning ?? false), let failure {
+            services[i].problem = "couldn't start it: \(failure); log out and back in"
+        }
+    }
+
+    /// Starts the agent again from the first way, after the user asked to.
+    func startAgent() {
+        startsTried = []
+        refresh()
+    }
+
+    /// The user's launchd session domain.
+    static var guiDomain: String { "gui/\(getuid())" }
+
+    /// Runs `/bin/launchctl` and returns its exit status and combined output.
+    static func launchctl(_ args: String...) -> (status: Int32, output: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do { try p.run() } catch { return (-1, "\(error)") }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+
+    private static func lastLine(_ output: String, status: Int32) -> String {
+        output.split(whereSeparator: \.isNewline).last.map(String.init) ?? "exit \(status)"
     }
 
     /// Registers each service that isn't registered yet; a failure is kept in words next to its service.
@@ -148,9 +254,9 @@ struct ServicesView: View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(model.services) { s in
                 HStack(alignment: .firstTextBaseline) {
-                    Image(systemName: s.state == .enabled ? "checkmark.circle.fill" : "exclamationmark.circle")
-                        .foregroundStyle(s.state == .enabled ? .green : .orange)
-                    Text("\(s.title): \(s.state.summary)")
+                    Image(systemName: s.isUp ? "checkmark.circle.fill" : "exclamationmark.circle")
+                        .foregroundStyle(s.isUp ? .green : .orange)
+                    Text("\(s.title): \(s.line)")
                         .accessibilityIdentifier("service.\(s.id)")
                     if let problem = s.problem {
                         Text("(\(problem))").foregroundStyle(.red)
@@ -171,6 +277,10 @@ struct ServicesView: View {
                     }
                     if model.services.contains(where: { $0.state.needsRegistration }) {
                         Button("Register Again") { model.registerMissing() }
+                    }
+                    if model.agentStalled {
+                        Button("Start Agent") { model.startAgent() }
+                            .accessibilityIdentifier("service.startAgent")
                     }
                     Button("Check Again") { model.refresh() }
                 }

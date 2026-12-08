@@ -63,3 +63,71 @@ import Testing
         #expect(serviceErrorText(code: 99) == nil)
     }
 }
+
+@Suite struct AgentRunTests {
+    /// Trimmed `launchctl print gui/502/<label>` output, synthetic label.
+    static let running = """
+    gui/502/test.corn.agent = {
+    \tactive count = 1
+    \ttype = LaunchAgent
+    \tstate = running
+
+    \tprogram = /Applications/Test.app/Contents/MacOS/Agent
+    \tendpoints = {
+    \t\t"test.corn.agent.xpc" = {
+    \t\t\tport = 0x1234
+    \t\t\tactive = 0
+    \t\t\tstate = not running
+    \t\t}
+    \t}
+    \truns = 1
+    \tpid = 509
+    \timmediate reason = non-ipc demand
+    }
+    """
+
+    @Test func readsARunningJobAndItsPid() {
+        #expect(JobRun(printStatus: 0, output: Self.running) == .running(pid: 509))
+        #expect(JobRun(printStatus: 0, output: Self.running).isRunning)
+    }
+
+    @Test func nestedStateDoesNotCount() {
+        let stopped = Self.running.replacingOccurrences(of: "\tstate = running", with: "\tstate = not running")
+            .replacingOccurrences(of: "\tpid = 509\n", with: "")
+        #expect(JobRun(printStatus: 0, output: stopped) == .stopped)
+        let noTop = Self.running.replacingOccurrences(of: "\tstate = running\n", with: "")
+        #expect(JobRun(printStatus: 0, output: noTop) == .unknown("launchctl printed no state"))
+    }
+
+    @Test func aMissingJobIsNotLoaded() {
+        let missing = "Bad request.\nCould not find service \"test.corn.agent\" in domain for user gui: 502\n"
+        #expect(JobRun(printStatus: 113, output: missing) == .notLoaded)
+        #expect(JobRun(printStatus: 1, output: "Bad request.\nsomething else\n") == .unknown("something else"))
+        #expect(JobRun(printStatus: 5, output: "") == .unknown("launchctl exited with 5"))
+    }
+
+    @Test func startsAnAllowedAgentThatLaunchdLeftOut() {
+        // Approved in Login Items, but not in the session until the next login: register again, then bootstrap.
+        #expect(AgentStart.next(service: .enabled, run: .notLoaded, tried: []) == .register)
+        #expect(AgentStart.next(service: .enabled, run: .notLoaded, tried: [.register]) == .bootstrap)
+        #expect(AgentStart.next(service: .enabled, run: .notLoaded, tried: [.register, .bootstrap]) == nil)
+        #expect(AgentStart.next(service: .enabled, run: .stopped, tried: [.register]) == .kickstart)
+        #expect(AgentStart.next(service: .enabled, run: .stopped, tried: [.kickstart]) == nil)
+    }
+
+    @Test func leavesARunningOrUnapprovedAgentAlone() {
+        #expect(AgentStart.next(service: .enabled, run: .running(pid: 7), tried: []) == nil)
+        #expect(AgentStart.next(service: .enabled, run: .unknown("x"), tried: []) == nil)
+        for s in [ServiceState.requiresApproval, .notRegistered, .notFound, .unknown(9)] {
+            #expect(AgentStart.next(service: s, run: .notLoaded, tried: []) == nil)
+        }
+    }
+
+    @Test func theLineSaysWhetherTheAgentRuns() {
+        #expect(ServiceState.enabled.agentLine(run: .running(pid: 1)) == "running")
+        #expect(ServiceState.enabled.agentLine(run: .stopped) == "allowed, but not running")
+        #expect(ServiceState.enabled.agentLine(run: .notLoaded) == "allowed, but not started in this session")
+        #expect(ServiceState.enabled.agentLine(run: .unknown("x")).contains("can't tell"))
+        #expect(ServiceState.requiresApproval.agentLine(run: .notLoaded) == ServiceState.requiresApproval.summary)
+    }
+}
