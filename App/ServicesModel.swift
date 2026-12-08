@@ -44,11 +44,15 @@ final class ServicesModel {
     /// Ways of starting the agent tried since it last ran (cleared when it runs or the user asks again).
     private var startsTried: Set<AgentStart> = []
     private var poll: Timer?
+    /// The agent check running off the main thread (launchctl, a start and its wait), if any.
+    private var agentCheck: Task<Void, Never>?
+    /// A refresh came in while a check ran: check once more when it ends.
+    private var checkAgain = false
 
-    static let daemonPlist = "pl.mateusz.corncontrol.daemon.plist"
-    static let agentPlist = "pl.mateusz.corncontrol.agent.plist"
+    nonisolated static let daemonPlist = "pl.mateusz.corncontrol.daemon.plist"
+    nonisolated static let agentPlist = "pl.mateusz.corncontrol.agent.plist"
     /// The agent's launchd label (`Label` in its plist).
-    static let agentLabel = "pl.mateusz.corncontrol.agent"
+    nonisolated static let agentLabel = "pl.mateusz.corncontrol.agent"
     /// How often the app re-reads the services' state while its process runs.
     static let pollInterval: TimeInterval = 5
 
@@ -81,13 +85,15 @@ final class ServicesModel {
     /// Some service waits for the user in System Settings → Login Items.
     var needsApproval: Bool { services.contains { $0.state.needsApproval } }
 
-    /// Re-reads each service's state, asks launchd whether the agent runs, and starts an allowed agent that doesn't.
+    /// Re-reads each service's state, then (off the main thread) asks launchd whether the agent runs and
+    /// starts an allowed agent that doesn't; the result is published here on the main actor.
     func refresh() {
         guard managed else { return }
         readStates()
-        startAgentIfStalled()
+        checkAgent()
     }
 
+    /// The `SMAppService` states only; the agent's launchd state comes from `checkAgent()`.
     private func readStates() {
         for i in services.indices {
             let state = ServiceState(rawStatus: services[i].service.status.rawValue)
@@ -97,7 +103,7 @@ final class ServicesModel {
             // A new agent state (approval above all) starts a fresh round of attempts; the daemon's doesn't.
             if services[i].id == "agent", state != services[i].state { startsTried = [] }
             services[i].state = state
-            if services[i].id == "agent" { readAgentRun(at: i) }
+            if services[i].id == "agent", state != .enabled { services[i].run = nil }
             if services[i].state == .requiresApproval || (services[i].state == .enabled && services[i].run?.isRunning != false) {
                 services[i].problem = nil
             }
@@ -105,20 +111,28 @@ final class ServicesModel {
         didLogStates = true
     }
 
-    private func readAgentRun(at i: Int) {
-        guard services[i].state == .enabled else { services[i].run = nil; return }
-        let run = Self.agentRun()
-        if run != services[i].run, !(run.isRunning && services[i].run?.isRunning == true) {
-            Self.note("agent run: \(services[i].state.agentLine(run: run))")
+    /// Starts one agent check, or asks for another one after the check that is running.
+    private func checkAgent() {
+        guard agentCheck == nil else { checkAgain = true; return }
+        agentCheck = Task { [weak self] in
+            await self?.runAgentCheck()
+            guard let self else { return }
+            agentCheck = nil
+            if checkAgain {
+                checkAgain = false
+                checkAgent()
+            }
         }
-        if run.isRunning { startsTried = [] }
-        services[i].run = run
     }
 
-    /// Tries the next way of starting an allowed agent that launchd doesn't run, one per refresh, so the
-    /// following refresh sees its effect; once every way was tried, the line says to log out and back in.
-    private func startAgentIfStalled() {
-        guard let i = services.firstIndex(where: { $0.id == "agent" }), let run = services[i].run else { return }
+    /// Reads launchd off the main thread and, for an allowed agent that doesn't run, tries the next way of
+    /// starting it, one per check, so the following check sees its effect; once every way was tried, the
+    /// line says to log out and back in.
+    private func runAgentCheck() async {
+        guard let i = services.firstIndex(where: { $0.id == "agent" }), services[i].state == .enabled else { return }
+        let run = await Self.offMain { Self.agentRun() }
+        publish(run, at: i)
+        guard let run = services[i].run else { return }  // no longer enabled meanwhile
         guard let step = AgentStart.next(service: services[i].state, run: run, tried: startsTried) else {
             if !run.isRunning, !startsTried.isEmpty, services[i].problem == nil {
                 services[i].problem = "macOS didn't start it; log out and back in"
@@ -126,11 +140,25 @@ final class ServicesModel {
             return
         }
         startsTried.insert(step)
-        let failure = Self.perform(step, on: services[i].service)
+        let result = await Self.offMain { Self.perform(step) }
         readStates()
-        if !(services[i].run?.isRunning ?? false), let failure {
+        publish(result.run, at: i)
+        if !(services[i].run?.isRunning ?? false), let failure = result.failure {
             services[i].problem = "couldn't start it: \(failure); log out and back in"
         }
+    }
+
+    /// Takes launchd's word on the agent, unless its service stopped being allowed while launchd was asked.
+    private func publish(_ run: JobRun, at i: Int) {
+        guard services[i].state == .enabled else { services[i].run = nil; return }
+        if run != services[i].run, !(run.isRunning && services[i].run?.isRunning == true) {
+            Self.note("agent run: \(services[i].state.agentLine(run: run))")
+        }
+        if run.isRunning {
+            startsTried = []
+            services[i].problem = nil
+        }
+        services[i].run = run
     }
 
     /// Starts the agent again from the first way, after the user asked to.
@@ -139,14 +167,21 @@ final class ServicesModel {
         refresh()
     }
 
-    /// Runs one way of starting the agent and waits briefly for launchd to show the job; returns why it
-    /// failed, in words, or `nil`. Each step goes to the log and stdout (`--restart-agent-service`).
-    static func perform(_ step: AgentStart, on agent: SMAppService) -> String? {
+    /// Runs blocking work (launchctl, ServiceManagement calls, the wait for the agent) off the main thread.
+    nonisolated static func offMain<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await Task.detached(priority: .userInitiated) { work() }.value
+    }
+
+    /// Runs one way of starting the agent and waits up to 3 s for launchd to run it; returns why it failed,
+    /// in words (`nil` when the way itself went through), and launchd's state afterwards. Blocks: call it off
+    /// the main thread. Each step goes to the log and stdout (`--restart-agent-service`).
+    nonisolated static func perform(_ step: AgentStart) -> (failure: String?, run: JobRun) {
         note("agent start: \(step.rawValue)")
         var failure: String?
         switch step {
         case .reregister:
             // The agent only, never the daemon: unregistering the daemon would bypass the locks.
+            let agent = SMAppService.agent(plistName: agentPlist)
             do {
                 try agent.unregister()
                 note("agent start: unregistered; now \(ServiceState(rawStatus: agent.status.rawValue).summary)")
@@ -166,15 +201,15 @@ final class ServicesModel {
         }
         if let failure {
             note("agent start \(step.rawValue) failed: \(failure)", error: true)
-            return failure
+            return (failure, agentRun())
         }
         let run = waitForAgent(seconds: 3)
         note("agent start \(step.rawValue): launchd says \(ServiceState.enabled.agentLine(run: run))")
-        return nil
+        return (nil, run)
     }
 
-    /// Polls launchd for up to `seconds` until the agent runs; returns the last state it read.
-    static func waitForAgent(seconds: Double) -> JobRun {
+    /// Polls launchd for up to `seconds` until the agent runs; returns the last state it read. Blocks.
+    nonisolated static func waitForAgent(seconds: Double) -> JobRun {
         var run = agentRun()
         let until = Date().addingTimeInterval(seconds)
         while !run.isRunning, Date() < until {
@@ -184,8 +219,8 @@ final class ServicesModel {
         return run
     }
 
-    /// Whether launchd runs the agent in this user's session.
-    static func agentRun() -> JobRun {
+    /// Whether launchd runs the agent in this user's session. Blocks on launchctl.
+    nonisolated static func agentRun() -> JobRun {
         let r = launchctl("print", "\(guiDomain)/\(agentLabel)")
         return JobRun(printStatus: r.status, output: r.output)
     }
@@ -198,7 +233,7 @@ final class ServicesModel {
         while true {
             let state = ServiceState(rawStatus: agent.status.rawValue)
             let run = agentRun()
-            note("restart-agent-service: service \(state.summary); launchd: \(state.agentLine(run: run))")
+            note("restart-agent-service: service \(state.summary); launchd: \(ServiceState.enabled.agentLine(run: run))")
             if run.isRunning { return true }
             guard let step = AgentStart.next(service: state, run: run, tried: tried) else {
                 let why = state == .enabled ? "nothing left to try" : "the agent isn't allowed to run (\(state.summary))"
@@ -206,15 +241,15 @@ final class ServicesModel {
                 return false
             }
             tried.insert(step)
-            _ = perform(step, on: agent)
+            _ = perform(step)
         }
     }
 
     /// The user's launchd session domain.
-    static var guiDomain: String { "gui/\(getuid())" }
+    nonisolated static var guiDomain: String { "gui/\(getuid())" }
 
     /// Runs `/bin/launchctl` and returns its exit status and combined output.
-    static func launchctl(_ args: String...) -> (status: Int32, output: String) {
+    nonisolated static func launchctl(_ args: String...) -> (status: Int32, output: String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         p.arguments = args
@@ -227,7 +262,7 @@ final class ServicesModel {
         return (p.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
-    private static func lastLine(_ output: String, status: Int32) -> String {
+    private nonisolated static func lastLine(_ output: String, status: Int32) -> String {
         output.split(whereSeparator: \.isNewline).last.map(String.init) ?? "exit \(status)"
     }
 
@@ -278,7 +313,7 @@ final class ServicesModel {
     }
 
     /// Logs a service event, and writes it to stdout unbuffered (the live test reads it through `open --stdout`).
-    static func note(_ text: String, error: Bool = false) {
+    nonisolated static func note(_ text: String, error: Bool = false) {
         if error { log.error("\(text, privacy: .public)") } else { log.notice("\(text, privacy: .public)") }
         FileHandle.standardOutput.write(Data((text + "\n").utf8))
     }
@@ -289,7 +324,7 @@ final class ServicesModel {
     }
 
     /// The error in words: ServiceManagement codes get our text, anything else macOS's own description.
-    static func describe(_ error: Error) -> String {
+    nonisolated static func describe(_ error: Error) -> String {
         let ns = error as NSError
         if ns.domain == "SMAppServiceErrorDomain" || ns.domain == NSOSStatusErrorDomain, let text = serviceErrorText(code: ns.code) {
             return text
