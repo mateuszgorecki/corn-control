@@ -71,10 +71,14 @@ public struct StatusReport: Codable, Hashable, Sendable {
     public var outages: [DaemonOutage]
     /// Whether an uninstall is possible, waiting or done; `nil` from a daemon that doesn't say.
     public var uninstall: UninstallStatus?
+    /// What is at `/usr/local/bin/cornctl`, as the daemon (which can read its link record) sees it; `nil` from a
+    /// daemon that keeps no link (dev mode, outside an app bundle) or doesn't say.
+    public var commandLink: CommandLink.State?
 
     public init(at: Date, blocks: [BlockStatus], usageReportsMissing: Bool = false, filters: [FilterStatus] = [],
                 resolver: ResolverStatus? = nil, clock: ClockTamper? = nil, agentSilentSince: Date? = nil,
-                browsersClosed: Bool = false, outages: [DaemonOutage] = [], uninstall: UninstallStatus? = nil) {
+                browsersClosed: Bool = false, outages: [DaemonOutage] = [], uninstall: UninstallStatus? = nil,
+                commandLink: CommandLink.State? = nil) {
         self.at = at
         self.blocks = blocks
         self.usageReportsMissing = usageReportsMissing
@@ -85,10 +89,12 @@ public struct StatusReport: Codable, Hashable, Sendable {
         self.browsersClosed = browsersClosed
         self.outages = outages
         self.uninstall = uninstall
+        self.commandLink = commandLink
     }
 
     enum CodingKeys: String, CodingKey {
-        case at, blocks, usageReportsMissing, filters, resolver, clock, agentSilentSince, browsersClosed, outages, uninstall
+        case at, blocks, usageReportsMissing, filters, resolver, clock, agentSilentSince, browsersClosed, outages, uninstall,
+             commandLink
     }
 
     /// A daemon that doesn't report the agent's silence or outages sends none.
@@ -104,6 +110,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
         browsersClosed = try c.decodeIfPresent(Bool.self, forKey: .browsersClosed) ?? false
         outages = try c.decodeIfPresent([DaemonOutage].self, forKey: .outages) ?? []
         uninstall = try c.decodeIfPresent(UninstallStatus.self, forKey: .uninstall)
+        commandLink = try c.decodeIfPresent(CommandLink.State.self, forKey: .commandLink)
     }
 
     /// The lines about the agent's silence and the daemon's outages, for `cornctl status` and the app.

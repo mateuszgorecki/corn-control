@@ -169,4 +169,40 @@ import Testing
         #expect(CommandLink.app(aroundExecutable: URL(fileURLWithPath: "/tmp/build/corn-controld")) == nil)
         #expect(CommandLink.app(aroundExecutable: URL(fileURLWithPath: "/x/Foo.app/Contents/Resources/corn-controld")) == nil)
     }
+
+    /// The status as the app receives it: the daemon's `inspect()`, encoded and decoded over XPC.
+    func reported(by daemon: CommandLink) throws -> CommandLink.State? {
+        let report = StatusReport(at: Date(timeIntervalSince1970: 0), blocks: [], commandLink: daemon.inspect())
+        return try JSONDecoder().decode(StatusReport.self, from: JSONEncoder().encode(report)).commandLink
+    }
+
+    @Test func theStatusCarriesWhatOnlyTheDaemonCanTell() throws {
+        defer { cleanUp() }
+        #expect(try reported(by: link) == .missing)
+        #expect(CommandLink.State.line(reported: try reported(by: link)) == CommandLink.State.missing.summary)
+        // The next status after the daemon links it says so; no app activation needed.
+        try link.keep()
+        #expect(try reported(by: link) == .linked)
+        #expect(CommandLink.State.line(reported: .linked) == "cornctl is available in Terminal")
+        // The app was moved: only the record (root's store) shows the old link is the daemon's own.
+        let later = try moved(to: "Other Folder/CornControl.app")
+        let old = link.target.path
+        #expect(CommandLink(root: root, target: later.target).inspect() == .foreign)
+        #expect(try reported(by: later) == .stale(destination: old))
+        #expect(CommandLink.State.line(reported: try reported(by: later)).contains("the daemon fixes it"))
+        try later.keep()
+        #expect(try reported(by: later) == .linked)
+        // A link the daemon didn't make stays foreign in the status too.
+        try fm.removeItem(at: link.link)
+        try fm.createSymbolicLink(atPath: link.link.path, withDestinationPath: "/opt/tools/cornctl")
+        #expect(try reported(by: later) == .foreign)
+    }
+
+    @Test func aStatusWithoutTheLinkReadsAsUnknown() throws {
+        let older = #"{"at": 0, "blocks": [], "usageReportsMissing": false, "filters": []}"#
+        let report = try JSONDecoder().decode(StatusReport.self, from: Data(older.utf8))
+        #expect(report.commandLink == nil)
+        #expect(CommandLink.State.line(reported: nil) == "cornctl in Terminal: unknown until the daemon reports it")
+        #expect(CommandLink.State.line(reported: nil) != CommandLink.State.missing.summary)
+    }
 }

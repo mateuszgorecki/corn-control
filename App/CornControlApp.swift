@@ -78,7 +78,7 @@ struct MainView: View {
     var body: some View {
         VStack(spacing: 0) {
             if services.managed {
-                ServicesView(model: services)
+                ServicesView(model: services, commandLink: model.status?.commandLink)
                 Divider()
             }
             if let u = model.status?.uninstall, u.isUnderway {
