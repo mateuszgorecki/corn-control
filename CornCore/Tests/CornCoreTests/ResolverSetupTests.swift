@@ -162,6 +162,11 @@ private let settings = ResolverSettings(upstream: "filtering-upstream", bootstra
         #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--dev", "/d", "--watch-binary"], debug: false) }
         let watching = try DaemonArguments.parse(["--dev", "/d", "--watch-binary"], debug: true)
         #expect(watching.watchBinary && watching.switches == ["--watch-binary"])
+        #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--dev", "/d", "--guard-delay", "5"], debug: false) }
+        #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--dev", "/d", "--guard-delay", "0"], debug: true) }
+        let held = try DaemonArguments.parse(["--dev", "/d", "--watch-binary", "--guard-delay", "35"], debug: true)
+        #expect(held.guardDelay == 35)
+        #expect(try DaemonArguments.parse(["--dev-serve", "/d"] + held.switches, debug: true).guardDelay == 35)
         #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--dev", "/d", "--cooldown", "-1"], debug: true) }
         #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--cooldown", "5"], debug: true) }
         let a = try DaemonArguments.parse(["--dev", "/d", "--no-backstop", "--cooldown", "5", "--system"], debug: true)

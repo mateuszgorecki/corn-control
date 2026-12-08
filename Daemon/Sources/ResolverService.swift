@@ -52,14 +52,17 @@ final class ResolverService: @unchecked Sendable {
     private var systemDown = false
     /// The store's resolver side was removed (`takeDown`); on `queue`.
     private var wiped = false
+    /// How long every guard pass holds the guard's queue (a test switch), logged at its start and end.
+    private let guardDelay: TimeInterval?
     /// Called on `queue` after every guard pass (the daemon finishes a waiting uninstall from it).
     var onPass: (() -> Void)?
 
     /// `system` nil: dev mode, only files are written and no browser policy. `policies`: the preference
-    /// domains written while Protection is on. `cooldown`: how long a loosening change waits.
+    /// domains written while Protection is on. `cooldown`: how long a loosening change waits. `guardDelay`: a
+    /// test switch that holds every guard pass this long.
     init(queue: DispatchQueue, store: URL, names: ResolverNames = .production, system: (any MigrationSystem)?,
          policies: [DomainPolicy] = BrowserPolicies.production, cooldown: TimeInterval = ResolverCooldown.standard,
-         scriptLayout: ScriptLayout = .production,
+         scriptLayout: ScriptLayout = .production, guardDelay: TimeInterval? = nil,
          instant: @escaping @Sendable () -> (date: Date, observed: TimeInterval),
          uninstalled: @escaping () -> Bool = { false },
          inputs: @escaping () -> (filters: [Filter], blockDomains: Set<String>)) {
@@ -67,6 +70,7 @@ final class ResolverService: @unchecked Sendable {
         self.uninstalled = uninstalled
         self.system = system
         self.scriptLayout = scriptLayout
+        self.guardDelay = guardDelay
         self.instant = instant
         self.inputs = inputs
         let dir = Directory(store: store)
@@ -344,6 +348,7 @@ final class ResolverService: @unchecked Sendable {
         }
         guardBusy = true
         guardQueue.async { [self] in
+            if let guardDelay { say("test switch: guard pass started, held \(Int(guardDelay)) s") }
             let before = resolverGuard.state
             resolverGuard.reconcile(settings: settings, reload: reload, at: now())
             let state = resolverGuard.state
@@ -356,6 +361,10 @@ final class ResolverService: @unchecked Sendable {
                 if policyGuard.state != before { say("browser policies: \(policyGuard.state.summary)") }
             }
             let down = settings == nil && resolverGuard.isDown && policiesDown
+            if let guardDelay {
+                Thread.sleep(forTimeInterval: guardDelay)
+                say("test switch: guard pass finished")
+            }
             queue.async { [self] in
                 guardState = state
                 systemDown = down

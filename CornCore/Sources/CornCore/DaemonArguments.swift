@@ -9,7 +9,9 @@ import Foundation
 /// Switches: `--no-backstop` (no process backstop); Debug builds only: `--cooldown SECONDS` (how long a
 /// loosening filter change waits) and `--system` (root test mode: the real resolver, pf and DNS settings,
 /// under test names, with the store in DIR) and `--watch-binary` (exit when the executable on disk is replaced, as
-/// the production daemon does after an update; the launcher's job then has KeepAlive).
+/// the production daemon does after an update; the launcher's job then has KeepAlive) and `--guard-delay SECONDS`
+/// (every resolver guard pass holds the guard's queue this long and logs its start and end, so a test sees an
+/// update exit wait for the pass in flight).
 public struct DaemonArguments: Equatable, Sendable {
     public enum Mode: Equatable, Sendable {
         case production
@@ -23,8 +25,10 @@ public struct DaemonArguments: Equatable, Sendable {
     public var system = false
     /// Exit for a replaced executable (always on in production).
     public var watchBinary = false
+    /// How long every resolver guard pass holds the guard's queue (a test switch); `nil` for no hold.
+    public var guardDelay: TimeInterval?
 
-    public static let usage = "usage: corn-controld [--dev DIR [--no-backstop] [--cooldown SECONDS] [--system] [--watch-binary]]"
+    public static let usage = "usage: corn-controld [--dev DIR [--no-backstop] [--cooldown SECONDS] [--system] [--watch-binary] [--guard-delay SECONDS]]"
 
     public struct Failure: Error, CustomStringConvertible {
         public var description: String
@@ -52,6 +56,12 @@ public struct DaemonArguments: Equatable, Sendable {
             case "--watch-binary":
                 guard debug else { throw Failure(description: "--watch-binary is only available in Debug builds") }
                 out.watchBinary = true
+            case "--guard-delay":
+                guard debug else { throw Failure(description: "--guard-delay is only available in Debug builds") }
+                guard let v = rest.popFirst(), let s = TimeInterval(v), s > 0, s.isFinite else {
+                    throw Failure(description: "--guard-delay needs a positive number of seconds")
+                }
+                out.guardDelay = s
             default:
                 throw Failure(description: usage)
             }
@@ -62,6 +72,6 @@ public struct DaemonArguments: Equatable, Sendable {
     /// The switches the dev launcher passes on to the daemon it starts.
     public var switches: [String] {
         (backstop ? [] : ["--no-backstop"]) + (cooldown.map { ["--cooldown", String($0)] } ?? []) + (system ? ["--system"] : [])
-            + (watchBinary ? ["--watch-binary"] : [])
+            + (watchBinary ? ["--watch-binary"] : []) + (guardDelay.map { ["--guard-delay", String($0)] } ?? [])
     }
 }
