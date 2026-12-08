@@ -62,6 +62,8 @@ public protocol Lockable: Sendable {
     var lockWindow: LockWindow? { get }
     /// Never unlockable: loosening is always refused.
     var alwaysLocked: Bool { get }
+    /// Switched on: a disabled item blocks nothing.
+    var enabled: Bool { get }
 }
 
 extension Block: Lockable {
@@ -213,9 +215,11 @@ public struct LockEngine: Sendable {
         return ChangeClassifier.isTightening(from: old, to: new) ? .allowed : .needsUnlock
     }
 
-    /// Deleting a block is loosening.
+    /// Deleting an enabled block is loosening; deleting a disabled one is not (it blocks nothing),
+    /// except for an always-locked item.
     public func authorizeDeletion(of block: some Lockable, state: LockState, at now: Date) -> ChangeDecision {
-        isLocked(block, state: state, at: now) ? .needsUnlock : .allowed
+        if !block.enabled && !block.alwaysLocked { return .allowed }
+        return isLocked(block, state: state, at: now) ? .needsUnlock : .allowed
     }
 }
 

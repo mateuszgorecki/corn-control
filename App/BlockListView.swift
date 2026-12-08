@@ -115,7 +115,7 @@ struct BlockRow: View {
         case .locked: "locked"
         case let .unlocked(until):
             until.map { "unlocked until \($0.formatted(date: .omitted, time: .shortened))" } ?? "unlockable now (lock window)"
-        case let .waiting(until): "unlock pending until \(until.formatted(date: .omitted, time: .shortened))"
+        case let .waiting(until): "unlocks at \(until.formatted(date: .omitted, time: .shortened))"
         case .challenge: "unlock challenge pending"
         case .permanent: "always locked"
         }

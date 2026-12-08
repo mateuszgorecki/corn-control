@@ -80,6 +80,32 @@ import Testing
         }
     }
 
+    @Test func disabledLockedBlockGoesWithoutUnlock() {
+        var off = Block(name: "Off", web: ["a.example"], lock: .delay(minutes: 30))
+        off.enabled = false
+        let on = Block(name: "On", web: ["b.example"], lock: .delay(minutes: 30))
+        var c = controller([off, on])
+        #expect(c.handle(.importConfiguration(Configuration(blocks: [on])), at: t0) == .done("imported 1 block"))
+        #expect(c.state.configuration.blocks.map(\.name) == ["On"])
+        guard case .refused = c.handle(.deleteBlock("On"), at: t0) else { Issue.record("enabled locked block"); return }
+
+        var d = controller([off, on])
+        #expect(d.handle(.deleteBlock("Off"), at: t0) == .done("deleted Off"))
+        // Re-enabling stays allowed: it tightens.
+        var e = controller([off])
+        #expect(e.handle(.setEnabled(block: "Off", enabled: true), at: t0) == .done("enabled Off"))
+    }
+
+    @Test func importRefusalNamesWhenPendingUnlockPasses() {
+        let pending = Block(name: "Pending", web: ["a.example"], lock: .delay(minutes: 30))
+        let plain = Block(name: "Plain", web: ["b.example"], lock: .delay(minutes: 30))
+        var c = controller([pending, plain])
+        guard case .done = c.handle(.unlock(block: "Pending", text: nil), at: t0) else { Issue.record("unlock"); return }
+        let at = DaemonController.time(t0.addingTimeInterval(30 * 60))
+        #expect(c.handle(.importConfiguration(Configuration(blocks: [Block(name: "New")])), at: t0) == .refused(
+            "the import loosens locked blocks or filters: Pending (unlock pending, allowed from \(at)), Plain; unlock them first"))
+    }
+
     /// An allowance segment prepended over a locked blocking segment would win in `activation` (first match)
     /// while authorization saw the old rule: overlapping segments are refused outright.
     @Test func importRefusesOverlappingSegments() {
