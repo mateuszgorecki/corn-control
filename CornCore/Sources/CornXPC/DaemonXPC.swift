@@ -37,8 +37,9 @@ public struct DaemonClientError: Error, CustomStringConvertible {
     public var description: String
 }
 
-/// Synchronous client for `cornctl`.
-public struct DaemonClient: Sendable {
+/// Synchronous client for `cornctl` and the agent.
+public struct DaemonClient: DaemonConnection {
+    public var serviceName: String { endpoint.serviceName }
     public var endpoint: DaemonEndpoint
     public var timeout: TimeInterval
 

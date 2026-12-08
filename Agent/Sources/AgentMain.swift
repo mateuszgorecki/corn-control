@@ -58,7 +58,7 @@ final class AgentDelegate: NSObject, NSApplicationDelegate {
             }
             self.server = server
             let lead = UserDefaults.standard.integer(forKey: "NoticeLeadMinutes")
-            let agent = Agent(feed: PolicyFeed(endpoint: endpoint), pages: pages, noticeFile: noticeFile,
+            let agent = Agent(feed: PolicyFeed(client: DaemonClient(endpoint: endpoint, timeout: 5), log: AgentLog.say), pages: pages, noticeFile: noticeFile,
                               noticeLeadMinutes: (1...120).contains(lead) ? lead : NoticeTiming.defaultLeadMinutes,
                               forceTier2: forceTier2, assumeActive: assumeActive)
             agent.start()
