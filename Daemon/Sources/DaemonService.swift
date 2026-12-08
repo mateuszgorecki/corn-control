@@ -254,24 +254,31 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         }
     }
 
-    /// An update replaced the executable: saves the clock, the state and a heartbeat marked as an update exit,
-    /// then exits so launchd's KeepAlive starts the new binary, which reads all of it. Nothing is torn down:
-    /// pf, the resolver's settings and the file flags stay as they are, so blocking has no gap. Call on `queue`.
-    func exitForUpdate() -> Never {
+    /// Why the last update exit was put off, so a repeated reason is logged once.
+    private var updateExitPutOff: String?
+
+    /// An update replaced the executable: waits for the resolver's guarded writes in flight, saves the clock,
+    /// the state and a heartbeat marked as an update exit (with the metering watermark), then exits so launchd's
+    /// KeepAlive starts the new binary, which reads all of it. Nothing is torn down: pf, the resolver's
+    /// settings and the file flags stay as they are, so blocking has no gap. A save that fails keeps this
+    /// daemon running; the next check tries again. Call on `queue`.
+    func exitForUpdate() {
         dispatchPrecondition(condition: .onQueue(queue))
         refreshClock()
         let now = now()
-        time.save()
-        do { try store.save(controller.state) } catch {
-            log.error("save before the update restart failed: \(String(describing: error), privacy: .public)")
+        let outcome = UpdateHandoff.prepare(blocked: resolver?.updateExitBlocked, drain: { resolver?.drainGuard() }, saves: [
+            ("the trusted clock", { try self.time.saveOrThrow() }),
+            ("the state", { try self.store.save(self.controller.state) }),
+            ("the heartbeat", { try self.store.saveHeartbeat(self.controller.updateExitHeartbeat(at: now)) }),
+        ])
+        switch outcome {
+        case .exit:
+            say("a new corn-controld is on disk: exiting so launchd starts it (blocking stays in force)")
+            exit(0)
+        case let .stay(why):
+            if why != updateExitPutOff { say("a new corn-controld is on disk, staying for now: \(why)") }
+            updateExitPutOff = why
         }
-        var beat = controller.heartbeat(at: now)
-        beat.updateExit = now
-        do { try store.saveHeartbeat(beat) } catch {
-            log.error("can't save the heartbeat: \(String(describing: error), privacy: .public)")
-        }
-        say("a new corn-controld is on disk: exiting so launchd starts it (blocking stays in force)")
-        exit(0)
     }
 
     /// Network time ended the reboot holds; `back` is how far trusted time went back. Call on `queue`.

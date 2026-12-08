@@ -54,6 +54,53 @@ import Testing
         #expect(c.state.usage[period] == 8)
     }
 
+    @Test func useCountedBeforeAnUpdateRestartIsCredited() {
+        let video = evening()
+        var old = controller([video])
+        _ = old.handle(report([tonight(video): 5], at: t0 + 5), at: t0 + 5)
+        // The agent counts 4 more seconds; the daemon exits for an update at t0 + 9 and is back at t0 + 10.
+        let exit = old.updateExitHeartbeat(at: t0 + 9)
+        #expect(exit.updateExit == t0 + 9 && exit.meteredUntil == t0 + 5)
+        let beat = Heartbeat.started(at: t0 + 10, saved: exit)
+        var new = DaemonController(state: old.state, engine: engine, lastUsageReport: t0 + 10, heartbeat: beat)
+        // The agent's report a second later carries all 4 seconds: all of them count, not just the 1 s since the start.
+        _ = new.handle(report([tonight(video): 4], at: t0 + 11), at: t0 + 11)
+        #expect(new.state.usage[tonight(video)] == 9)
+        // Without the update handoff (a crash, or past the grace) the cap starts at the new start, as before.
+        let crashed = Heartbeat.started(at: t0 + 10, saved: old.heartbeat(at: t0 + 9))
+        #expect(crashed.meteredUntil == nil)
+        var plain = DaemonController(state: old.state, engine: engine, lastUsageReport: t0 + 10, heartbeat: crashed)
+        _ = plain.handle(report([tonight(video): 4], at: t0 + 11), at: t0 + 11)
+        #expect(plain.state.usage[tonight(video)] == 6)
+        let late = Heartbeat.started(at: t0 + 9 + Heartbeat.updateRestartGrace + 1, saved: exit)
+        #expect(late.meteredUntil == nil)
+        // A watermark from the future is never handed on.
+        let ahead = Heartbeat(at: t0 + 9, updateExit: t0 + 9, meteredUntil: t0 + 60)
+        #expect(Heartbeat.started(at: t0 + 10, saved: ahead).meteredUntil == nil)
+    }
+
+    @Test func theAgentKnowsWhenCountedUseIsUnreported() {
+        let video = evening()
+        let c = controller([video])
+        var account = UsageAccount()
+        account.update(c.state)
+        #expect(!account.hasUnreported)
+        let policy = c.policy(at: t0)
+        let app = AppIdentity(bundleID: "com.example.browser", path: "/Applications/Browser.app")
+        _ = account.tick(elapsed: 1, idle: 0, app: app, url: "https://video.example/", tabUnreadable: false, policy: policy)
+        #expect(account.hasUnreported)
+        _ = account.takeReport()
+        #expect(account.hasUnreported)  // on its way, not recorded yet
+        account.acknowledge(c.state)
+        #expect(!account.hasUnreported)
+        // Counted while a report was on its way: still unreported after the acknowledgement.
+        _ = account.tick(elapsed: 1, idle: 0, app: app, url: "https://video.example/", tabUnreadable: false, policy: policy)
+        _ = account.takeReport()
+        _ = account.tick(elapsed: 1, idle: 0, app: app, url: "https://video.example/", tabUnreadable: false, policy: policy)
+        account.acknowledge(c.state)
+        #expect(account.hasUnreported)
+    }
+
     @Test func ledgerStopsAtTheAllowanceAndTheBlockBlocks() {
         let video = evening()
         let period = AllowancePeriod(blockID: video.id, reset: .segment, start: local(2026, 12, 1, 17, 0))

@@ -196,6 +196,22 @@ final class ResolverService: @unchecked Sendable {
         }
     }
 
+    // MARK: Update exit
+
+    /// A reason the daemon can't exit for an update now: a migration from the script is under way. Call on `queue`.
+    var updateExitBlocked: String? {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return migrationStep.map { "the migration from corn-control-macos.sh is under way (\($0))" }
+    }
+
+    /// Waits for the guard's work in flight (a write lifts a file's immutable flag and sets it again), so an
+    /// exit never leaves a file without it. Every guard pass is started from `queue`, so while the caller holds
+    /// `queue` no new one can start. Call on `queue`.
+    func drainGuard() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guardQueue.sync {}
+    }
+
     // MARK: Uninstall
 
     /// Whether a waiting uninstall can finish: no filter enforced or waiting, and the last guard pass found

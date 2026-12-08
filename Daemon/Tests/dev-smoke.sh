@@ -15,7 +15,7 @@ store="$work/store"
 pid=""
 
 stop() { if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; pid=""; fi; }
-cleanup() { stop; rm -rf "$work"; }
+cleanup() { stop; chmod -R u+w "$work" 2>/dev/null || true; rm -rf "$work"; }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; echo "--- daemon log" >&2; cat "$work/daemon.out" >&2 || true; exit 1; }
 ctl() { "$cornctl" --dev "$store" "$@"; }
@@ -132,11 +132,20 @@ start "$work/bin/corn-controld" --watch-binary
 before="$(ctl status)"
 outages="$(grep -c "the daemon was not running from " <<<"$before" || true)"
 listed="$(ctl list)"
+# While its store can't be written, the daemon stays up and says why; it goes once the store is writable again.
+chmod 500 "$store"
 cp "$daemon" "$work/bin/corn-controld.new"
 mv -f "$work/bin/corn-controld.new" "$work/bin/corn-controld"
 echo "waiting for the daemon to notice its new binary…"
-for _ in $(seq 60); do grep -q "a new corn-controld is on disk" "$work/daemon.out" && break; sleep 1; done
-grep -q "a new corn-controld is on disk" "$work/daemon.out" || fail "the daemon did not exit for its new binary"
+for _ in $(seq 60); do grep -q "a new corn-controld is on disk, staying for now: can't save" "$work/daemon.out" && break; sleep 1; done
+grep -q "a new corn-controld is on disk, staying for now: can't save" "$work/daemon.out" \
+  || { chmod 700 "$store"; fail "the daemon should stay up while it can't save"; }
+ctl status >/dev/null || { chmod 700 "$store"; fail "the daemon should still answer while it can't save"; }
+[[ "$(grep -c "corn-controld serving" "$work/daemon.out")" == $((served + 1)) ]] \
+  || { chmod 700 "$store"; fail "the daemon exited although it couldn't save"; }
+chmod 700 "$store"
+for _ in $(seq 60); do grep -q "a new corn-controld is on disk: exiting" "$work/daemon.out" && break; sleep 1; done
+grep -q "a new corn-controld is on disk: exiting" "$work/daemon.out" || fail "the daemon did not exit for its new binary"
 # This start and the one launchd made for the new binary.
 for _ in $(seq 40); do [[ "$(grep -c "corn-controld serving" "$work/daemon.out")" -ge $((served + 2)) ]] && break; sleep 0.5; done
 [[ "$(grep -c "corn-controld serving" "$work/daemon.out")" -ge $((served + 2)) ]] || fail "launchd did not start the new binary"
@@ -146,5 +155,5 @@ out="$(ctl status)"; echo "$out"
 grep -q '"updateExit"' "$store/heartbeat.json" && fail "the new daemon kept the update mark"
 # Started again from the same file, it stays: the binary didn't change since.
 sleep 35
-[[ "$(grep -c "a new corn-controld is on disk" "$work/daemon.out")" == 1 ]] || fail "the new daemon exited again for an unchanged binary"
+[[ "$(grep -c "a new corn-controld is on disk: exiting" "$work/daemon.out")" == 1 ]] || fail "the new daemon exited again for an unchanged binary"
 echo "dev-smoke: ok"

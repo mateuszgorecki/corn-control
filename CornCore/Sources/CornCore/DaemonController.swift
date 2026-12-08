@@ -30,6 +30,9 @@ public struct DaemonController: Sendable {
         self.lastUsageReport = lastUsageReport
         meteredUntil = lastUsageReport
         if let heartbeat {
+            // After an update exit the next report is capped from where the old daemon stopped accounting, so
+            // use the agent counted across the restart is credited, not cut to the time since this start.
+            if let handed = heartbeat.meteredUntil, let start = lastUsageReport { meteredUntil = min(handed, start) }
             agentHeardAt = heartbeat.agentHeardAt
             reportedBrowsers = Set(heartbeat.browsers.prefix(Self.maxBrowsers))
             outages = heartbeat.outages
@@ -41,6 +44,15 @@ public struct DaemonController: Sendable {
     /// The heartbeat to write at `now`.
     public func heartbeat(at now: Date) -> Heartbeat {
         Heartbeat(at: now, agentHeardAt: agentHeardAt, browsers: reportedBrowsers.sorted(), outages: outages)
+    }
+
+    /// The heartbeat to write at `now` just before exiting for an update: marked `updateExit`, with the
+    /// metering watermark for the new daemon.
+    public func updateExitHeartbeat(at now: Date) -> Heartbeat {
+        var beat = heartbeat(at: now)
+        beat.updateExit = now
+        beat.meteredUntil = meteredUntil.map { min($0, now) }
+        return beat
     }
 
     /// Since when the agent has been silent, while it is (`usageReportsMissing`): its last report, or the

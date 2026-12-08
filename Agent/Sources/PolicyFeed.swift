@@ -102,9 +102,18 @@ final class PolicyFeed: @unchecked Sendable {
         }
     }
 
-    /// Sends the counted use now and waits for the answer; true when the daemon recorded it. The agent calls
-    /// it before it exits for an update, so no counted use is lost with the process.
-    func flush() -> Bool { queue.sync { report() } }
+    /// Sends the counted use now on the feed's queue, without blocking the caller, and calls `done` on the main
+    /// queue with whether the daemon recorded it. The agent calls it before it exits for an update.
+    func flush(_ done: @escaping @MainActor @Sendable (Bool) -> Void) {
+        queue.async { [self] in
+            let recorded = report()
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(recorded) } }
+        }
+    }
+
+    /// Whether some counted use hasn't been recorded by the daemon yet. The meter ticks on the main queue, so
+    /// read on it with no tick in between, false means an exit now loses nothing.
+    func hasUnreported() -> Bool { lock.withLock { account.hasUnreported } }
 
     /// Sends the counted use; on failure, a refusal included, it goes back to the meter for the next report.
     /// The report is stamped with a fresh anchor, so one taken before a sleep can't make it look early or late.

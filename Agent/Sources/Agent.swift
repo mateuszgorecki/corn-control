@@ -118,18 +118,34 @@ final class Agent {
 
     /// Whether a pending update exit was already logged as waiting for its usage report.
     private var updateWaitLogged = false
+    /// A report for the update exit is on its way.
+    private var updateFlushing = false
 
     /// An update replaced the agent's executable: reports the counted use, then exits so launchd's KeepAlive
-    /// starts the new binary. While the report can't reach the daemon it keeps enforcing and tries again at the
-    /// next check, so no counted use is lost.
-    func exitForUpdate() {
-        guard feed.flush() else {
+    /// starts the new binary. The report goes out on the feed's queue, so enforcement and metering go on
+    /// meanwhile; the agent exits only once a report was recorded and nothing counted since is unreported
+    /// (checked on the main queue, where the meter ticks, right before the exit). Otherwise it reports again,
+    /// or, when the daemon can't be reached, keeps enforcing and tries at the next check.
+    func exitForUpdate(attempt: Int = 1) {
+        guard !updateFlushing else { return }
+        updateFlushing = true
+        feed.flush { [weak self] recorded in
+            guard let self else { return }
+            updateFlushing = false
+            switch AgentUpdateExit.next(recorded: recorded, unreported: feed.hasUnreported(), attempt: attempt) {
+            case .exit:
+                AgentLog.say("a new agent is on disk: exiting so launchd starts it")
+                exit(0)
+            case .reportAgain:
+                // Use counted while the report was on its way: report that too.
+                exitForUpdate(attempt: attempt + 1)
+                return
+            case .wait:
+                break
+            }
             if !updateWaitLogged { AgentLog.say("a new agent is on disk; staying until the use counted so far is reported") }
             updateWaitLogged = true
-            return
         }
-        AgentLog.say("a new agent is on disk: exiting so launchd starts it")
-        exit(0)
     }
 
     private func tick() {

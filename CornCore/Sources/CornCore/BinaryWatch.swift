@@ -87,3 +87,49 @@ public final class BinaryWatcher: @unchecked Sendable {
         timer = t
     }
 }
+
+/// The daemon's way out for an update, as steps passed in: wait for the guard's writes in flight (so no file
+/// is left without its immutable flag), then save everything the new daemon reads. Any save that fails keeps
+/// the daemon running: it says why and tries again at the next check, so it never exits with state unsaved.
+public enum UpdateHandoff {
+    public enum Outcome: Equatable, Sendable {
+        /// Everything is saved: exit now.
+        case exit
+        /// Stay up for now, for this reason.
+        case stay(String)
+    }
+
+    /// `blocked` is a reason not to go now (e.g. a migration under way); `drain` waits for the guard's work in
+    /// flight; `saves` run in order, each named for the message when it fails.
+    public static func prepare(blocked: String?, drain: () -> Void,
+                               saves: [(name: String, save: () throws -> Void)]) -> Outcome {
+        if let blocked { return .stay(blocked) }
+        drain()
+        for step in saves {
+            do { try step.save() } catch { return .stay("can't save \(step.name): \(error)") }
+        }
+        return .exit
+    }
+}
+
+/// The agent's way out for an update: after each report sent for it (asynchronously, so enforcement and
+/// metering go on), what to do next.
+public enum AgentUpdateExit: Equatable, Sendable {
+    /// The report was recorded and nothing counted since is unreported: exit now loses nothing.
+    case exit
+    /// The report was recorded but use was counted while it was on its way: report again at once.
+    case reportAgain
+    /// The report didn't reach the daemon (or use keeps coming): keep enforcing, try at the next check.
+    case wait
+
+    /// How many reports in a row one check sends before it waits for the next check.
+    public static let attempts = 3
+
+    /// The step after report number `attempt` of this check (from 1), which the daemon `recorded` or not, with
+    /// `unreported` telling whether counted use is still unrecorded.
+    public static func next(recorded: Bool, unreported: Bool, attempt: Int) -> AgentUpdateExit {
+        guard recorded else { return .wait }
+        if !unreported { return .exit }
+        return attempt < attempts ? .reportAgain : .wait
+    }
+}

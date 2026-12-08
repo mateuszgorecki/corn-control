@@ -95,3 +95,75 @@ import Testing
         #expect(older.updateExit == nil)
     }
 }
+
+/// The daemon's update exit waits for the guard's writes and stays up when a save fails.
+@Suite struct UpdateHandoffTests {
+    struct Failure: Error, CustomStringConvertible { var description = "disk full" }
+
+    @Test func everythingSavedAfterTheGuardDrainedExits() {
+        var steps: [String] = []
+        let outcome = UpdateHandoff.prepare(blocked: nil, drain: { steps.append("drain") }, saves: [
+            ("the clock", { steps.append("clock") }), ("the state", { steps.append("state") }),
+            ("the heartbeat", { steps.append("heartbeat") }),
+        ])
+        #expect(outcome == .exit)
+        #expect(steps == ["drain", "clock", "state", "heartbeat"])
+    }
+
+    @Test func aFailedSaveStaysUp() {
+        var steps: [String] = []
+        let outcome = UpdateHandoff.prepare(blocked: nil, drain: { steps.append("drain") }, saves: [
+            ("the clock", { steps.append("clock") }), ("the state", { throw Failure() }),
+            ("the heartbeat", { steps.append("heartbeat") }),
+        ])
+        #expect(outcome == .stay("can't save the state: disk full"))
+        // Nothing after the failed save is written: no update-exit heartbeat for a daemon that stays.
+        #expect(steps == ["drain", "clock"])
+    }
+
+    @Test func aBlockedExitTouchesNothing() {
+        var steps: [String] = []
+        let outcome = UpdateHandoff.prepare(blocked: "a migration is under way", drain: { steps.append("drain") },
+                                            saves: [("the state", { steps.append("state") })])
+        #expect(outcome == .stay("a migration is under way"))
+        #expect(steps.isEmpty)
+    }
+
+    @Test func drainingWaitsForTheGuardsWriteInFlight() {
+        // A guarded write on its own serial queue: lift the flag, write, set the flag again.
+        let guardQueue = DispatchQueue(label: "test.guard")
+        let flag = Mutex(true)
+        let started = DispatchSemaphore(value: 0)
+        guardQueue.async {
+            flag.set(false)
+            started.signal()
+            Thread.sleep(forTimeInterval: 0.2)
+            flag.set(true)
+        }
+        started.wait()
+        var flaggedAtSave: Bool?
+        let outcome = UpdateHandoff.prepare(blocked: nil, drain: { guardQueue.sync {} },
+                                            saves: [("the state", { flaggedAtSave = flag.get() })])
+        #expect(outcome == .exit)
+        #expect(flaggedAtSave == true)
+    }
+
+    final class Mutex<T>: @unchecked Sendable {
+        private var value: T
+        private let lock = NSLock()
+        init(_ value: T) { self.value = value }
+        func get() -> T { lock.withLock { value } }
+        func set(_ v: T) { lock.withLock { value = v } }
+    }
+}
+
+@Suite struct AgentUpdateExitTests {
+    @Test func theAgentExitsOnlyWithNothingUnreported() {
+        #expect(AgentUpdateExit.next(recorded: true, unreported: false, attempt: 1) == .exit)
+        #expect(AgentUpdateExit.next(recorded: true, unreported: true, attempt: 1) == .reportAgain)
+        #expect(AgentUpdateExit.next(recorded: true, unreported: true, attempt: AgentUpdateExit.attempts) == .wait)
+        // A report that didn't reach the daemon never exits, whatever else is true.
+        #expect(AgentUpdateExit.next(recorded: false, unreported: false, attempt: 1) == .wait)
+        #expect(AgentUpdateExit.next(recorded: false, unreported: true, attempt: 1) == .wait)
+    }
+}

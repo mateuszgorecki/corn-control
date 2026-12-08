@@ -44,17 +44,22 @@ public struct Heartbeat: Codable, Hashable, Sendable {
     public var outages: [DaemonOutage]
     /// Set when the daemon exited so launchd starts the new binary of an update; cleared by the next start.
     public var updateExit: Date?
+    /// Up to when the daemon that exited for an update had accounted for the agent's use, so the new daemon
+    /// credits use the agent counted before the restart. Kept by `started` only for a start within
+    /// `updateRestartGrace` of an update exit.
+    public var meteredUntil: Date?
 
     public init(at: Date, agentHeardAt: Date? = nil, browsers: [String] = [], outages: [DaemonOutage] = [],
-                updateExit: Date? = nil) {
+                updateExit: Date? = nil, meteredUntil: Date? = nil) {
         self.at = at
         self.agentHeardAt = agentHeardAt
         self.browsers = browsers
         self.outages = outages
         self.updateExit = updateExit
+        self.meteredUntil = meteredUntil
     }
 
-    enum CodingKeys: String, CodingKey { case at, agentHeardAt, browsers, outages, updateExit }
+    enum CodingKeys: String, CodingKey { case at, agentHeardAt, browsers, outages, updateExit, meteredUntil }
 
     /// Missing parts mean empty ones.
     public init(from decoder: any Decoder) throws {
@@ -64,18 +69,23 @@ public struct Heartbeat: Codable, Hashable, Sendable {
         browsers = try c.decodeIfPresent([String].self, forKey: .browsers) ?? []
         outages = try c.decodeIfPresent([DaemonOutage].self, forKey: .outages) ?? []
         updateExit = try c.decodeIfPresent(Date.self, forKey: .updateExit)
+        meteredUntil = try c.decodeIfPresent(Date.self, forKey: .meteredUntil)
     }
 
     /// The heartbeat of a daemon starting at `now` after `saved`: the gap since `saved.at` is added as an
     /// outage when it is longer than `outageThreshold`, or `updateRestartGrace` after an exit for an update
-    /// (`updateExit`). A saved heartbeat from the future (a clock that went back) adds none.
+    /// (`updateExit`). A saved heartbeat from the future (a clock that went back) adds none. The metering
+    /// watermark (`meteredUntil`) is handed on only from an update exit within the grace, never from the future.
     public static func started(at now: Date, saved: Heartbeat?) -> Heartbeat {
         guard var beat = saved else { return Heartbeat(at: now) }
         let allowed = beat.updateExit == nil ? outageThreshold : updateRestartGrace
-        if now.timeIntervalSince(beat.at) > allowed {
+        let gap = now.timeIntervalSince(beat.at)
+        if gap > allowed {
             beat.outages.append(DaemonOutage(from: beat.at, to: now))
             beat.outages = Array(beat.outages.suffix(kept))
         }
+        let handover = beat.updateExit != nil && gap <= allowed
+        beat.meteredUntil = handover ? beat.meteredUntil.flatMap { $0 <= now ? $0 : nil } : nil
         beat.at = now
         beat.updateExit = nil
         return beat
