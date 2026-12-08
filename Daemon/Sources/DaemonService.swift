@@ -25,6 +25,8 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     private var closingBrowsers = false
     /// Writes the resolver's files; told about every change.
     var resolver: ResolverService?
+    /// Keeps `cornctl` on PATH (production only); synced on every heartbeat and state change.
+    var commandLink: CommandLinkKeeper?
     /// The only time the daemon decides with.
     let time: TrustedTime
 
@@ -136,7 +138,10 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
             return .status(report)
         }
         guard changed else { return answer }
-        if case .cancelUninstall = request, controller.state.uninstall == nil { addPresets(at: now()) }
+        if case .cancelUninstall = request, controller.state.uninstall == nil {
+            addPresets(at: now())
+            syncCommandLink()
+        }
         resolver?.sync()
         if case .done = answer { say("change: \(request.summary)") }
         report()
@@ -172,7 +177,14 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         } else {
             say("uninstalled: the services can be unregistered")
         }
+        syncCommandLink()
         report()
+    }
+
+    /// Keeps `cornctl` on PATH, or removes it once the daemon is uninstalled. Call on `queue`.
+    func syncCommandLink() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        commandLink?.sync(uninstalled: controller.state.isTombstone)
     }
 
     /// Refuses or starts the migration from `corn-control-macos.sh`: imports its names and pages (step 2
@@ -252,6 +264,7 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         do { try store.saveHeartbeat(controller.heartbeat(at: now())) } catch {
             log.error("can't save the heartbeat: \(String(describing: error), privacy: .public)")
         }
+        syncCommandLink()
     }
 
     /// Why the last update exit was put off, so a repeated reason is logged once.
