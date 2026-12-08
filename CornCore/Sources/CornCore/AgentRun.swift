@@ -73,9 +73,10 @@ public enum AgentStart: String, Equatable, Hashable, Sendable {
 
 extension ServiceState {
     /// The agent's line for the app: its `SMAppService` state, and while that is `enabled`, whether
-    /// launchd actually runs it (`run` is `nil` before the app asked launchd).
+    /// launchd actually runs it (`run` is `nil` until launchd answered: then it says so, never "running").
     public func agentLine(run: JobRun?) -> String {
-        guard self == .enabled, let run else { return summary }
+        guard self == .enabled else { return summary }
+        guard let run else { return "allowed; checking whether it runs" }
         switch run {
         case .running: return "running"
         case .stopped: return "allowed, but not running"

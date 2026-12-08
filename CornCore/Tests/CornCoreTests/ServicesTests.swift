@@ -129,6 +129,9 @@ import Testing
         #expect(ServiceState.enabled.agentLine(run: .stopped) == "allowed, but not running")
         #expect(ServiceState.enabled.agentLine(run: .notLoaded) == "allowed, but not started in this session")
         #expect(ServiceState.enabled.agentLine(run: .unknown("x")).contains("can't tell"))
+        // Allowed, launchd not asked yet: checking, not running.
+        #expect(ServiceState.enabled.agentLine(run: nil) == "allowed; checking whether it runs")
+        #expect(ServiceState.requiresApproval.agentLine(run: nil) == ServiceState.requiresApproval.summary)
         #expect(ServiceState.requiresApproval.agentLine(run: .notLoaded) == ServiceState.requiresApproval.summary)
     }
 }
