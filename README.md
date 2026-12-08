@@ -125,6 +125,7 @@ Stage 0 is in place: the shared `CornCore` package (data model, rule matching, w
 1. Copy `CornControl.app` to `/Applications` and open it.
 2. The app registers its two background services: the root daemon `corn-controld` (the single source of truth for blocks and locks) and the user agent that watches browsers and apps. macOS asks you to allow them: open **System Settings → General → Login Items & Extensions** (the app's **Open Login Items…** button goes there) and turn corn-control on under "Allow in the Background".
 3. Back in the app, each service shows `running`. Until then the window says which one is still waiting for approval.
+4. `cornctl` comes with the app: once the daemon runs, type `cornctl status` (or `cornctl migrate`, below) in Terminal, nothing to build. The daemon keeps `/usr/local/bin/cornctl` linked to the copy inside the app (`Contents/Helpers/cornctl`), and the window says whether it is. It never replaces a `cornctl` there that it didn't put there.
 
 ### Uninstall
 
@@ -132,7 +133,7 @@ Choose **Uninstall…** in the app's toolbar (or run `cornctl uninstall`). The d
 
 - While a block is active under a closed lock, or a filter is on under a closed lock (Adult, for example), uninstalling is not possible. The sheet names the block or filter that stands in the way: uninstall once the block ends, or after unlocking it. Protection is always locked, so it doesn't count; it goes through its cooldown instead (next point).
 - Otherwise it starts right away. Protection goes the way it goes when it is switched off: after its 30-minute cooldown, which a restart doesn't shorten. Until then you can cancel (**Cancel Uninstalling**, or `cornctl uninstall --cancel`) and everything stays as it was.
-- Then the daemon stops enforcing blocks, takes down the resolver, pf, the DNS settings and the browser policies, removes its files and leaves a tombstone, so it sets nothing up again. Only then does the app unregister the daemon and the agent (if the app isn't running, the next time you open it). Move `CornControl.app` to the Trash afterwards.
+- Then the daemon stops enforcing blocks, takes down the resolver, pf, the DNS settings and the browser policies, removes its files and the `cornctl` link in `/usr/local/bin` and leaves a tombstone, so it sets nothing up again. Only then does the app unregister the daemon and the agent (if the app isn't running, the next time you open it). Move `CornControl.app` to the Trash afterwards.
 
 What stays: the tombstone and the daemon's clock in `/Library/Application Support/corn-control`, pf switched on if it was on before, the agent's notices and logs in your Library, and the Automation and Accessibility permissions (remove them in **System Settings → Privacy & Security**). Your configuration is not kept: the blocks, the filters and their settings, the locks and the allowance use are all gone after an uninstall. To use corn-control again, open the app and choose **Uninstall… → Set Up Again**. It starts from the built-in filters and no blocks, so note your setup first (`cornctl list`, `cornctl filters`) if you want it back.
 
@@ -153,7 +154,7 @@ If the app goes to the Trash without uninstalling, the daemon's files stay locke
    sudo rm -rf "/Library/Application Support/corn-control"
    ```
 
-   The browser policy files the daemon wrote in `/Library/Managed Preferences` are locked too: unlock each one with `sudo chflags nouchg FILE` before you delete it.
+   The browser policy files the daemon wrote in `/Library/Managed Preferences` are locked too: unlock each one with `sudo chflags nouchg FILE` before you delete it. Remove the `cornctl` link as well: `sudo rm /usr/local/bin/cornctl`.
 
 ### Build a release
 

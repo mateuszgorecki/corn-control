@@ -27,10 +27,11 @@ setvbuf(stdout, nil, _IOLBF, 0)
 /// the offline fallback, and fetches nothing).
 /// `watchBinary` exits once an update replaced the executable on disk, so launchd's KeepAlive starts the new one
 /// (production, and the dev test switch). `guardDelay` holds every resolver guard pass that long (a test switch).
+/// `commandLink` keeps `cornctl` on PATH (production only).
 func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID: UInt32? = nil,
            backstop: Bool = true, presets: Bool = false, networkTime: Bool = false, system: SystemResolver? = nil,
            names: ResolverNames = .production, cooldown: TimeInterval = ResolverCooldown.standard,
-           watchBinary: Bool = false, guardDelay: TimeInterval? = nil) -> Never {
+           watchBinary: Bool = false, guardDelay: TimeInterval? = nil, commandLink: Bool = false) -> Never {
     let service: DaemonService
     let time = TrustedTime(store: store)
     do {
@@ -46,6 +47,10 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
                                    uninstalled: { service.isUninstalled }) { service.resolverInputs() }
     resolver.onPass = { service.finishUninstallIfReady() }
     service.resolver = resolver
+    if commandLink {
+        service.commandLink = CommandLinkKeeper()
+        if service.commandLink == nil { say("not inside an app bundle: cornctl isn't linked into /usr/local/bin") }
+    }
     let listener = NSXPCListener(machServiceName: endpoint.serviceName)
     listener.delegate = service
     listener.resume()
@@ -62,6 +67,7 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
     heartbeat.schedule(deadline: .now() + Heartbeat.interval, repeating: Heartbeat.interval, leeway: .seconds(1))
     heartbeat.setEventHandler { service.beat() }
     heartbeat.resume()
+    service.queue.async { service.syncCommandLink() }
     if backstop {
         watch.start()
     } else {
@@ -100,7 +106,7 @@ case .production:
         say("no usable Team ID in my signature: every XPC client will be refused (use --dev DIR for development)")
     }
     serve(store: Store(directory: Store.productionDirectory), endpoint: .production, clients: clients, presets: true,
-          networkTime: true, system: SystemResolver(), watchBinary: true)
+          networkTime: true, system: SystemResolver(), watchBinary: true, commandLink: true)
 case let .devLauncher(directory):
     do { try DevLauncher.run(directory: URL(fileURLWithPath: directory), switches: options.switches) } catch {
         FileHandle.standardError.write(Data("corn-controld: \(error)\n".utf8))

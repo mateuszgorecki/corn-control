@@ -72,5 +72,5 @@ Later: lock the screen, log out or shut down for a set time or on a schedule, op
 
 - Menu bar icon with the current state and allowance left (MVP).
 - A window with blocks and filters, a block editor and the unlock sheet (MVP); a visual week grid later.
-- `cornctl` CLI for scripts and testing.
+- `cornctl` CLI for scripts and testing, shipped inside the app and linked into `/usr/local/bin` while the app is installed.
 - Updates: the app checks for a new version once a day (Sparkle, signed releases on GitHub) and installs it only after you accept; "Check for Updates…" in the app menu and the menu bar. The daemon and the agent switch to the new version on their own within a minute, without a gap in blocking and without changing blocks, locks, cooldowns or holds.

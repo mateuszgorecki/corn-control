@@ -11,8 +11,8 @@ settings:
   base:
     BUNDLE_ID_PREFIX: pl.mateusz.corncontrol
     # Sparkle compares CFBundleVersion: CURRENT_PROJECT_VERSION is an integer that only grows with every release.
-    MARKETING_VERSION: "0.2.0"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "0.2.1"
+    CURRENT_PROJECT_VERSION: "3"
     SWIFT_VERSION: "6.0"
     ENABLE_HARDENED_RUNTIME: YES
     CODE_SIGN_STYLE: Automatic
@@ -64,6 +64,12 @@ targets:
         embed: true
         copy:
           destination: executables
+      # The command line tool, for Terminal; the daemon links it into /usr/local/bin.
+      - target: cornctl
+        embed: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_PREFIX)
@@ -126,6 +132,26 @@ targets:
         PRODUCT_NAME: corn-controld
         SKIP_INSTALL: YES
         # An Info.plist inside the binary makes the bundle ID its code-signing identifier.
+        GENERATE_INFOPLIST_FILE: YES
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+
+  # The same sources as `swift build --product cornctl`, signed by the team like the daemon, so the
+  # production daemon accepts it as a client.
+  cornctl:
+    type: tool
+    platform: macOS
+    sources:
+      - CornCore/Sources/cornctl
+    dependencies:
+      - package: CornCore
+        product: CornCore
+      - package: CornCore
+        product: CornXPC
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_PREFIX).cornctl
+        PRODUCT_NAME: cornctl
+        SKIP_INSTALL: YES
         GENERATE_INFOPLIST_FILE: YES
         CREATE_INFOPLIST_SECTION_IN_BINARY: YES
 

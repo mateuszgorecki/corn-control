@@ -14,6 +14,9 @@ devid=2222222222222222222222222222222222222222
 appledev=1111111111111111111111111111111111111111
 keychain="$work/Signing Keys/release keys.keychain-db"
 mkdir -p "$(dirname "$keychain")"; : >"$keychain"
+# The version and build number in project.yml: the stub's app carries them, so a version bump needs no change here.
+short="$(sed -nE 's/^ *MARKETING_VERSION: *"?([^"]*)"? *$/\1/p' "$root/project.yml" | head -1)"
+build="$(sed -nE 's/^ *CURRENT_PROJECT_VERSION: *"?([^"]*)"? *$/\1/p' "$root/project.yml" | head -1)"
 fails=0
 fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
 
@@ -36,7 +39,8 @@ esac
 STUB
 # xcodebuild: records each call with the search list at that moment; a Developer ID signature fails
 # unless its keychain is on the list, as the real codesign would. The app it makes has the agent, the daemon,
-# Sparkle's helpers and an Info.plist with version STUB_SHORT (default 0.2.0), build STUB_BUILD (default 2).
+# cornctl (none with STUB_NO_CORNCTL), Sparkle's helpers and an Info.plist with version STUB_SHORT (default
+# project.yml's), build STUB_BUILD (default project.yml's).
 cat >"$stub/xcodebuild" <<STUB
 #!/usr/bin/env bash
 make_app() {
@@ -44,8 +48,9 @@ make_app() {
   mkdir -p "\$c/MacOS" "\$c/Library/LoginItems/CornControlAgent.app" "\$s/Updater.app" "\$s/XPCServices/Installer.xpc" \
     "\$s/XPCServices/Downloader.xpc"
   : >"\$c/MacOS/corn-controld"; : >"\$s/Autoupdate"
+  [[ -n "\${STUB_NO_CORNCTL:-}" ]] || { mkdir -p "\$c/Helpers"; : >"\$c/Helpers/cornctl"; }
   printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleVersion</key><string>%s</string><key>CFBundleShortVersionString</key><string>%s</string></dict></plist>\n' \
-    "\${STUB_BUILD:-2}" "\${STUB_SHORT:-0.2.0}" >"\$c/Info.plist"
+    "\${STUB_BUILD:-$build}" "\${STUB_SHORT:-$short}" >"\$c/Info.plist"
 }
 log="$work/xcodebuild.log"
 { printf '%s\n' "--- call"; printf '%s\n' "\$@"; echo "--- search list"; cat "$work/search-list"; } >>"\$log"
@@ -68,7 +73,8 @@ else
   make_app "\$archive/Products/Applications/CornControl.app"
 fi
 STUB
-# codesign: every binary is signed well; STUB_HELPER_BAD=runtime|timestamp|devid spoils one Sparkle helper.
+# codesign: every binary is signed well; STUB_HELPER_BAD=runtime|timestamp|devid spoils one Sparkle helper,
+# STUB_CORNCTL_BAD=runtime|timestamp|team spoils cornctl.
 cat >"$stub/codesign" <<'STUB'
 #!/usr/bin/env bash
 if [[ " $* " == *" -dv "* ]]; then
@@ -81,13 +87,23 @@ if [[ " $* " == *" -dv "* ]]; then
       devid) authority="Authority=Apple Development: Example Dev (ZZZZZZZZZ9)" ;;
     esac
   fi
+  team="TeamIdentifier=ABCDE12345"
+  if [[ "${*: -1}" == *"/Contents/Helpers/cornctl" ]]; then
+    case "${STUB_CORNCTL_BAD:-}" in
+      runtime) flags="0x0(none)" ;;
+      timestamp) stamp="Signed Time=Dec 1, 2026 at 9:00:00 AM" ;;
+      team) team="TeamIdentifier=OTHER12345" ;;
+    esac
+  fi
   printf '%s\n' "Identifier=example" "CodeDirectory v=20500 size=1 flags=$flags hashes=1+7 location=embedded" \
-    "$authority" "$stamp" "TeamIdentifier=ABCDE12345" >&2
+    "$authority" "$stamp" "$team" >&2
 fi
 STUB
 # gh: logs every call. `gh api` answers like GitHub: the release exists with STUB_RELEASE_EXISTS, the tag with
 # STUB_REMOTE_TAG, the commit unless STUB_COMMIT_MISSING (a 422 as for an unknown SHA); STUB_422=releases or ref
 # answers that query with a 422 (a validation or anti-spam refusal); STUB_API_DOWN fails every call without an HTTP status.
+# For the release notes: the latest release is STUB_PREV_TAG (none, a 404, when empty), its commit STUB_PREV_SHA,
+# and `gh pr list` prints $work/prs.tsv (merge commit, number, title), or fails with STUB_PR_LIST_FAIL.
 cat >"$stub/gh" <<STUB
 #!/usr/bin/env bash
 echo "\$*" >>"$work/gh.log"
@@ -98,10 +114,13 @@ case "\$1 \$2" in
     [[ -z "\${STUB_API_DOWN:-}" ]] || { echo "error connecting to api.github.com" >&2; exit 1; }
     case "\$2" in
       */releases/tags/*) refused releases; answer "\${STUB_RELEASE_EXISTS:-}" ;;
+      */releases/latest) answer "\${STUB_PREV_TAG:-}"; echo "\$STUB_PREV_TAG" ;;
       */git/ref/tags/*) refused ref; answer "\${STUB_REMOTE_TAG:-}" ;;
+      */commits/"\${STUB_PREV_TAG:-none}") echo "\${STUB_PREV_SHA:-}" ;;
       */commits/*) answer "\$([[ -z "\${STUB_COMMIT_MISSING:-}" ]] && echo yes)" 422 ;;
       *) echo "gh stub: unexpected \$*" >&2; exit 1 ;;
     esac ;;
+  "pr list") [[ -z "\${STUB_PR_LIST_FAIL:-}" ]] || { echo "gh: HTTP 502" >&2; exit 1; }; cat "$work/prs.tsv" ;;
   "release create") exit 0 ;;
   *) echo "gh stub: unexpected \$*" >&2; exit 1 ;;
 esac
@@ -275,9 +294,9 @@ cast="$work/out-key/appcast.xml"
   || fail "key: sign_update called as \"$(tr '\n' ' ' <"$work/sign.log" 2>/dev/null)\""
 xmllint --noout "$cast" 2>/dev/null || fail "key: the appcast isn't well-formed XML"
 size="$(stat -f %z "$work/out-key/CornControl.zip")"
-for want in "<sparkle:version>2</sparkle:version>" "<sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>" \
+for want in "<sparkle:version>$build</sparkle:version>" "<sparkle:shortVersionString>$short</sparkle:shortVersionString>" \
   "<sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>" \
-  "url=\"https://github.com/mateuszgorecki/corn-control/releases/download/v0.2.0/CornControl.zip\"" \
+  "url=\"https://github.com/mateuszgorecki/corn-control/releases/download/v$short/CornControl.zip\"" \
   "length=\"$size\"" "sparkle:edSignature=\"c2lnbmF0dXJl+/stub==\""; do
   grep -qF "$want" "$cast" 2>/dev/null || fail "key: the appcast lacks $want"
 done
@@ -305,25 +324,52 @@ run badkey "${notary[@]}" SPARKLE_ED_KEY_FILE="$work/keys/missing"
 [[ $status != 0 ]] && grep -q "SPARKLE_ED_KEY_FILE .* is not a readable file" "$work/badkey.out" || fail "badkey: must refuse"
 [[ -f "$work/xcodebuild.log" ]] && fail "badkey: built before refusing"
 
-# 10. Publishing: PUBLISH=1 creates the release v0.2.0 with the zip and the appcast. Refused before anything is
+# 10. Publishing: PUBLISH=1 creates the release v<version> with the zip and the appcast. Refused before anything is
 #     built when the release or the tag exists (also only on GitHub), when GitHub doesn't have the current commit,
 #     without the key or notarization, or for any other PUBLISH value.
-run publish "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1
+# The notes: the pull requests merged after the latest release (v0.1.0 at HEAD~2) up to HEAD, synthetic titles.
+prev=(STUB_PREV_TAG=v0.1.0 STUB_PREV_SHA="$(git -C "$root" rev-parse HEAD~2)")
+printf '%s\t%s\t%s\n' "$(git -C "$root" rev-parse HEAD)" 41 "Ship the tool, thanks @example-user" \
+  "$(git -C "$root" rev-parse HEAD~1)" 40 "Fix the @mention-looking title" \
+  "$(git -C "$root" rev-parse HEAD~3)" 39 "Merged before the latest release" \
+  0000000000000000000000000000000000000000 38 "Merged elsewhere" >"$work/prs.tsv"
+run publish "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1 "${prev[@]}"
 [[ $status == 0 ]] || { fail "publish: exit $status"; cat "$work/publish.out" >&2; }
-grep -qx "release create v0.2.0 $work/out-publish/CornControl.zip $work/out-publish/appcast.xml .*" "$work/gh.log" 2>/dev/null \
+grep -qx "release create v$short $work/out-publish/CornControl.zip $work/out-publish/appcast.xml .*" "$work/gh.log" 2>/dev/null \
   || fail "publish: gh release create not called with the zip and the appcast: $(cat "$work/gh.log" 2>/dev/null)"
-grep -q "published the GitHub Release v0.2.0" "$work/publish.out" || fail "publish: doesn't say it published"
+grep -q "published the GitHub Release v$short" "$work/publish.out" || fail "publish: doesn't say it published"
+grep -q "release create .* --notes-file $work/out-publish/release-notes.md " "$work/gh.log" 2>/dev/null \
+  || fail "publish: the release doesn't get the written notes"
+grep -q -- "--generate-notes" "$work/gh.log" 2>/dev/null && fail "publish: GitHub's generated notes (they name authors) are used"
+want_notes="$(printf '%s\n' "## Changes" "" "- Fix the ＠mention-looking title (#40)" "- Ship the tool, thanks ＠example-user (#41)")"
+[[ "$(cat "$work/out-publish/release-notes.md" 2>/dev/null)" == "$want_notes" ]] \
+  || fail "publish: the notes are \"$(cat "$work/out-publish/release-notes.md" 2>/dev/null)\", want \"$want_notes\""
+grep -q "@" "$work/out-publish/release-notes.md" 2>/dev/null && fail "publish: an @ in the notes"
 grep -q "release create .* --target $(git -C "$root" rev-parse HEAD)" "$work/gh.log" 2>/dev/null \
   || fail "publish: the release isn't made at the current commit"
+# No release yet: every pull request merged into HEAD's history. The notes can't be written (GitHub can't list the
+# pull requests, or the latest release isn't in HEAD's history): refused before anything is built.
+run first "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1
+[[ $status == 0 ]] || { fail "first: exit $status"; cat "$work/first.out" >&2; }
+[[ "$(grep -c '^- ' "$work/out-first/release-notes.md" 2>/dev/null)" == 3 ]] \
+  || fail "first: the notes should list the 3 pull requests in HEAD's history: $(cat "$work/out-first/release-notes.md" 2>/dev/null)"
+for case in "pr-list:STUB_PR_LIST_FAIL=1:can't list the merged pull requests" \
+  "foreign-prev:STUB_PREV_SHA=0000000000000000000000000000000000000000:the latest release v0.1.0 (0000000000000000000000000000000000000000) isn't in the history"; do
+  IFS=: read -r name var want <<<"$case"
+  run "$name" "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1 "${prev[@]}" "$var"
+  [[ $status != 0 ]] && grep -qF "can't write the release notes: $want" "$work/$name.out" \
+    || fail "$name: must refuse with \"$want\": $(tail -1 "$work/$name.out")"
+  [[ -f "$work/xcodebuild.log" ]] && fail "$name: built before refusing"
+done
 # Refused before anything is built: the release exists, the tag exists only on GitHub (no release, not here),
 # the current commit isn't on GitHub, or GitHub can't be asked. A 422 means "no such commit" only for the commit;
 # for the release or the tag it settles nothing, so the run stops.
-for case in "exists:STUB_RELEASE_EXISTS=1:the GitHub Release v0.2.0 exists already" \
-  "remote-tag:STUB_REMOTE_TAG=1:the tag v0.2.0 exists already on GitHub" \
+for case in "exists:STUB_RELEASE_EXISTS=1:the GitHub Release v$short exists already" \
+  "remote-tag:STUB_REMOTE_TAG=1:the tag v$short exists already on GitHub" \
   "unpushed:STUB_COMMIT_MISSING=1:isn't on GitHub: push it first" \
-  "api-down:STUB_API_DOWN=1:can't ask GitHub about releases/tags/v0.2.0" \
-  "release-422:STUB_422=releases:can't ask GitHub about releases/tags/v0.2.0: gh: Validation Failed (HTTP 422)" \
-  "tag-422:STUB_422=ref:can't ask GitHub about git/ref/tags/v0.2.0: gh: Validation Failed (HTTP 422)"; do
+  "api-down:STUB_API_DOWN=1:can't ask GitHub about releases/tags/v$short" \
+  "release-422:STUB_422=releases:can't ask GitHub about releases/tags/v$short: gh: Validation Failed (HTTP 422)" \
+  "tag-422:STUB_422=ref:can't ask GitHub about git/ref/tags/v$short: gh: Validation Failed (HTTP 422)"; do
   IFS=: read -r name var want <<<"$case"
   run "$name" "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1 "$var"
   [[ $status != 0 ]] && grep -qF "$want" "$work/$name.out" || fail "$name: must refuse with \"$want\": $(tail -1 "$work/$name.out")"
@@ -348,12 +394,22 @@ for bad in runtime timestamp devid; do
 done
 grep -q "Sparkle.framework/Versions/B/XPCServices/Installer.xpc: " "$work/nokey.out" || fail "nokey: the Installer XPC wasn't checked"
 
+# 11a. cornctl in Contents/Helpers is checked like the daemon: there at all, hardened runtime, a secure timestamp
+#      and the app's team (the production daemon refuses clients of another team).
+grep -q "CornControl.app/Contents/Helpers/cornctl: " "$work/nokey.out" || fail "nokey: cornctl wasn't checked"
+run no-cornctl "${notary[@]}" STUB_NO_CORNCTL=1
+[[ $status != 0 ]] && grep -q "Contents/Helpers/cornctl is missing" "$work/no-cornctl.out" || fail "no-cornctl: a missing cornctl must fail"
+for bad in runtime timestamp team; do
+  run "cornctl-$bad" "${notary[@]}" STUB_CORNCTL_BAD="$bad"
+  [[ $status != 0 ]] && grep -q "Contents/Helpers/cornctl: " "$work/cornctl-$bad.out" || fail "cornctl-$bad: a badly signed cornctl must fail"
+done
+
 # 12. Versions: the built app must carry project.yml's version and build number, and a build number that isn't an
 #     integer is refused before building (a copy of the scripts with its own project.yml).
-run version "${notary[@]}" STUB_BUILD=3
-[[ $status != 0 ]] && grep -q "built app is version \"0.2.0\" build \"3\"" "$work/version.out" || fail "version: must refuse"
+run version "${notary[@]}" STUB_BUILD=$((build + 1))
+[[ $status != 0 ]] && grep -q "built app is version \"$short\" build \"$((build + 1))\"" "$work/version.out" || fail "version: must refuse"
 mkdir -p "$work/repo/scripts"
-cp "$root/scripts/release.sh" "$root/scripts/appcast.sh" "$work/repo/scripts/"
+cp "$root/scripts/release.sh" "$root/scripts/appcast.sh" "$root/scripts/release-notes.sh" "$work/repo/scripts/"
 for bad in '"2.1"' '"0"' '"b5"' '""'; do
   sed -E "s/^( *CURRENT_PROJECT_VERSION:).*/\1 $bad/" "$root/project.yml" >"$work/repo/project.yml"
   script="$work/repo/scripts/release.sh" run build-number "${notary[@]}"
@@ -381,6 +437,16 @@ grep -qF "<pubDate>Tue, 01 Dec 2026 09:00:00 +0000</pubDate>" "$work/escaped.xml
 write_appcast "$work/bad.xml" 2.0 0.2.0 u 1 s 2>/dev/null && fail "write_appcast: a non-integer build number should fail"
 write_appcast "$work/bad.xml" 2 0.2.0 u 1k s 2>/dev/null && fail "write_appcast: a length that isn't bytes should fail"
 write_appcast "$work/bad.xml" 2 0.2.0 u 1 "" 2>/dev/null && fail "write_appcast: an empty signature should fail"
+
+# 14. scripts/release-notes.sh alone: only pull requests merged in the range, by number, `@` defused, and a line
+#     that says so when there are none.
+# shellcheck source=scripts/release-notes.sh
+source "$root/scripts/release-notes.sh"
+notes="$(printf '%s\t%s\t%s\n' bbb 12 "Second @a" aaa 3 "First" ccc 7 "Outside" aaa x "No number" |
+  format_release_notes "$(printf '%s\n' aaa bbb)")"
+[[ "$notes" == "$(printf '%s\n' "## Changes" "" "- First (#3)" "- Second ＠a (#12)")" ]] || fail "format_release_notes: $notes"
+notes="$(format_release_notes "aaa" </dev/null)"
+[[ "$notes" == *"- No pull requests merged since the previous release." ]] || fail "format_release_notes, none: $notes"
 
 (( fails == 0 )) || { echo "release-test: $fails failure(s)" >&2; exit 1; }
 echo "release-test: ok"

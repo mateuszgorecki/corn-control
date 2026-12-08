@@ -31,6 +31,8 @@ final class ServicesModel {
     private(set) var unregisterProblems: [String] = []
     /// Both services were unregistered after the uninstall.
     private(set) var unregistered = false
+    /// The `cornctl` link the daemon keeps in /usr/local/bin, as last read.
+    private(set) var commandLink: CommandLink.State = .missing
 
     static let daemonPlist = "pl.mateusz.corncontrol.daemon.plist"
     static let agentPlist = "pl.mateusz.corncontrol.agent.plist"
@@ -68,6 +70,8 @@ final class ServicesModel {
             if services[i].state == .enabled || services[i].state == .requiresApproval { services[i].problem = nil }
         }
         didLogStates = true
+        commandLink = CommandLink(app: Bundle.main.bundleURL,
+                                  record: Store.productionDirectory.appendingPathComponent(CommandLink.recordName)).inspect()
     }
 
     /// Registers each service that isn't registered yet; a failure is kept in words next to its service.
@@ -153,6 +157,12 @@ struct ServicesView: View {
                         Text("(\(problem))").foregroundStyle(.red)
                     }
                 }
+            }
+            HStack(alignment: .firstTextBaseline) {
+                Image(systemName: model.commandLink == .linked ? "terminal.fill" : "terminal")
+                    .foregroundStyle(model.commandLink == .linked ? .green : .secondary)
+                Text(verbatim: model.commandLink.summary)
+                    .accessibilityIdentifier("service.cornctl")
             }
             if model.needsApproval || !model.allRunning {
                 HStack {
