@@ -3,46 +3,48 @@ import Foundation
 /// The `cornctl` command on PATH: a symlink `/usr/local/bin/cornctl` to the copy inside the app
 /// (`Contents/Helpers/cornctl`), kept by the root daemon and removed by its uninstall.
 ///
-/// A link counts as its own when it points at the `cornctl` inside some app bundle (`….app/Contents/Helpers/cornctl`):
-/// such a link that points at another copy, or at one that is gone, is repaired. Anything else at that path (a
-/// file, a folder, a link to somewhere else) belongs to someone else and is never changed or removed.
+/// A link is ours only when it points at this install's own `cornctl` (`target`), or at the destination the
+/// `record` file says the daemon itself wrote last (the app was moved since): such a link is repaired or removed.
+/// Anything else at that path (a file, a folder, a link to any other place, another app's `cornctl` included)
+/// belongs to someone else and is never changed or removed. A removal checks the path again right before it
+/// and unlinks a symlink only, never a folder.
 public struct CommandLink: Sendable {
     /// Where the tool sits inside the app bundle.
     public static let helperPath = "Contents/Helpers/cornctl"
     /// The link's path below the filesystem root.
     public static let linkPath = "usr/local/bin/cornctl"
+    /// The record's name in the daemon's store.
+    public static let recordName = "cornctl-link.txt"
 
     /// The link, `/usr/local/bin/cornctl` below the root.
     public let link: URL
     /// The bundled `cornctl` the link points at.
     public let target: URL
+    /// The file holding the destination of the last link the daemon made, `nil` for a reader without one (the app).
+    public let record: URL?
+    /// Runs right before a removal's final check (tests swap the path here).
+    var willRemove: (@Sendable () -> Void)?
 
     /// `root` is the filesystem root (`/`; a temporary folder in tests); `target` the bundled `cornctl`.
-    public init(root: URL = URL(fileURLWithPath: "/", isDirectory: true), target: URL) {
+    public init(root: URL = URL(fileURLWithPath: "/", isDirectory: true), target: URL, record: URL? = nil) {
         link = root.appendingPathComponent(Self.linkPath)
         self.target = target
+        self.record = record
     }
 
     /// The link for the app bundle at `app`.
-    public init(root: URL = URL(fileURLWithPath: "/", isDirectory: true), app: URL) {
-        self.init(root: root, target: app.appendingPathComponent(Self.helperPath))
+    public init(root: URL = URL(fileURLWithPath: "/", isDirectory: true), app: URL, record: URL? = nil) {
+        self.init(root: root, target: app.appendingPathComponent(Self.helperPath), record: record)
     }
 
     /// The app bundle around the executable at `executable` (`….app/Contents/MacOS/name`), `nil` outside one.
     public static func app(aroundExecutable executable: URL) -> URL? {
-        let app = executable.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let macOS = executable.deletingLastPathComponent()
+        let app = macOS.deletingLastPathComponent().deletingLastPathComponent()
         guard app.pathExtension == "app", macOS.lastPathComponent == "MacOS",
               macOS.deletingLastPathComponent().lastPathComponent == "Contents"
         else { return nil }
         return app
-    }
-
-    /// Whether a link pointing at `destination` is one of ours: the `cornctl` inside some app bundle.
-    public static func isOwn(destination: String) -> Bool {
-        let parts = destination.split(separator: "/")
-        guard let bundle = parts.dropLast(3).last, bundle.count > 4, bundle.hasSuffix(".app") else { return false }
-        return parts.suffix(3).joined(separator: "/") == helperPath
     }
 
     /// What is at the link's path.
@@ -51,9 +53,9 @@ public struct CommandLink: Sendable {
         case linked
         /// Nothing.
         case missing
-        /// Our link, pointing at another copy (or one that is gone): `keep()` repairs it.
+        /// The link the daemon made, pointing at an earlier place of the app: `keep()` repairs it.
         case stale(destination: String)
-        /// A file, folder or link that isn't ours: left alone.
+        /// A file, folder or link the daemon didn't make: left alone.
         case foreign
 
         /// One line for the app: whether `cornctl` works in Terminal, or why not.
@@ -61,19 +63,34 @@ public struct CommandLink: Sendable {
             switch self {
             case .linked: "cornctl is available in Terminal"
             case .missing: "cornctl isn't in Terminal yet: the daemon links it into /usr/local/bin while it runs"
-            case .stale: "cornctl in /usr/local/bin points at another copy of the app: the daemon fixes it while it runs"
+            case .stale: "cornctl in /usr/local/bin points at an earlier copy of the app: the daemon fixes it while it runs"
             case .foreign: "cornctl isn't linked: /usr/local/bin/cornctl is another file, which corn-control leaves alone"
             }
         }
     }
 
+    /// The destination the record says the daemon wrote, `nil` without one.
+    var recorded: String? {
+        guard let record, let text = try? String(contentsOf: record, encoding: .utf8) else { return nil }
+        let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return line.isEmpty ? nil : line
+    }
+
+    /// The symlink's destination at the link's path, without following it; `nil` when nothing is there,
+    /// `.some(nil)` for anything that isn't a symlink.
+    private func readLink() -> String?? {
+        var info = stat()
+        guard lstat(link.path, &info) == 0 else { return nil }
+        guard info.st_mode & S_IFMT == S_IFLNK else { return .some(nil) }
+        return .some(try? FileManager.default.destinationOfSymbolicLink(atPath: link.path))
+    }
+
     /// Reads what is at the link's path, without following it.
     public func inspect() -> State {
-        let fm = FileManager.default
-        guard (try? fm.attributesOfItem(atPath: link.path)) != nil else { return .missing }
-        guard let destination = try? fm.destinationOfSymbolicLink(atPath: link.path) else { return .foreign }
+        guard let found = readLink() else { return .missing }
+        guard let destination = found else { return .foreign }
         if destination == target.path { return .linked }
-        return Self.isOwn(destination: destination) ? .stale(destination: destination) : .foreign
+        return destination == recorded ? .stale(destination: destination) : .foreign
     }
 
     /// What `keep()` did.
@@ -97,36 +114,57 @@ public struct CommandLink: Sendable {
     }
 
     /// Makes the link point at `target`: creates the folder when missing and the link when there is none,
-    /// repairs our own link that points elsewhere, and leaves anything else alone. Throws when the file
-    /// system refuses.
+    /// repairs the link it made earlier, and leaves anything else alone. The record is written before the link,
+    /// so a link the daemon made is always one it can recognize. Throws when the file system refuses.
     @discardableResult
     public func keep() throws -> Outcome {
-        let fm = FileManager.default
         switch inspect() {
         case .linked: return .unchanged
         case .foreign: return .refused
         case .missing:
-            try fm.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true,
-                                   attributes: [.posixPermissions: 0o755])
-            try fm.createSymbolicLink(atPath: link.path, withDestinationPath: target.path)
+            try FileManager.default.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o755])
+            try writeRecord()
+            try makeLink()
             return .created
         case let .stale(destination):
-            try fm.removeItem(atPath: link.path)
-            try fm.createSymbolicLink(atPath: link.path, withDestinationPath: target.path)
+            guard try unlinkIfPointing(at: destination) else { return .refused }
+            try writeRecord()
+            try makeLink()
             return .repaired(from: destination)
         }
     }
 
-    /// Removes the link when it is ours (whichever copy it points at); returns whether it removed one.
-    /// Anything else at that path stays.
+    /// Removes the link when it is ours (at `target` or the recorded place), and then the record; returns whether
+    /// it removed one. Anything else at that path stays.
     @discardableResult
     public func remove() throws -> Bool {
+        let removed: Bool
         switch inspect() {
-        case .linked, .stale:
-            try FileManager.default.removeItem(atPath: link.path)
-            return true
-        case .missing, .foreign:
-            return false
+        case .linked: removed = try unlinkIfPointing(at: target.path)
+        case let .stale(destination): removed = try unlinkIfPointing(at: destination)
+        case .missing, .foreign: removed = false
         }
+        if let record, removed || inspect() == .missing { try? FileManager.default.removeItem(at: record) }
+        return removed
+    }
+
+    /// Unlinks the path if, checked right now, it is a symlink to `destination` (`unlink(2)`: never a folder,
+    /// never recursive). Returns false, removing nothing, when something else is there.
+    private func unlinkIfPointing(at destination: String) throws -> Bool {
+        willRemove?()
+        guard case let .some(.some(found)) = readLink(), found == destination else { return false }
+        guard unlink(link.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return true
+    }
+
+    /// Creates the symlink with `symlink(2)`, which fails rather than replace anything put there meanwhile.
+    private func makeLink() throws {
+        guard symlink(target.path, link.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+
+    private func writeRecord() throws {
+        guard let record else { return }
+        try Data((target.path + "\n").utf8).write(to: record, options: .atomic)
     }
 }

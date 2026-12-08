@@ -12,7 +12,7 @@ final class CommandLinkKeeper {
     /// `nil` when the executable isn't inside an app bundle.
     init?(executable: String? = Bundle.main.executablePath) {
         guard let executable, let app = CommandLink.app(aroundExecutable: URL(fileURLWithPath: executable)) else { return nil }
-        link = CommandLink(app: app)
+        link = CommandLink(app: app, record: Store.productionDirectory.appendingPathComponent(CommandLink.recordName))
     }
 
     /// Keeps the link, or removes it once `uninstalled`.

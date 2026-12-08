@@ -70,7 +70,8 @@ final class ServicesModel {
             if services[i].state == .enabled || services[i].state == .requiresApproval { services[i].problem = nil }
         }
         didLogStates = true
-        commandLink = CommandLink(app: Bundle.main.bundleURL).inspect()
+        commandLink = CommandLink(app: Bundle.main.bundleURL,
+                                  record: Store.productionDirectory.appendingPathComponent(CommandLink.recordName)).inspect()
     }
 
     /// Registers each service that isn't registered yet; a failure is kept in words next to its service.

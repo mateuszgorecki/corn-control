@@ -2,10 +2,12 @@ import Foundation
 import Testing
 @testable import CornCore
 
-/// The `/usr/local/bin/cornctl` link, on a temporary folder standing in for the filesystem root.
+/// The `/usr/local/bin/cornctl` link, on a temporary folder standing in for the filesystem root, with the
+/// daemon's record in a temporary store.
 @Suite struct CommandLinkTests {
     let root: URL
     let app: URL
+    let record: URL
     let link: CommandLink
     let fm = FileManager.default
 
@@ -14,44 +16,73 @@ import Testing
         app = root.appendingPathComponent("Applications/CornControl.app", isDirectory: true)
         try fm.createDirectory(at: app.appendingPathComponent("Contents/Helpers"), withIntermediateDirectories: true)
         fm.createFile(atPath: app.appendingPathComponent(CommandLink.helperPath).path, contents: Data())
-        link = CommandLink(root: root, app: app)
+        let store = root.appendingPathComponent("store", isDirectory: true)
+        try fm.createDirectory(at: store, withIntermediateDirectories: true)
+        record = store.appendingPathComponent(CommandLink.recordName)
+        link = CommandLink(root: root, app: app, record: record)
     }
 
     func cleanUp() { try? fm.removeItem(at: root) }
 
     func destination() -> String? { try? fm.destinationOfSymbolicLink(atPath: link.link.path) }
 
-    @Test func createsTheLinkAndItsFolder() throws {
+    func makeBin() throws { try fm.createDirectory(at: link.link.deletingLastPathComponent(), withIntermediateDirectories: true) }
+
+    /// The same daemon after the app was moved to `place`: the record still names the old place.
+    func moved(to place: String) throws -> CommandLink {
+        let other = root.appendingPathComponent(place, isDirectory: true)
+        try fm.createDirectory(at: other.appendingPathComponent("Contents/Helpers"), withIntermediateDirectories: true)
+        return CommandLink(root: root, app: other, record: record)
+    }
+
+    @Test func createsTheLinkItsFolderAndTheRecord() throws {
         defer { cleanUp() }
         #expect(!fm.fileExists(atPath: root.appendingPathComponent("usr/local/bin").path))
         #expect(link.inspect() == .missing)
         #expect(try link.keep() == .created)
         #expect(destination() == app.appendingPathComponent("Contents/Helpers/cornctl").path)
+        #expect(link.recorded == link.target.path)
         #expect(link.inspect() == .linked)
         #expect(try link.keep() == .unchanged)
     }
 
-    @Test func repairsItsOwnWrongOrDanglingLink() throws {
+    @Test func repairsTheLinkItMadeOnceTheAppMoved() throws {
         defer { cleanUp() }
-        try fm.createDirectory(at: link.link.deletingLastPathComponent(), withIntermediateDirectories: true)
-        // Another copy of the app (moved, or gone since: the link dangles).
-        for old in ["/Users/someone/Downloads/CornControl.app/Contents/Helpers/cornctl",
-                    root.appendingPathComponent("Old/CornControl 2.app/Contents/Helpers/cornctl").path] {
-            try fm.createSymbolicLink(atPath: link.link.path, withDestinationPath: old)
-            #expect(link.inspect() == .stale(destination: old))
-            #expect(try link.keep() == .repaired(from: old))
-            #expect(destination() == link.target.path)
-            try fm.removeItem(at: link.link)
-        }
+        try link.keep()
+        let later = try moved(to: "Other Folder/CornControl.app")
+        // The old place is gone: the link dangles, and the record says the daemon made it.
+        try fm.removeItem(at: app)
+        #expect(later.inspect() == .stale(destination: link.target.path))
+        #expect(try later.keep() == .repaired(from: link.target.path))
+        #expect(destination() == later.target.path)
+        #expect(later.recorded == later.target.path)
+        #expect(try later.keep() == .unchanged)
     }
 
-    @Test func leavesWhatIsntItsOwnAlone() throws {
+    @Test func leavesALinkToAnotherAppsCornctlAlone() throws {
         defer { cleanUp() }
-        let bin = link.link.deletingLastPathComponent()
-        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
-        // A link to a local build, and a link that only looks similar.
-        for other in ["/opt/tools/cornctl", "/Users/someone/src/CornCore/.build/release/cornctl",
-                      "/Users/someone/Helpers/cornctl", "/x/.app/Contents/Helpers/cornctl"] {
+        try makeBin()
+        // Same bundle layout, but nothing says the daemon made it: without a record, and with a record naming
+        // another place.
+        let other = "/Applications/Other.app/Contents/Helpers/cornctl"
+        try fm.createSymbolicLink(atPath: link.link.path, withDestinationPath: other)
+        for reader in [link, CommandLink(root: root, app: app)] {
+            #expect(reader.inspect() == .foreign)
+            #expect(try reader.keep() == .refused)
+            #expect(try reader.remove() == false)
+            #expect(destination() == other)
+        }
+        try Data("/Applications/Elsewhere.app/Contents/Helpers/cornctl\n".utf8).write(to: record)
+        #expect(link.inspect() == .foreign)
+        #expect(try link.keep() == .refused)
+        #expect(try link.remove() == false)
+        #expect(destination() == other)
+    }
+
+    @Test func leavesFilesFoldersAndOtherLinksAlone() throws {
+        defer { cleanUp() }
+        try makeBin()
+        for other in ["/opt/tools/cornctl", "/Users/someone/src/CornCore/.build/release/cornctl"] {
             try fm.createSymbolicLink(atPath: link.link.path, withDestinationPath: other)
             #expect(link.inspect() == .foreign)
             #expect(try link.keep() == .refused)
@@ -59,7 +90,6 @@ import Testing
             #expect(destination() == other)
             try fm.removeItem(at: link.link)
         }
-        // A file, and a folder.
         fm.createFile(atPath: link.link.path, contents: Data("#!/bin/sh\n".utf8))
         #expect(try link.keep() == .refused)
         #expect(try link.remove() == false)
@@ -72,18 +102,62 @@ import Testing
         #expect(fm.fileExists(atPath: link.link.path, isDirectory: &isDirectory) && isDirectory.boolValue)
     }
 
-    @Test func uninstallRemovesOnlyItsOwnLink() throws {
+    @Test func uninstallRemovesOnlyItsOwnLinkAndTheRecord() throws {
         defer { cleanUp() }
         #expect(try link.remove() == false)
         try link.keep()
         #expect(try link.remove() == true)
         #expect(link.inspect() == .missing)
-        // Its own link to another copy goes too.
-        try fm.createSymbolicLink(atPath: link.link.path, withDestinationPath: "/Applications/CornControl.app/Contents/Helpers/cornctl")
-        #expect(try link.remove() == true)
-        #expect((try? fm.attributesOfItem(atPath: link.link.path)) == nil)
+        #expect(!fm.fileExists(atPath: record.path))
+        // The link it made at an earlier place of the app goes too.
+        try link.keep()
+        let later = try moved(to: "Other Folder/CornControl.app")
+        #expect(try later.remove() == true)
+        #expect(link.inspect() == .missing)
         // The folder stays.
         #expect(fm.fileExists(atPath: link.link.deletingLastPathComponent().path))
+    }
+
+    /// Swaps `replacement` in at the link's path right before the removal's last check.
+    func swapping(_ base: CommandLink, _ replacement: @escaping @Sendable (URL) -> Void) -> CommandLink {
+        var swapped = base
+        let path = base.link
+        swapped.willRemove = {
+            try? FileManager.default.removeItem(at: path)
+            replacement(path)
+        }
+        return swapped
+    }
+
+    @Test func aRemovalLeavesWhatWasSwappedInAlone() throws {
+        defer { cleanUp() }
+        let folder: @Sendable (URL) -> Void = { url in
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+            FileManager.default.createFile(atPath: url.appendingPathComponent("keep").path, contents: Data())
+        }
+        let foreignLink: @Sendable (URL) -> Void = { url in
+            try? FileManager.default.createSymbolicLink(atPath: url.path, withDestinationPath: "/opt/tools/cornctl")
+        }
+        for replacement in [folder, foreignLink] {
+            // Uninstall: our link is replaced right before the unlink.
+            try link.keep()
+            #expect(try swapping(link, replacement).remove() == false)
+            #expect(link.inspect() == .foreign)
+            // Repair: the stale link is replaced right before the unlink.
+            try fm.removeItem(at: link.link)
+            try link.keep()
+            let later = try moved(to: "Other Folder/CornControl.app")
+            #expect(try swapping(later, replacement).keep() == .refused)
+            #expect(later.inspect() == .foreign)
+            var isDirectory: ObjCBool = false
+            if fm.fileExists(atPath: link.link.path, isDirectory: &isDirectory), isDirectory.boolValue {
+                #expect(fm.fileExists(atPath: link.link.appendingPathComponent("keep").path))
+                try fm.removeItem(at: link.link)
+            } else {
+                #expect(destination() == "/opt/tools/cornctl")
+                try fm.removeItem(at: link.link)
+            }
+        }
     }
 
     @Test func findsTheAppAroundTheDaemon() {
@@ -92,7 +166,6 @@ import Testing
         #expect(CommandLink(app: CommandLink.app(aroundExecutable: daemon)!).target.path
             == "/Applications/CornControl.app/Contents/Helpers/cornctl")
         #expect(CommandLink(app: CommandLink.app(aroundExecutable: daemon)!).link.path == "/usr/local/bin/cornctl")
-        // A daemon outside an app bundle (a dev build in a folder) has none.
         #expect(CommandLink.app(aroundExecutable: URL(fileURLWithPath: "/tmp/build/corn-controld")) == nil)
         #expect(CommandLink.app(aroundExecutable: URL(fileURLWithPath: "/x/Foo.app/Contents/Resources/corn-controld")) == nil)
     }
