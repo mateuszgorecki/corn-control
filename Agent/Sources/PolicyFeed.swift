@@ -102,13 +102,19 @@ final class PolicyFeed: @unchecked Sendable {
         }
     }
 
+    /// Sends the counted use now and waits for the answer; true when the daemon recorded it. The agent calls
+    /// it before it exits for an update, so no counted use is lost with the process.
+    func flush() -> Bool { queue.sync { report() } }
+
     /// Sends the counted use; on failure, a refusal included, it goes back to the meter for the next report.
     /// The report is stamped with a fresh anchor, so one taken before a sleep can't make it look early or late.
-    private func report() {
+    /// True when the daemon recorded it.
+    @discardableResult
+    private func report() -> Bool {
         do { try refreshAnchor() } catch {
             if !reportsFailing { AgentLog.say("can't read the daemon's time, keeping the use for the next report: \(error)") }
             reportsFailing = true
-            return
+            return false
         }
         let (seconds, browsers) = lock.withLock { (account.takeReport(), browsers) }
         do {
@@ -123,10 +129,12 @@ final class PolicyFeed: @unchecked Sendable {
             logIfChanged(lock.withLock { account.acknowledge(s) }, s)
             if reportsFailing { AgentLog.say("usage reports reach the daemon again") }
             reportsFailing = false
+            return true
         } catch {
             lock.withLock { account.reportFailed() }
             if !reportsFailing { AgentLog.say("usage report failed, keeping the use for the next one: \(error)") }
             reportsFailing = true
+            return false
         }
     }
 

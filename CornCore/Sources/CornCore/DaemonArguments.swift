@@ -8,7 +8,8 @@ import Foundation
 ///
 /// Switches: `--no-backstop` (no process backstop); Debug builds only: `--cooldown SECONDS` (how long a
 /// loosening filter change waits) and `--system` (root test mode: the real resolver, pf and DNS settings,
-/// under test names, with the store in DIR).
+/// under test names, with the store in DIR) and `--watch-binary` (exit when the executable on disk is replaced, as
+/// the production daemon does after an update; the launcher's job then has KeepAlive).
 public struct DaemonArguments: Equatable, Sendable {
     public enum Mode: Equatable, Sendable {
         case production
@@ -20,8 +21,10 @@ public struct DaemonArguments: Equatable, Sendable {
     public var backstop = true
     public var cooldown: TimeInterval?
     public var system = false
+    /// Exit for a replaced executable (always on in production).
+    public var watchBinary = false
 
-    public static let usage = "usage: corn-controld [--dev DIR [--no-backstop] [--cooldown SECONDS] [--system]]"
+    public static let usage = "usage: corn-controld [--dev DIR [--no-backstop] [--cooldown SECONDS] [--system] [--watch-binary]]"
 
     public struct Failure: Error, CustomStringConvertible {
         public var description: String
@@ -46,6 +49,9 @@ public struct DaemonArguments: Equatable, Sendable {
             case "--system":
                 guard debug else { throw Failure(description: "--system is only available in Debug builds") }
                 out.system = true
+            case "--watch-binary":
+                guard debug else { throw Failure(description: "--watch-binary is only available in Debug builds") }
+                out.watchBinary = true
             default:
                 throw Failure(description: usage)
             }
@@ -56,5 +62,6 @@ public struct DaemonArguments: Equatable, Sendable {
     /// The switches the dev launcher passes on to the daemon it starts.
     public var switches: [String] {
         (backstop ? [] : ["--no-backstop"]) + (cooldown.map { ["--cooldown", String($0)] } ?? []) + (system ? ["--system"] : [])
+            + (watchBinary ? ["--watch-binary"] : [])
     }
 }

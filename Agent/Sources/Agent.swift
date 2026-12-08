@@ -116,6 +116,22 @@ final class Agent {
         AgentLog.say("agent started, Accessibility \(trusted ? "allowed" : "not allowed"), block pages \(pages.map(\.base.absoluteString).joined(separator: ", "))")
     }
 
+    /// Whether a pending update exit was already logged as waiting for its usage report.
+    private var updateWaitLogged = false
+
+    /// An update replaced the agent's executable: reports the counted use, then exits so launchd's KeepAlive
+    /// starts the new binary. While the report can't reach the daemon it keeps enforcing and tries again at the
+    /// next check, so no counted use is lost.
+    func exitForUpdate() {
+        guard feed.flush() else {
+            if !updateWaitLogged { AgentLog.say("a new agent is on disk; staying until the use counted so far is reported") }
+            updateWaitLogged = true
+            return
+        }
+        AgentLog.say("a new agent is on disk: exiting so launchd starts it")
+        exit(0)
+    }
+
     private func tick() {
         let now = feed.now()
         // One snapshot per tick: notices read the configuration the policy was worked out from.

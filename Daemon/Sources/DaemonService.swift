@@ -254,6 +254,26 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         }
     }
 
+    /// An update replaced the executable: saves the clock, the state and a heartbeat marked as an update exit,
+    /// then exits so launchd's KeepAlive starts the new binary, which reads all of it. Nothing is torn down:
+    /// pf, the resolver's settings and the file flags stay as they are, so blocking has no gap. Call on `queue`.
+    func exitForUpdate() -> Never {
+        dispatchPrecondition(condition: .onQueue(queue))
+        refreshClock()
+        let now = now()
+        time.save()
+        do { try store.save(controller.state) } catch {
+            log.error("save before the update restart failed: \(String(describing: error), privacy: .public)")
+        }
+        var beat = controller.heartbeat(at: now)
+        beat.updateExit = now
+        do { try store.saveHeartbeat(beat) } catch {
+            log.error("can't save the heartbeat: \(String(describing: error), privacy: .public)")
+        }
+        say("a new corn-controld is on disk: exiting so launchd starts it (blocking stays in force)")
+        exit(0)
+    }
+
     /// Network time ended the reboot holds; `back` is how far trusted time went back. Call on `queue`.
     func timeConfirmed(back: TimeInterval) {
         dispatchPrecondition(condition: .onQueue(queue))

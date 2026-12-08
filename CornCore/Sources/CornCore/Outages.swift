@@ -30,6 +30,9 @@ public struct Heartbeat: Codable, Hashable, Sendable {
     public static let outageThreshold: TimeInterval = 30
     /// How many outages are kept.
     public static let kept = 10
+    /// How long a start may follow an exit for an update before the gap counts as an outage after all (launchd
+    /// restarts a KeepAlive job at once; a fresh binary's first launch may take a signature check).
+    public static let updateRestartGrace: TimeInterval = 120
 
     /// Trusted time of the write.
     public var at: Date
@@ -39,15 +42,19 @@ public struct Heartbeat: Codable, Hashable, Sendable {
     public var browsers: [String]
     /// The latest outages, oldest first, at most `kept`.
     public var outages: [DaemonOutage]
+    /// Set when the daemon exited so launchd starts the new binary of an update; cleared by the next start.
+    public var updateExit: Date?
 
-    public init(at: Date, agentHeardAt: Date? = nil, browsers: [String] = [], outages: [DaemonOutage] = []) {
+    public init(at: Date, agentHeardAt: Date? = nil, browsers: [String] = [], outages: [DaemonOutage] = [],
+                updateExit: Date? = nil) {
         self.at = at
         self.agentHeardAt = agentHeardAt
         self.browsers = browsers
         self.outages = outages
+        self.updateExit = updateExit
     }
 
-    enum CodingKeys: String, CodingKey { case at, agentHeardAt, browsers, outages }
+    enum CodingKeys: String, CodingKey { case at, agentHeardAt, browsers, outages, updateExit }
 
     /// Missing parts mean empty ones.
     public init(from decoder: any Decoder) throws {
@@ -56,18 +63,21 @@ public struct Heartbeat: Codable, Hashable, Sendable {
         agentHeardAt = try c.decodeIfPresent(Date.self, forKey: .agentHeardAt)
         browsers = try c.decodeIfPresent([String].self, forKey: .browsers) ?? []
         outages = try c.decodeIfPresent([DaemonOutage].self, forKey: .outages) ?? []
+        updateExit = try c.decodeIfPresent(Date.self, forKey: .updateExit)
     }
 
     /// The heartbeat of a daemon starting at `now` after `saved`: the gap since `saved.at` is added as an
-    /// outage when it is longer than `outageThreshold`. A saved heartbeat from the future (a clock that went
-    /// back) adds none.
+    /// outage when it is longer than `outageThreshold`, or `updateRestartGrace` after an exit for an update
+    /// (`updateExit`). A saved heartbeat from the future (a clock that went back) adds none.
     public static func started(at now: Date, saved: Heartbeat?) -> Heartbeat {
         guard var beat = saved else { return Heartbeat(at: now) }
-        if now.timeIntervalSince(beat.at) > outageThreshold {
+        let allowed = beat.updateExit == nil ? outageThreshold : updateRestartGrace
+        if now.timeIntervalSince(beat.at) > allowed {
             beat.outages.append(DaemonOutage(from: beat.at, to: now))
             beat.outages = Array(beat.outages.suffix(kept))
         }
         beat.at = now
+        beat.updateExit = nil
         return beat
     }
 }
