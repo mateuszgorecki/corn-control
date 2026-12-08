@@ -79,6 +79,32 @@ import Testing
         #expect(Heartbeat.started(at: t0 + 10, saved: ahead).meteredUntil == nil)
     }
 
+    @Test func aLongDrainBeforeAnUpdateExitIsNoOutageAndKeepsTheWatermark() throws {
+        let video = evening()
+        var old = controller([video])
+        _ = old.handle(report([tonight(video): 5], at: t0 + 5), at: t0 + 5)
+        // The binary is replaced at t0 + 9 and draining the guard takes 10 minutes (a pass installing the
+        // resolver); launchd starts the new binary a second after the exit.
+        var clock = t0 + 9
+        var saved: Heartbeat?
+        let outcome = UpdateHandoff.prepare(blocked: nil, drain: { clock += 600 }, now: { clock }, saves: [
+            ("the heartbeat", { saved = old.updateExitHeartbeat(at: $0) }),
+        ])
+        #expect(outcome == .exit)
+        let exit = try #require(saved)
+        #expect(exit.updateExit == t0 + 609 && exit.meteredUntil == t0 + 5)
+        let beat = Heartbeat.started(at: t0 + 610, saved: exit)
+        #expect(beat.outages.isEmpty)
+        #expect(beat.meteredUntil == t0 + 5)
+        // The agent's report after the restart carries the 4 seconds it counted since its last one: all count.
+        var new = DaemonController(state: old.state, engine: engine, lastUsageReport: t0 + 610, heartbeat: beat)
+        _ = new.handle(report([tonight(video): 4], at: t0 + 611), at: t0 + 611)
+        #expect(new.state.usage[tonight(video)] == 9)
+        // Stamped before the drain, the same restart would be an outage that drops the watermark.
+        let stale = Heartbeat.started(at: t0 + 610, saved: old.updateExitHeartbeat(at: t0 + 9))
+        #expect(stale.outages == [DaemonOutage(from: t0 + 9, to: t0 + 610)] && stale.meteredUntil == nil)
+    }
+
     @Test func theAgentKnowsWhenCountedUseIsUnreported() {
         let video = evening()
         let c = controller([video])

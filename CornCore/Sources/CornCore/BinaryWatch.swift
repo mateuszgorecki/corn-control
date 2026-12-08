@@ -89,8 +89,9 @@ public final class BinaryWatcher: @unchecked Sendable {
 }
 
 /// The daemon's way out for an update, as steps passed in: wait for the guard's writes in flight (so no file
-/// is left without its immutable flag), then save everything the new daemon reads. Any save that fails keeps
-/// the daemon running: it says why and tries again at the next check, so it never exits with state unsaved.
+/// is left without its immutable flag), then save everything the new daemon reads, stamped with the time read
+/// after the wait (the new daemon measures its restart from it, however long the wait was). Any save that fails
+/// keeps the daemon running: it says why and tries again at the next check, so it never exits with state unsaved.
 public enum UpdateHandoff {
     public enum Outcome: Equatable, Sendable {
         /// Everything is saved: exit now.
@@ -100,13 +101,15 @@ public enum UpdateHandoff {
     }
 
     /// `blocked` is a reason not to go now (e.g. a migration under way); `drain` waits for the guard's work in
-    /// flight; `saves` run in order, each named for the message when it fails.
-    public static func prepare(blocked: String?, drain: () -> Void,
-                               saves: [(name: String, save: () throws -> Void)]) -> Outcome {
+    /// flight; `now` is trusted time, read once the drain is over; `saves` run in order with that time, each
+    /// named for the message when it fails.
+    public static func prepare(blocked: String?, drain: () -> Void, now: () -> Date,
+                               saves: [(name: String, save: (Date) throws -> Void)]) -> Outcome {
         if let blocked { return .stay(blocked) }
         drain()
+        let exitAt = now()
         for step in saves {
-            do { try step.save() } catch { return .stay("can't save \(step.name): \(error)") }
+            do { try step.save(exitAt) } catch { return .stay("can't save \(step.name): \(error)") }
         }
         return .exit
     }

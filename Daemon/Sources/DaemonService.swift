@@ -265,11 +265,13 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     func exitForUpdate() {
         dispatchPrecondition(condition: .onQueue(queue))
         refreshClock()
-        let now = now()
-        let outcome = UpdateHandoff.prepare(blocked: resolver?.updateExitBlocked, drain: { resolver?.drainGuard() }, saves: [
-            ("the trusted clock", { try self.time.saveOrThrow() }),
-            ("the state", { try self.store.save(self.controller.state) }),
-            ("the heartbeat", { try self.store.saveHeartbeat(self.controller.updateExitHeartbeat(at: now)) }),
+        // The exit's time is read after the drain, which can take long (a guard pass downloading the resolver):
+        // the new daemon measures its restart, and keeps the metering watermark, from it.
+        let outcome = UpdateHandoff.prepare(blocked: resolver?.updateExitBlocked, drain: { resolver?.drainGuard() },
+                                            now: { self.now() }, saves: [
+            ("the trusted clock", { _ in try self.time.saveOrThrow() }),
+            ("the state", { _ in try self.store.save(self.controller.state) }),
+            ("the heartbeat", { try self.store.saveHeartbeat(self.controller.updateExitHeartbeat(at: $0)) }),
         ])
         switch outcome {
         case .exit:

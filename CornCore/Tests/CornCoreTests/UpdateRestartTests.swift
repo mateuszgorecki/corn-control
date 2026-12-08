@@ -102,19 +102,26 @@ import Testing
 
     @Test func everythingSavedAfterTheGuardDrainedExits() {
         var steps: [String] = []
-        let outcome = UpdateHandoff.prepare(blocked: nil, drain: { steps.append("drain") }, saves: [
-            ("the clock", { steps.append("clock") }), ("the state", { steps.append("state") }),
-            ("the heartbeat", { steps.append("heartbeat") }),
+        let at = Date(timeIntervalSince1970: 1_796_000_000)
+        var stamps: [Date] = []
+        let outcome = UpdateHandoff.prepare(blocked: nil, drain: { steps.append("drain") }, now: {
+            steps.append("now")
+            return at
+        }, saves: [
+            ("the clock", { stamps.append($0); steps.append("clock") }), ("the state", { stamps.append($0); steps.append("state") }),
+            ("the heartbeat", { stamps.append($0); steps.append("heartbeat") }),
         ])
         #expect(outcome == .exit)
-        #expect(steps == ["drain", "clock", "state", "heartbeat"])
+        // The time is read once, after the drain, and every save gets it.
+        #expect(steps == ["drain", "now", "clock", "state", "heartbeat"])
+        #expect(stamps == [at, at, at])
     }
 
     @Test func aFailedSaveStaysUp() {
         var steps: [String] = []
-        let outcome = UpdateHandoff.prepare(blocked: nil, drain: { steps.append("drain") }, saves: [
-            ("the clock", { steps.append("clock") }), ("the state", { throw Failure() }),
-            ("the heartbeat", { steps.append("heartbeat") }),
+        let outcome = UpdateHandoff.prepare(blocked: nil, drain: { steps.append("drain") }, now: { Date() }, saves: [
+            ("the clock", { _ in steps.append("clock") }), ("the state", { _ in throw Failure() }),
+            ("the heartbeat", { _ in steps.append("heartbeat") }),
         ])
         #expect(outcome == .stay("can't save the state: disk full"))
         // Nothing after the failed save is written: no update-exit heartbeat for a daemon that stays.
@@ -124,7 +131,8 @@ import Testing
     @Test func aBlockedExitTouchesNothing() {
         var steps: [String] = []
         let outcome = UpdateHandoff.prepare(blocked: "a migration is under way", drain: { steps.append("drain") },
-                                            saves: [("the state", { steps.append("state") })])
+                                            now: { steps.append("now"); return Date() },
+                                            saves: [("the state", { _ in steps.append("state") })])
         #expect(outcome == .stay("a migration is under way"))
         #expect(steps.isEmpty)
     }
@@ -142,8 +150,8 @@ import Testing
         }
         started.wait()
         var flaggedAtSave: Bool?
-        let outcome = UpdateHandoff.prepare(blocked: nil, drain: { guardQueue.sync {} },
-                                            saves: [("the state", { flaggedAtSave = flag.get() })])
+        let outcome = UpdateHandoff.prepare(blocked: nil, drain: { guardQueue.sync {} }, now: { Date() },
+                                            saves: [("the state", { _ in flaggedAtSave = flag.get() })])
         #expect(outcome == .exit)
         #expect(flaggedAtSave == true)
     }
