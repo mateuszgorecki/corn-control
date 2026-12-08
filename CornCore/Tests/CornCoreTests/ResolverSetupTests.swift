@@ -159,6 +159,9 @@ private let settings = ResolverSettings(upstream: "filtering-upstream", bootstra
         #expect(try DaemonArguments.parse([], debug: false).mode == .production)
         #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--dev", "/d", "--cooldown", "5"], debug: false) }
         #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--dev", "/d", "--system"], debug: false) }
+        #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--dev", "/d", "--watch-binary"], debug: false) }
+        let watching = try DaemonArguments.parse(["--dev", "/d", "--watch-binary"], debug: true)
+        #expect(watching.watchBinary && watching.switches == ["--watch-binary"])
         #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--dev", "/d", "--cooldown", "-1"], debug: true) }
         #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--cooldown", "5"], debug: true) }
         let a = try DaemonArguments.parse(["--dev", "/d", "--no-backstop", "--cooldown", "5", "--system"], debug: true)

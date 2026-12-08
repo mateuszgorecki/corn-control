@@ -71,10 +71,15 @@ final class TrustedTime: @unchecked Sendable {
 
     /// Writes the clock to the store, so a restart or a reboot continues from it.
     func save() {
-        let snapshot = lock.withLock { clock }
-        do { try store.saveClock(snapshot) } catch {
+        do { try saveOrThrow() } catch {
             log.error("can't save the trusted clock: \(String(describing: error), privacy: .public)")
         }
+    }
+
+    /// Writes the clock to the store; throws when it can't.
+    func saveOrThrow() throws {
+        let snapshot = lock.withLock { clock }
+        try store.saveClock(snapshot)
     }
 
     static func reading(boot: String?) -> TrustedClock.Reading {

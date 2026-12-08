@@ -9,6 +9,7 @@ import Foundation
 ///         [--no-backstop]        dev test switch: no process backstop, so only the agent closes apps
 ///         [--cooldown SECONDS]   Debug builds: how long a loosening filter change waits (default 30 min)
 ///         [--system]             Debug builds, root: run the real resolver, pf and DNS settings (test names)
+///         [--watch-binary]       Debug builds: exit when the executable is replaced, as production does
 ///
 /// See `DaemonArguments`.
 
@@ -23,9 +24,12 @@ setvbuf(stdout, nil, _IOLBF, 0)
 /// which uses test names and test preference domains); without it only the resolver's files are written. `cooldown` is how long a loosening filter change waits.
 /// `networkTime` asks network time after a reboot (production only: the dev daemon keeps its reboot holds,
 /// the offline fallback, and fetches nothing).
+/// `watchBinary` exits once an update replaced the executable on disk, so launchd's KeepAlive starts the new one
+/// (production, and the dev test switch).
 func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID: UInt32? = nil,
            backstop: Bool = true, presets: Bool = false, networkTime: Bool = false, system: SystemResolver? = nil,
-           names: ResolverNames = .production, cooldown: TimeInterval = ResolverCooldown.standard) -> Never {
+           names: ResolverNames = .production, cooldown: TimeInterval = ResolverCooldown.standard,
+           watchBinary: Bool = false) -> Never {
     let service: DaemonService
     let time = TrustedTime(store: store)
     do {
@@ -62,9 +66,13 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
     } else {
         say("test switch: process backstop off")
     }
+    let update = BinaryWatcher(queue: service.queue) { service.exitForUpdate() }
+    if watchBinary {
+        if update.watching { update.start() } else { say("can't read my own executable: updates take effect at the next start") }
+    }
     if cooldown != ResolverCooldown.standard { say("test switch: loosening filter changes wait \(Int(cooldown)) s") }
     say("corn-controld serving \(endpoint.serviceName), store \(store.directory.path)")
-    withExtendedLifetime((listener, ticker, watch, resolver, heartbeat, check)) { dispatchMain() }
+    withExtendedLifetime((listener, ticker, watch, resolver, heartbeat, check, update)) { dispatchMain() }
 }
 
 #if DEBUG
@@ -91,7 +99,7 @@ case .production:
         say("no usable Team ID in my signature: every XPC client will be refused (use --dev DIR for development)")
     }
     serve(store: Store(directory: Store.productionDirectory), endpoint: .production, clients: clients, presets: true,
-          networkTime: true, system: SystemResolver())
+          networkTime: true, system: SystemResolver(), watchBinary: true)
 case let .devLauncher(directory):
     do { try DevLauncher.run(directory: URL(fileURLWithPath: directory), switches: options.switches) } catch {
         FileHandle.standardError.write(Data("corn-controld: \(error)\n".utf8))
@@ -102,5 +110,6 @@ case let .devServe(directory):
     let dir = URL(fileURLWithPath: directory, isDirectory: true)
     serve(store: Store(directory: dir), endpoint: .dev(directory: dir), clients: .anyone, onlyUID: getuid(),
           backstop: options.backstop, system: options.system ? SystemResolver() : nil,
-          names: options.system ? .test : .production, cooldown: options.cooldown ?? ResolverCooldown.standard)
+          names: options.system ? .test : .production, cooldown: options.cooldown ?? ResolverCooldown.standard,
+          watchBinary: options.watchBinary)
 }

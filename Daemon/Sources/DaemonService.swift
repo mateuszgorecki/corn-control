@@ -254,6 +254,33 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         }
     }
 
+    /// Why the last update exit was put off, so a repeated reason is logged once.
+    private var updateExitPutOff: String?
+
+    /// An update replaced the executable: waits for the resolver's guarded writes in flight, saves the clock,
+    /// the state and a heartbeat marked as an update exit (with the metering watermark), then exits so launchd's
+    /// KeepAlive starts the new binary, which reads all of it. Nothing is torn down: pf, the resolver's
+    /// settings and the file flags stay as they are, so blocking has no gap. A save that fails keeps this
+    /// daemon running; the next check tries again. Call on `queue`.
+    func exitForUpdate() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        refreshClock()
+        let now = now()
+        let outcome = UpdateHandoff.prepare(blocked: resolver?.updateExitBlocked, drain: { resolver?.drainGuard() }, saves: [
+            ("the trusted clock", { try self.time.saveOrThrow() }),
+            ("the state", { try self.store.save(self.controller.state) }),
+            ("the heartbeat", { try self.store.saveHeartbeat(self.controller.updateExitHeartbeat(at: now)) }),
+        ])
+        switch outcome {
+        case .exit:
+            say("a new corn-controld is on disk: exiting so launchd starts it (blocking stays in force)")
+            exit(0)
+        case let .stay(why):
+            if why != updateExitPutOff { say("a new corn-controld is on disk, staying for now: \(why)") }
+            updateExitPutOff = why
+        }
+    }
+
     /// Network time ended the reboot holds; `back` is how far trusted time went back. Call on `queue`.
     func timeConfirmed(back: TimeInterval) {
         dispatchPrecondition(condition: .onQueue(queue))

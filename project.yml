@@ -10,8 +10,9 @@ options:
 settings:
   base:
     BUNDLE_ID_PREFIX: pl.mateusz.corncontrol
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    # Sparkle compares CFBundleVersion: CURRENT_PROJECT_VERSION is an integer that only grows with every release.
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "2"
     SWIFT_VERSION: "6.0"
     ENABLE_HARDENED_RUNTIME: YES
     CODE_SIGN_STYLE: Automatic
@@ -25,6 +26,10 @@ settings:
 packages:
   CornCore:
     path: CornCore
+  # Updates for the app (only the app links it); the release tools in scripts/release.sh match this version.
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.6.4
 
 targets:
   CornControl:
@@ -49,6 +54,7 @@ targets:
         product: CornCore
       - package: CornCore
         product: CornXPC
+      - package: Sparkle
       - target: CornControlAgent
         embed: true
         copy:
@@ -65,6 +71,19 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: CornControl
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+    # Sparkle's settings, merged into the generated Info.plist (xcodegen writes App/Info.plist; not committed).
+    # Checks once a day; installing always waits for the user.
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        SUFeedURL: https://github.com/mateuszgorecki/corn-control/releases/latest/download/appcast.xml
+        SUPublicEDKey: rHQjuqKzEj+FzAW90/B5CklXxkT2Wuw3OUetud9deSg=
+        SUEnableAutomaticChecks: true
+        SUScheduledCheckInterval: 86400
+        SUAutomaticallyUpdate: false
+        SUAllowsAutomaticUpdates: false
 
   CornControlAgent:
     type: application

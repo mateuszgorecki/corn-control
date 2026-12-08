@@ -18,6 +18,9 @@ import CornXPC
 final class AgentDelegate: NSObject, NSApplicationDelegate {
     private var agent: Agent?
     private var server: LocalBlockPage?
+    /// Exits for a replaced executable (production only: launchd's KeepAlive starts the new one; a dev agent
+    /// started with `open` has nothing to start it again).
+    private var update: BinaryWatcher?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         MainActor.assumeIsolated {
@@ -60,8 +63,18 @@ final class AgentDelegate: NSObject, NSApplicationDelegate {
                               forceTier2: forceTier2, assumeActive: assumeActive)
             agent.start()
             self.agent = agent
+            if endpoint == .production {
+                let update = BinaryWatcher(queue: .main) { MainActor.assumeIsolated { AgentMain.delegate.exitForUpdate() } }
+                if update.watching { update.start() } else { AgentLog.say("can't read my own executable: updates take effect at the next start") }
+                self.update = update
+            }
         }
     }
+}
+
+extension AgentDelegate {
+    /// See `Agent.exitForUpdate`.
+    @MainActor func exitForUpdate() { agent?.exitForUpdate() }
 }
 
 @main

@@ -154,7 +154,16 @@ final class CornControlUITests: XCTestCase {
         XCTAssertTrue(app.menuItems["Focus: active now: blocking"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.menuItems["Typing: active now: blocking"].exists)
         XCTAssertTrue(app.menuItems["Open corn-control"].exists)
+        // Updates: offered in the menu bar item and the app menu; a dev build never reaches the feed, so disabled.
+        let updatesItem = item.menuItems["Check for Updates…"]
+        XCTAssertTrue(updatesItem.exists)
+        XCTAssertFalse(updatesItem.isEnabled)
         shot("menu", of: nil)
+        app.typeKey(.escape, modifierFlags: [])
+        let appMenu = app.menuBars.menuBarItems["CornControl"]
+        appMenu.click()
+        XCTAssertTrue(appMenu.menuItems["Check for Updates…"].waitForExistence(timeout: 5))
+        shot("app-menu", of: nil)
         app.typeKey(.escape, modifierFlags: [])
     }
 

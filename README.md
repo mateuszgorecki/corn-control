@@ -161,9 +161,11 @@ If the app goes to the Trash without uninstalling, the daemon's files stay locke
 scripts/release.sh                       # Developer ID signed, hardened; notarization skipped (CornControl-unnotarized.zip)
 NOTARY_KEY=… NOTARY_KEY_ID=… NOTARY_ISSUER=… scripts/release.sh   # also notarize and staple (CornControl.zip)
 SIGN_IDENTITY=- scripts/release.sh       # ad-hoc, for a local check only
+NOTARY_KEY=… NOTARY_KEY_ID=… NOTARY_ISSUER=… SPARKLE_ED_KEY_FILE=… scripts/release.sh             # also sign the zip for Sparkle and write appcast.xml
+NOTARY_KEY=… NOTARY_KEY_ID=… NOTARY_ISSUER=… SPARKLE_ED_KEY_FILE=… PUBLISH=1 scripts/release.sh   # and publish the GitHub Release v<version>
 ```
 
-It needs XcodeGen and a `Developer ID Application` identity in the keychain (`SIGN_KEYCHAIN` for another keychain). The notary variables are an App Store Connect API key: its `.p8` path, key ID and issuer ID; keep them out of the repository. The app ends up in `.build/release/`. Forks set `BUNDLE_ID_PREFIX` and `DEVELOPMENT_TEAM` in `project.yml`.
+It needs XcodeGen and a `Developer ID Application` identity in the keychain (`SIGN_KEYCHAIN` for another keychain). The notary variables are an App Store Connect API key: its `.p8` path, key ID and issuer ID; keep them out of the repository. `SPARKLE_ED_KEY_FILE` is the path of Sparkle's private EdDSA key (never commit or print it). Raise `MARKETING_VERSION` and the integer `CURRENT_PROJECT_VERSION` in `project.yml` for every release, and push the commit before publishing; publishing refuses a version that is already released. The app ends up in `.build/release/`. Installed copies check that release's appcast once a day and offer the update; see *Signing and distribution* in `docs/architecture.md`. Forks set `BUNDLE_ID_PREFIX` and `DEVELOPMENT_TEAM` in `project.yml`.
 
 ```bash
 cd CornCore && swift test                         # unit tests

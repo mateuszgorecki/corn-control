@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tests scripts/release.sh with stubbed security, xcodebuild, xcodegen, codesign, spctl and xcrun on PATH:
-# nothing is signed, no keychain is read or changed, nothing is sent to Apple. Synthetic identities only.
+# Tests scripts/release.sh with stubbed security, xcodebuild, xcodegen, codesign, spctl, xcrun and gh on PATH and a
+# fake sign_update: nothing is signed, no keychain is read or changed, nothing is sent to Apple or GitHub.
+# Synthetic identities only; the EdDSA key is a throwaway made here. Also tests scripts/appcast.sh alone.
 #
 #   scripts/tests/release-test.sh
 set -euo pipefail
@@ -34,9 +35,18 @@ case "\$1" in
 esac
 STUB
 # xcodebuild: records each call with the search list at that moment; a Developer ID signature fails
-# unless its keychain is on the list, as the real codesign would.
+# unless its keychain is on the list, as the real codesign would. The app it makes has the agent, the daemon,
+# Sparkle's helpers and an Info.plist with version STUB_SHORT (default 0.2.0), build STUB_BUILD (default 2).
 cat >"$stub/xcodebuild" <<STUB
 #!/usr/bin/env bash
+make_app() {
+  local c="\$1/Contents" s="\$1/Contents/Frameworks/Sparkle.framework/Versions/B"
+  mkdir -p "\$c/MacOS" "\$c/Library/LoginItems/CornControlAgent.app" "\$s/Updater.app" "\$s/XPCServices/Installer.xpc" \
+    "\$s/XPCServices/Downloader.xpc"
+  : >"\$c/MacOS/corn-controld"; : >"\$s/Autoupdate"
+  printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleVersion</key><string>%s</string><key>CFBundleShortVersionString</key><string>%s</string></dict></plist>\n' \
+    "\${STUB_BUILD:-2}" "\${STUB_SHORT:-0.2.0}" >"\$c/Info.plist"
+}
 log="$work/xcodebuild.log"
 { printf '%s\n' "--- call"; printf '%s\n' "\$@"; echo "--- search list"; cat "$work/search-list"; } >>"\$log"
 args=" \$* "
@@ -53,19 +63,66 @@ done
 if (( needs_key )) && ! grep -qxF "$keychain" "$work/search-list"; then echo "stub: identity not found" >&2; exit 65; fi
 [[ -n "\${STUB_FAIL_ARCHIVE:-}" && "\$args" == *" archive "* ]] && exit 65
 if [[ "\$args" == *" -exportArchive "* ]]; then
-  mkdir -p "\$export/CornControl.app/Contents"
+  make_app "\$export/CornControl.app"
 else
-  a="\$archive/Products/Applications/CornControl.app/Contents"
-  mkdir -p "\$a/MacOS" "\$a/Library/LoginItems/CornControlAgent.app"; : >"\$a/MacOS/corn-controld"
+  make_app "\$archive/Products/Applications/CornControl.app"
 fi
 STUB
+# codesign: every binary is signed well; STUB_HELPER_BAD=runtime|timestamp|devid spoils one Sparkle helper.
 cat >"$stub/codesign" <<'STUB'
 #!/usr/bin/env bash
 if [[ " $* " == *" -dv "* ]]; then
-  printf '%s\n' "Identifier=example" "CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+7 location=embedded" \
-    "Timestamp=Dec 1, 2026 at 9:00:00 AM" "TeamIdentifier=ABCDE12345" >&2
+  flags="0x10000(runtime)"; stamp="Timestamp=Dec 1, 2026 at 9:00:00 AM"
+  authority="Authority=Developer ID Application: Example Corp (ABCDE12345)"
+  if [[ "${*: -1}" == *"/Sparkle.framework/Versions/B/Updater.app" ]]; then
+    case "${STUB_HELPER_BAD:-}" in
+      runtime) flags="0x0(none)" ;;
+      timestamp) stamp="Signed Time=Dec 1, 2026 at 9:00:00 AM" ;;
+      devid) authority="Authority=Apple Development: Example Dev (ZZZZZZZZZ9)" ;;
+    esac
+  fi
+  printf '%s\n' "Identifier=example" "CodeDirectory v=20500 size=1 flags=$flags hashes=1+7 location=embedded" \
+    "$authority" "$stamp" "TeamIdentifier=ABCDE12345" >&2
 fi
 STUB
+# gh: logs every call. `gh api` answers like GitHub: the release exists with STUB_RELEASE_EXISTS, the tag with
+# STUB_REMOTE_TAG, the commit unless STUB_COMMIT_MISSING (a 422 as for an unknown SHA); STUB_API_DOWN fails every
+# call without an HTTP status.
+cat >"$stub/gh" <<STUB
+#!/usr/bin/env bash
+echo "\$*" >>"$work/gh.log"
+answer() { [[ -n "\$1" ]] && return 0; echo "gh: Not Found (HTTP \${2:-404})" >&2; exit 1; }
+case "\$1 \$2" in
+  "api repos/{owner}/{repo}/"*)
+    [[ -z "\${STUB_API_DOWN:-}" ]] || { echo "error connecting to api.github.com" >&2; exit 1; }
+    case "\$2" in
+      */releases/tags/*) answer "\${STUB_RELEASE_EXISTS:-}" ;;
+      */git/ref/tags/*) answer "\${STUB_REMOTE_TAG:-}" ;;
+      */commits/*) answer "\$([[ -z "\${STUB_COMMIT_MISSING:-}" ]] && echo yes)" 422 ;;
+      *) echo "gh stub: unexpected \$*" >&2; exit 1 ;;
+    esac ;;
+  "release create") exit 0 ;;
+  *) echo "gh stub: unexpected \$*" >&2; exit 1 ;;
+esac
+STUB
+# sign_update: logs its arguments, checks that the key file it was named is readable and prints a fixed
+# signature, as \`sign_update -p\` does. Kept outside PATH: release.sh finds it through SPARKLE_BIN or DERIVED_DATA.
+sparkle_bin="$work/sparkle-bin"
+mkdir -p "$sparkle_bin"
+cat >"$sparkle_bin/sign_update" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >"$work/sign.log"
+[[ "\$1" == "--ed-key-file" && -r "\$2" && "\$3" == "-p" && -f "\$4" ]] || { echo "sign_update stub: bad call" >&2; exit 1; }
+echo "c2lnbmF0dXJl+/stub=="
+STUB
+chmod +x "$sparkle_bin/sign_update"
+mkdir -p "$work/derived/SourcePackages/artifacts/sparkle/Sparkle/bin"
+cp "$sparkle_bin/sign_update" "$work/derived/SourcePackages/artifacts/sparkle/Sparkle/bin/"
+# A throwaway EdDSA key (32 random bytes, base64): the tests check that it never shows up in the output.
+key="$work/keys/sparkle_ed25519"
+mkdir -p "$work/keys"
+(umask 077; head -c 32 /dev/urandom | base64 >"$key")
+key_text="$(cat "$key")"
 printf '#!/usr/bin/env bash\nexit 0\n' >"$stub/xcodegen"
 # spctl: rejects until the app was stapled, as Gatekeeper does before notarization.
 printf '#!/usr/bin/env bash\ngrep -q "stapler staple" "%s/xcrun.log" 2>/dev/null || exit 3\n' "$work" >"$stub/spctl"
@@ -97,9 +154,13 @@ run() {
   local name="$1"; shift
   printf '%s\n' "$initial_list" >"$work/search-list"
   cp "$work/search-list" "$work/search-list.before"
-  rm -f "$work/xcodebuild.log" "$work/xcrun.log" "$work/export-options.plist" "$work/setter.log" "$work/submitted.zip"
+  rm -f "$work/xcodebuild.log" "$work/xcrun.log" "$work/export-options.plist" "$work/setter.log" "$work/submitted.zip" \
+    "$work/gh.log" "$work/sign.log"
   set +e
-  env PATH="$stub:$PATH" OUT="$work/out-$name" DEVELOPMENT_TEAM= "$@" "$root/scripts/release.sh" >"$work/$name.out" 2>&1
+  # Nothing from the caller's release environment (a real key, PUBLISH) reaches the script under test.
+  env -u SPARKLE_ED_KEY_FILE -u SPARKLE_BIN -u PUBLISH -u NOTARY_KEY -u NOTARY_KEY_ID -u NOTARY_ISSUER -u SIGN_IDENTITY \
+    -u SIGN_KEYCHAIN PATH="$stub:$PATH" OUT="$work/out-$name" DEVELOPMENT_TEAM= DERIVED_DATA="$work/derived" "$@" \
+    "${script:-$root/scripts/release.sh}" >"$work/$name.out" 2>&1
   status=$?
   set -e
   cmp -s "$work/search-list" "$work/search-list.before" || fail "$name: keychain search list not restored: $(tr '\n' ' ' <"$work/search-list")"
@@ -167,7 +228,7 @@ initial_list="$default_list"
 #    upload that doesn't stay behind. A failed upload or staple leaves no zip at all, and a run without notarization
 #    names its zip as unnotarized. A zip from an earlier run never survives.
 zips() { (cd "$work/out-$1" && find . -maxdepth 1 -name '*.zip' | sed 's|^\./||' | sort | tr '\n' ' '); }
-stapled() { zipinfo -1 "$1" 2>/dev/null | grep -qx "CornControl.app/Contents/CodeResources"; }
+stapled() { zipinfo -1 "$1" 2>/dev/null | grep -x "CornControl.app/Contents/CodeResources" >/dev/null; }
 run notary SIGN_IDENTITY="$devid" SIGN_KEYCHAIN="$keychain" NOTARY_KEY=/dev/null NOTARY_KEY_ID=K NOTARY_ISSUER=I
 [[ $status == 0 ]] || { fail "notary: exit $status"; cat "$work/notary.out" >&2; }
 [[ "$(zips notary)" == "CornControl.zip " ]] || fail "notary: release folder zips are \"$(zips notary)\", want only CornControl.zip"
@@ -193,6 +254,129 @@ run cleanup SIGN_IDENTITY="$devid" SIGN_KEYCHAIN="$keychain" NOTARY_KEY=/dev/nul
 [[ $status != 0 ]] || fail "cleanup: a failed cleanup must fail the script"
 grep -q "could not remove the upload zip" "$work/cleanup.out" || fail "cleanup: the failed cleanup isn't reported"
 [[ -f "$work/setter.log" && "$(wc -l <"$work/setter.log")" -eq 2 ]] || fail "cleanup: search list not set and restored"
+
+# 9. Sparkle's appcast. Without SPARKLE_ED_KEY_FILE: a notarized zip, no appcast, and the run says why.
+notary=(SIGN_IDENTITY="$devid" SIGN_KEYCHAIN="$keychain" NOTARY_KEY=/dev/null NOTARY_KEY_ID=K NOTARY_ISSUER=I)
+run nokey "${notary[@]}"
+[[ $status == 0 ]] || { fail "nokey: exit $status"; cat "$work/nokey.out" >&2; }
+[[ -f "$work/out-nokey/CornControl.zip" ]] || fail "nokey: no zip"
+[[ -e "$work/out-nokey/appcast.xml" ]] && fail "nokey: an appcast without a key"
+grep -q "no appcast: SPARKLE_ED_KEY_FILE isn't set" "$work/nokey.out" || fail "nokey: doesn't say why there is no appcast"
+[[ -f "$work/sign.log" ]] && fail "nokey: sign_update ran"
+[[ -f "$work/gh.log" ]] && fail "nokey: gh ran"
+
+# With the key: the zip is signed with the key's path (never its text) and the appcast names this release.
+# PUBLISH isn't set, so gh never runs. An appcast from an earlier run never survives a run without the key.
+run key "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin"
+[[ $status == 0 ]] || { fail "key: exit $status"; cat "$work/key.out" >&2; }
+cast="$work/out-key/appcast.xml"
+[[ "$(tr '\n' ' ' <"$work/sign.log" 2>/dev/null)" == "--ed-key-file $key -p $work/out-key/CornControl.zip " ]] \
+  || fail "key: sign_update called as \"$(tr '\n' ' ' <"$work/sign.log" 2>/dev/null)\""
+xmllint --noout "$cast" 2>/dev/null || fail "key: the appcast isn't well-formed XML"
+size="$(stat -f %z "$work/out-key/CornControl.zip")"
+for want in "<sparkle:version>2</sparkle:version>" "<sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>" \
+  "<sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>" \
+  "url=\"https://github.com/mateuszgorecki/corn-control/releases/download/v0.2.0/CornControl.zip\"" \
+  "length=\"$size\"" "sparkle:edSignature=\"c2lnbmF0dXJl+/stub==\""; do
+  grep -qF "$want" "$cast" 2>/dev/null || fail "key: the appcast lacks $want"
+done
+[[ "$(grep -c "<item>" "$cast" 2>/dev/null)" == 1 ]] || fail "key: the appcast should have one item"
+grep -q "not published (PUBLISH=1" "$work/key.out" || fail "key: doesn't say it wasn't published"
+[[ -f "$work/gh.log" ]] && fail "key: gh ran without PUBLISH: $(cat "$work/gh.log")"
+grep -rqF "$key_text" "$work/key.out" "$work/out-key" && fail "key: the private key shows up in the output"
+run key "${notary[@]}"
+[[ -e "$cast" ]] && fail "key: the appcast of the earlier run survived"
+
+# sign_update from the Sparkle package's artifact in the archive's derived data, when SPARKLE_BIN isn't set.
+run artifact "${notary[@]}" SPARKLE_ED_KEY_FILE="$key"
+[[ $status == 0 && -f "$work/out-artifact/appcast.xml" ]] || { fail "artifact: exit $status, no appcast"; cat "$work/artifact.out" >&2; }
+run nosign "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$work/nowhere"
+[[ $status != 0 ]] && grep -q "sign_update isn't at" "$work/nosign.out" || fail "nosign: a missing sign_update must fail"
+[[ -e "$work/out-nosign/appcast.xml" ]] && fail "nosign: an appcast without a signature"
+
+# A key without notarization: no appcast (only a notarized zip is offered). A key file that isn't there: refused
+# before building.
+run unnotarized SIGN_IDENTITY="$appledev" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin"
+[[ $status == 0 ]] || { fail "unnotarized: exit $status"; cat "$work/unnotarized.out" >&2; }
+[[ -e "$work/out-unnotarized/appcast.xml" ]] && fail "unnotarized: an appcast for an unnotarized zip"
+grep -q "no appcast: only a notarized zip" "$work/unnotarized.out" || fail "unnotarized: doesn't say why there is no appcast"
+run badkey "${notary[@]}" SPARKLE_ED_KEY_FILE="$work/keys/missing"
+[[ $status != 0 ]] && grep -q "SPARKLE_ED_KEY_FILE .* is not a readable file" "$work/badkey.out" || fail "badkey: must refuse"
+[[ -f "$work/xcodebuild.log" ]] && fail "badkey: built before refusing"
+
+# 10. Publishing: PUBLISH=1 creates the release v0.2.0 with the zip and the appcast. Refused before anything is
+#     built when the release or the tag exists (also only on GitHub), when GitHub doesn't have the current commit,
+#     without the key or notarization, or for any other PUBLISH value.
+run publish "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1
+[[ $status == 0 ]] || { fail "publish: exit $status"; cat "$work/publish.out" >&2; }
+grep -qx "release create v0.2.0 $work/out-publish/CornControl.zip $work/out-publish/appcast.xml .*" "$work/gh.log" 2>/dev/null \
+  || fail "publish: gh release create not called with the zip and the appcast: $(cat "$work/gh.log" 2>/dev/null)"
+grep -q "published the GitHub Release v0.2.0" "$work/publish.out" || fail "publish: doesn't say it published"
+grep -q "release create .* --target $(git -C "$root" rev-parse HEAD)" "$work/gh.log" 2>/dev/null \
+  || fail "publish: the release isn't made at the current commit"
+# Refused before anything is built: the release exists, the tag exists only on GitHub (no release, not here),
+# the current commit isn't on GitHub, or GitHub can't be asked.
+for case in "exists:STUB_RELEASE_EXISTS:the GitHub Release v0.2.0 exists already" \
+  "remote-tag:STUB_REMOTE_TAG:the tag v0.2.0 exists already on GitHub" \
+  "unpushed:STUB_COMMIT_MISSING:isn't on GitHub: push it first" \
+  "api-down:STUB_API_DOWN:can't ask GitHub about releases/tags/v0.2.0"; do
+  IFS=: read -r name var want <<<"$case"
+  run "$name" "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1 "$var=1"
+  [[ $status != 0 ]] && grep -qF "$want" "$work/$name.out" || fail "$name: must refuse with \"$want\": $(tail -1 "$work/$name.out")"
+  [[ -f "$work/xcodebuild.log" ]] && fail "$name: built before refusing"
+  grep -q "release create" "$work/gh.log" 2>/dev/null && fail "$name: created a release"
+done
+run publish-nokey "${notary[@]}" PUBLISH=1
+[[ $status != 0 ]] && grep -q "PUBLISH=1 needs SPARKLE_ED_KEY_FILE" "$work/publish-nokey.out" || fail "publish-nokey: must refuse"
+run publish-plain SIGN_IDENTITY="$appledev" SPARKLE_ED_KEY_FILE="$key" PUBLISH=1
+[[ $status != 0 ]] && grep -q "PUBLISH=1 needs notarization" "$work/publish-plain.out" || fail "publish-plain: must refuse"
+run publish-yes "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" PUBLISH=yes
+[[ $status != 0 ]] && grep -q "set it to 1 to publish" "$work/publish-yes.out" || fail "publish-yes: must refuse"
+for name in publish-nokey publish-plain publish-yes; do
+  [[ -f "$work/gh.log" ]] && grep -q "release create" "$work/gh.log" && fail "$name: created a release"
+done
+
+# 11. Sparkle's helpers: each needs hardened runtime, a secure timestamp and, in a Developer ID build, a Developer
+#     ID signature.
+for bad in runtime timestamp devid; do
+  run "helper-$bad" "${notary[@]}" STUB_HELPER_BAD="$bad"
+  [[ $status != 0 ]] && grep -q "Updater.app: " "$work/helper-$bad.out" || fail "helper-$bad: a badly signed helper must fail"
+done
+grep -q "Sparkle.framework/Versions/B/XPCServices/Installer.xpc: " "$work/nokey.out" || fail "nokey: the Installer XPC wasn't checked"
+
+# 12. Versions: the built app must carry project.yml's version and build number, and a build number that isn't an
+#     integer is refused before building (a copy of the scripts with its own project.yml).
+run version "${notary[@]}" STUB_BUILD=3
+[[ $status != 0 ]] && grep -q "built app is version \"0.2.0\" build \"3\"" "$work/version.out" || fail "version: must refuse"
+mkdir -p "$work/repo/scripts"
+cp "$root/scripts/release.sh" "$root/scripts/appcast.sh" "$work/repo/scripts/"
+for bad in '"2.1"' '"0"' '"b5"' '""'; do
+  sed -E "s/^( *CURRENT_PROJECT_VERSION:).*/\1 $bad/" "$root/project.yml" >"$work/repo/project.yml"
+  script="$work/repo/scripts/release.sh" run build-number "${notary[@]}"
+  [[ $status != 0 ]] && grep -q "CURRENT_PROJECT_VERSION .* isn't an integer" "$work/build-number.out" \
+    || fail "build-number $bad: must refuse: $(cat "$work/build-number.out")"
+  [[ -f "$work/xcodebuild.log" ]] && fail "build-number $bad: built before refusing"
+done
+
+# 13. scripts/appcast.sh alone: the build-number check, the download URL and escaping in the appcast.
+# shellcheck source=scripts/appcast.sh
+source "$root/scripts/appcast.sh"
+for good in 1 2 10 1234; do is_build_number "$good" || fail "is_build_number: $good should pass"; done
+for bad in 0 01 1.0 -1 " 2" "2 " abc ""; do is_build_number "$bad" && fail "is_build_number: \"$bad\" should fail"; done
+[[ "$(appcast_download_url 1.2.3)" == "https://github.com/mateuszgorecki/corn-control/releases/download/v1.2.3/CornControl.zip" ]] \
+  || fail "appcast_download_url: $(appcast_download_url 1.2.3)"
+write_appcast "$work/escaped.xml" 7 "1.0 <beta> & \"q\" 'a'" "https://example.com/a?b=1&c=<2>" 42 "s+/=" "Tue, 01 Dec 2026 09:00:00 +0000" \
+  || fail "write_appcast failed"
+xmllint --noout "$work/escaped.xml" 2>/dev/null || fail "write_appcast: escaped values break the XML"
+grep -qF "<sparkle:shortVersionString>1.0 &lt;beta&gt; &amp; &quot;q&quot; &apos;a&apos;</sparkle:shortVersionString>" "$work/escaped.xml" \
+  || fail "write_appcast: the version isn't escaped"
+grep -qF 'url="https://example.com/a?b=1&amp;c=&lt;2&gt;" length="42"' "$work/escaped.xml" || fail "write_appcast: the URL isn't escaped"
+grep -qF "<pubDate>Tue, 01 Dec 2026 09:00:00 +0000</pubDate>" "$work/escaped.xml" || fail "write_appcast: pubDate"
+[[ "$(xmllint --xpath 'string(//enclosure/@url)' "$work/escaped.xml" 2>/dev/null)" == "https://example.com/a?b=1&c=<2>" ]] \
+  || fail "write_appcast: the URL doesn't read back"
+write_appcast "$work/bad.xml" 2.0 0.2.0 u 1 s 2>/dev/null && fail "write_appcast: a non-integer build number should fail"
+write_appcast "$work/bad.xml" 2 0.2.0 u 1k s 2>/dev/null && fail "write_appcast: a length that isn't bytes should fail"
+write_appcast "$work/bad.xml" 2 0.2.0 u 1 "" 2>/dev/null && fail "write_appcast: an empty signature should fail"
 
 (( fails == 0 )) || { echo "release-test: $fails failure(s)" >&2; exit 1; }
 echo "release-test: ok"

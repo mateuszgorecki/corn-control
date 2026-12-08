@@ -33,6 +33,11 @@ public struct UsageAccount: Sendable {
         meter.tick(elapsed: elapsed, idle: idle, app: app, url: url, tabUnreadable: tabUnreadable, policy: policy)
     }
 
+    /// Whether some counted use hasn't been recorded by the daemon yet (in the meter or on its way).
+    public var hasUnreported: Bool {
+        meter.pending.contains { $0.value > 0 } || inFlight.contains { $0.value > 0 }
+    }
+
     /// Moves the meter's seconds into `inFlight` and returns them for a report.
     public mutating func takeReport() -> [AllowancePeriod: TimeInterval] {
         inFlight = meter.take()

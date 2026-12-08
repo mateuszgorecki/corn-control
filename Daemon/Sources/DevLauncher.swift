@@ -18,7 +18,7 @@ enum DevLauncher {
         let plistPath = dir + "/\(label).plist"
         guard let executable = Bundle.main.executablePath else { throw LaunchError("can't find my own executable") }
 
-        let plist: [String: Any] = [
+        var plist: [String: Any] = [
             "Label": label,
             "ProgramArguments": [executable, "--dev-serve", dir] + switches,
             "MachServices": [label: true],
@@ -26,6 +26,8 @@ enum DevLauncher {
             "StandardOutPath": logPath,
             "StandardErrorPath": logPath,
         ]
+        // A daemon that exits for a replaced binary needs launchd to start the new one, as in production.
+        if switches.contains("--watch-binary") { plist["KeepAlive"] = true }
         try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             .write(to: URL(fileURLWithPath: plistPath), options: .atomic)
         FileManager.default.createFile(atPath: logPath, contents: nil)
