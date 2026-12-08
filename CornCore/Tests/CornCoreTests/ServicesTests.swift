@@ -107,12 +107,13 @@ import Testing
     }
 
     @Test func startsAnAllowedAgentThatLaunchdLeftOut() {
-        // Approved in Login Items, but not in the session until the next login: register again, then bootstrap.
-        #expect(AgentStart.next(service: .enabled, run: .notLoaded, tried: []) == .register)
-        #expect(AgentStart.next(service: .enabled, run: .notLoaded, tried: [.register]) == .bootstrap)
-        #expect(AgentStart.next(service: .enabled, run: .notLoaded, tried: [.register, .bootstrap]) == nil)
-        #expect(AgentStart.next(service: .enabled, run: .stopped, tried: [.register]) == .kickstart)
-        #expect(AgentStart.next(service: .enabled, run: .stopped, tried: [.kickstart]) == nil)
+        // Approved in Login Items, but not in the session until the next login: unregister and register it.
+        #expect(AgentStart.next(service: .enabled, run: .notLoaded, tried: []) == .reregister)
+        #expect(AgentStart.next(service: .enabled, run: .notLoaded, tried: [.reregister]) == nil)
+        // Re-registered, loaded but no process yet: kickstart once.
+        #expect(AgentStart.next(service: .enabled, run: .stopped, tried: [.reregister]) == .kickstart)
+        #expect(AgentStart.next(service: .enabled, run: .stopped, tried: [.reregister, .kickstart]) == nil)
+        #expect(AgentStart.next(service: .enabled, run: .notLoaded, tried: [.kickstart]) == .reregister)
     }
 
     @Test func leavesARunningOrUnapprovedAgentAlone() {

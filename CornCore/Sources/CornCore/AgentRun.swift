@@ -47,24 +47,27 @@ public enum JobRun: Equatable, Sendable {
     public var isRunning: Bool { if case .running = self { true } else { false } }
 }
 
-/// One way the app gets an allowed but unstarted agent going, tried in this order.
+/// One way the app gets an allowed but unstarted agent going.
 public enum AgentStart: String, Equatable, Hashable, Sendable {
-    /// `SMAppService.register()` again: macOS loads an approved agent it left out of the session.
-    case register
-    /// `launchctl bootstrap gui/<uid>` with the agent's plist from the app bundle.
-    case bootstrap
+    /// `SMAppService.unregister()` then `register()` of the agent alone: launchd has no job for an agent
+    /// macOS approved but left out of the session, and a plain `register()` of an enabled service does nothing.
+    /// (`launchctl bootstrap` can't stand in: a `BundleProgram` plist loads only through SMAppService.)
+    case reregister
     /// `launchctl kickstart gui/<uid>/<label>`: launchd has the job but no process.
     case kickstart
 
-    /// The next way to try for an agent in `service` state that launchd sees as `run`, given the ways
-    /// already tried since it last ran; `nil` when there is nothing to do or nothing left to try.
+    /// The way to try for an agent in `service` state that launchd sees as `run`, given the ways already
+    /// tried since it last ran; `nil` when there is nothing to do or nothing left to try (then the user
+    /// has to log out and back in).
     public static func next(service: ServiceState, run: JobRun, tried: Set<AgentStart>) -> AgentStart? {
         guard service == .enabled else { return nil }
+        let step: AgentStart
         switch run {
         case .running, .unknown: return nil
-        case .notLoaded: return [.register, .bootstrap].first { !tried.contains($0) }
-        case .stopped: return tried.contains(.kickstart) ? nil : .kickstart
+        case .notLoaded: step = .reregister
+        case .stopped: step = .kickstart
         }
+        return tried.contains(step) ? nil : step
     }
 }
 

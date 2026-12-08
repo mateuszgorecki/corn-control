@@ -94,7 +94,8 @@ final class ServicesModel {
             if state != services[i].state || !didLogStates {
                 Self.note("service \(services[i].id): \(state.summary)")
             }
-            if state != services[i].state { startsTried = [] }
+            // A new agent state (approval above all) starts a fresh round of attempts; the daemon's doesn't.
+            if services[i].id == "agent", state != services[i].state { startsTried = [] }
             services[i].state = state
             if services[i].id == "agent" { readAgentRun(at: i) }
             if services[i].state == .requiresApproval || (services[i].state == .enabled && services[i].run?.isRunning != false) {
@@ -106,8 +107,7 @@ final class ServicesModel {
 
     private func readAgentRun(at i: Int) {
         guard services[i].state == .enabled else { services[i].run = nil; return }
-        let r = Self.launchctl("print", "\(Self.guiDomain)/\(Self.agentLabel)")
-        let run = JobRun(printStatus: r.status, output: r.output)
+        let run = Self.agentRun()
         if run != services[i].run, !(run.isRunning && services[i].run?.isRunning == true) {
             Self.note("agent run: \(services[i].state.agentLine(run: run))")
         }
@@ -116,7 +116,7 @@ final class ServicesModel {
     }
 
     /// Tries the next way of starting an allowed agent that launchd doesn't run, one per refresh, so the
-    /// following refresh sees its effect; gives up (with the reason in the line) once every way was tried.
+    /// following refresh sees its effect; once every way was tried, the line says to log out and back in.
     private func startAgentIfStalled() {
         guard let i = services.firstIndex(where: { $0.id == "agent" }), let run = services[i].run else { return }
         guard let step = AgentStart.next(service: services[i].state, run: run, tried: startsTried) else {
@@ -126,23 +126,7 @@ final class ServicesModel {
             return
         }
         startsTried.insert(step)
-        Self.note("agent start: \(step.rawValue)")
-        let failure: String?
-        switch step {
-        case .register:
-            do { try services[i].service.register(); failure = nil } catch {
-                // Already registered is expected here: the point is the load it may trigger.
-                failure = (error as NSError).code == Int(kSMErrorAlreadyRegistered) ? nil : Self.describe(error)
-            }
-        case .bootstrap:
-            let plist = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents/\(Self.agentPlist)")
-            let r = Self.launchctl("bootstrap", Self.guiDomain, plist.path)
-            failure = r.status == 0 ? nil : "launchctl bootstrap: \(Self.lastLine(r.output, status: r.status))"
-        case .kickstart:
-            let r = Self.launchctl("kickstart", "\(Self.guiDomain)/\(Self.agentLabel)")
-            failure = r.status == 0 ? nil : "launchctl kickstart: \(Self.lastLine(r.output, status: r.status))"
-        }
-        if let failure { Self.note("agent start \(step.rawValue) failed: \(failure)", error: true) }
+        let failure = Self.perform(step, on: services[i].service)
         readStates()
         if !(services[i].run?.isRunning ?? false), let failure {
             services[i].problem = "couldn't start it: \(failure); log out and back in"
@@ -153,6 +137,77 @@ final class ServicesModel {
     func startAgent() {
         startsTried = []
         refresh()
+    }
+
+    /// Runs one way of starting the agent and waits briefly for launchd to show the job; returns why it
+    /// failed, in words, or `nil`. Each step goes to the log and stdout (`--restart-agent-service`).
+    static func perform(_ step: AgentStart, on agent: SMAppService) -> String? {
+        note("agent start: \(step.rawValue)")
+        var failure: String?
+        switch step {
+        case .reregister:
+            // The agent only, never the daemon: unregistering the daemon would bypass the locks.
+            do {
+                try agent.unregister()
+                note("agent start: unregistered; now \(ServiceState(rawStatus: agent.status.rawValue).summary)")
+            } catch {
+                // Go on: register() alone may still load it.
+                note("agent start: unregister failed: \(describe(error)) (\(error))", error: true)
+            }
+            do {
+                try agent.register()
+                note("agent start: registered; now \(ServiceState(rawStatus: agent.status.rawValue).summary)")
+            } catch {
+                failure = describe(error)
+            }
+        case .kickstart:
+            let r = launchctl("kickstart", "\(guiDomain)/\(agentLabel)")
+            if r.status != 0 { failure = "launchctl kickstart: \(lastLine(r.output, status: r.status))" }
+        }
+        if let failure {
+            note("agent start \(step.rawValue) failed: \(failure)", error: true)
+            return failure
+        }
+        let run = waitForAgent(seconds: 3)
+        note("agent start \(step.rawValue): launchd says \(ServiceState.enabled.agentLine(run: run))")
+        return nil
+    }
+
+    /// Polls launchd for up to `seconds` until the agent runs; returns the last state it read.
+    static func waitForAgent(seconds: Double) -> JobRun {
+        var run = agentRun()
+        let until = Date().addingTimeInterval(seconds)
+        while !run.isRunning, Date() < until {
+            Thread.sleep(forTimeInterval: 0.25)
+            run = agentRun()
+        }
+        return run
+    }
+
+    /// Whether launchd runs the agent in this user's session.
+    static func agentRun() -> JobRun {
+        let r = launchctl("print", "\(guiDomain)/\(agentLabel)")
+        return JobRun(printStatus: r.status, output: r.output)
+    }
+
+    /// The live check's start path (`--restart-agent-service`): reads the agent's state, runs each way of
+    /// starting it that applies, once, and prints every step to stdout; `true` only when the agent runs.
+    static func restartAgentService() -> Bool {
+        let agent = SMAppService.agent(plistName: agentPlist)
+        var tried: Set<AgentStart> = []
+        while true {
+            let state = ServiceState(rawStatus: agent.status.rawValue)
+            let run = agentRun()
+            note("restart-agent-service: service \(state.summary); launchd: \(state.agentLine(run: run))")
+            if run.isRunning { return true }
+            guard let step = AgentStart.next(service: state, run: run, tried: tried) else {
+                let why = state == .enabled ? "nothing left to try" : "the agent isn't allowed to run (\(state.summary))"
+                note("restart-agent-service: \(why); the agent doesn't run", error: true)
+                return false
+            }
+            tried.insert(step)
+            _ = perform(step, on: agent)
+        }
     }
 
     /// The user's launchd session domain.
