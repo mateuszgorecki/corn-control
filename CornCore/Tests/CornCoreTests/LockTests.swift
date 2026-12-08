@@ -104,6 +104,29 @@ struct SeededRNG: RandomNumberGenerator {
         #expect(engine.authorizeDeletion(of: old, state: LockState(), at: t) == .needsUnlock)
     }
 
+    /// A disabled block blocks nothing, so deleting it loosens nothing, whatever its lock.
+    @Test func deletingDisabledLockedItemsIsAllowed() {
+        let t = local(2026, 12, 1, 12, 0)
+        var window = Block(name: "w", web: ["a.com"])
+        window.lockWindow = LockWindow(kind: .lockedDuring, startMinute: 9 * 60, endMinute: 17 * 60)
+        let locks: [Block] = [
+            Block(name: "d", web: ["a.com"], lock: .delay(minutes: 30)),
+            Block(name: "r", web: ["a.com"], lock: .randomText(length: 8, kind: .characters, hidden: false, clearOnError: false)),
+            window,
+        ]
+        for var b in locks {
+            #expect(engine.isLocked(b, state: LockState(), at: t))
+            #expect(engine.authorizeDeletion(of: b, state: LockState(), at: t) == .needsUnlock)
+            b.enabled = false
+            #expect(engine.authorizeDeletion(of: b, state: LockState(), at: t) == .allowed)
+        }
+        let filter = Filter(name: "f", enabled: false, extraDomains: ["a.com"], lock: .delay(minutes: 30))
+        #expect(engine.authorizeDeletion(of: filter, state: LockState(), at: t) == .allowed)
+        var protection = Filter.protection
+        protection.enabled = false
+        #expect(engine.authorizeDeletion(of: protection, state: LockState(), at: t) == .needsUnlock)
+    }
+
     @Test func unlockedBlockAcceptsAnything() {
         let old = Block(name: "x", web: ["a.com"], lock: .delay(minutes: 1))
         var n = old

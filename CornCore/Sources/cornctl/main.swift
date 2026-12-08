@@ -101,7 +101,7 @@ func describe(_ lock: BlockStatus.LockStatus) -> String {
     case .none: "no lock"
     case .locked: "locked"
     case let .unlocked(until): until.map { "unlocked until \(time($0))" } ?? "unlockable now (lock window)"
-    case let .waiting(until): "unlock pending, loosening allowed from \(time(until))"
+    case let .waiting(until): "unlock pending, changes allowed from \(time(until))"
     case .challenge: "unlock challenge pending"
     case .permanent: "always locked"
     }

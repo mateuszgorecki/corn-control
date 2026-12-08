@@ -426,24 +426,33 @@ public struct DaemonController: Sendable {
             let decision = new.blocks.first(where: { $0.id == old.id }).map {
                 engine.authorize(from: old, to: $0, state: lock, at: now)
             } ?? engine.authorizeDeletion(of: old, state: lock, at: now)
-            if decision == .needsUnlock { blocked.append(old.name) }
+            if decision == .needsUnlock { blocked.append(refusedName(old, at: now)) }
         }
         for old in state.configuration.filters {
             let lock = state.lockState(old.id)
             let decision = new.filters.first(where: { $0.id == old.id }).map {
                 engine.authorize(from: old, to: $0, state: lock, at: now)
             } ?? engine.authorizeDeletion(of: old, state: lock, at: now)
-            if decision == .needsUnlock { blocked.append(old.name) }
+            if decision == .needsUnlock { blocked.append(refusedName(old, at: now)) }
         }
         // A new not-a-browser entry spares an app from every block, so it loosens each locked one.
         if !new.notBrowserIDs.isSubset(of: state.configuration.notBrowserIDs) {
-            for name in lockedBlockNames(at: now) where !blocked.contains(name) { blocked.append(name) }
+            for b in state.configuration.blocks where engine.isLocked(b, state: state.lockState(b.id), at: now) {
+                let name = refusedName(b, at: now)
+                if !blocked.contains(name) { blocked.append(name) }
+            }
         }
         guard blocked.isEmpty else {
             return .refused("the import loosens locked blocks or filters: \(blocked.joined(separator: ", ")); unlock them first")
         }
         if let problem = install(new, at: now) { return .failed(problem) }
         return .done("imported \(new.blocks.count) block\(new.blocks.count == 1 ? "" : "s")")
+    }
+
+    /// The item's name for a refusal; a pending delay unlock adds from when the change will pass.
+    func refusedName(_ item: some Lockable, at now: Date) -> String {
+        guard case let .waiting(until) = lockStatus(item, at: now) else { return item.name }
+        return "\(item.name) (unlock pending, allowed from \(Self.time(until)))"
     }
 
     /// Names of the blocks whose lock is closed at `now`.
