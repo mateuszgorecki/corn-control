@@ -85,12 +85,22 @@ if [[ " $* " == *" -dv "* ]]; then
     "$authority" "$stamp" "TeamIdentifier=ABCDE12345" >&2
 fi
 STUB
-# gh: logs every call; `release view` finds a release only with STUB_TAG_EXISTS.
+# gh: logs every call. `gh api` answers like GitHub: the release exists with STUB_RELEASE_EXISTS, the tag with
+# STUB_REMOTE_TAG, the commit unless STUB_COMMIT_MISSING (a 422 as for an unknown SHA); STUB_API_DOWN fails every
+# call without an HTTP status.
 cat >"$stub/gh" <<STUB
 #!/usr/bin/env bash
 echo "\$*" >>"$work/gh.log"
+answer() { [[ -n "\$1" ]] && return 0; echo "gh: Not Found (HTTP \${2:-404})" >&2; exit 1; }
 case "\$1 \$2" in
-  "release view") [[ -n "\${STUB_TAG_EXISTS:-}" ]] ;;
+  "api repos/{owner}/{repo}/"*)
+    [[ -z "\${STUB_API_DOWN:-}" ]] || { echo "error connecting to api.github.com" >&2; exit 1; }
+    case "\$2" in
+      */releases/tags/*) answer "\${STUB_RELEASE_EXISTS:-}" ;;
+      */git/ref/tags/*) answer "\${STUB_REMOTE_TAG:-}" ;;
+      */commits/*) answer "\$([[ -z "\${STUB_COMMIT_MISSING:-}" ]] && echo yes)" 422 ;;
+      *) echo "gh stub: unexpected \$*" >&2; exit 1 ;;
+    esac ;;
   "release create") exit 0 ;;
   *) echo "gh stub: unexpected \$*" >&2; exit 1 ;;
 esac
@@ -295,16 +305,27 @@ run badkey "${notary[@]}" SPARKLE_ED_KEY_FILE="$work/keys/missing"
 [[ -f "$work/xcodebuild.log" ]] && fail "badkey: built before refusing"
 
 # 10. Publishing: PUBLISH=1 creates the release v0.2.0 with the zip and the appcast. Refused before anything is
-#     built when the release exists, without the key or notarization, or for any other PUBLISH value.
+#     built when the release or the tag exists (also only on GitHub), when GitHub doesn't have the current commit,
+#     without the key or notarization, or for any other PUBLISH value.
 run publish "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1
 [[ $status == 0 ]] || { fail "publish: exit $status"; cat "$work/publish.out" >&2; }
 grep -qx "release create v0.2.0 $work/out-publish/CornControl.zip $work/out-publish/appcast.xml .*" "$work/gh.log" 2>/dev/null \
   || fail "publish: gh release create not called with the zip and the appcast: $(cat "$work/gh.log" 2>/dev/null)"
 grep -q "published the GitHub Release v0.2.0" "$work/publish.out" || fail "publish: doesn't say it published"
-run exists "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1 STUB_TAG_EXISTS=1
-[[ $status != 0 ]] && grep -q "the GitHub Release v0.2.0 exists already" "$work/exists.out" || fail "exists: must refuse"
-[[ -f "$work/xcodebuild.log" ]] && fail "exists: built before refusing"
-grep -q "release create" "$work/gh.log" 2>/dev/null && fail "exists: created a release"
+grep -q "release create .* --target $(git -C "$root" rev-parse HEAD)" "$work/gh.log" 2>/dev/null \
+  || fail "publish: the release isn't made at the current commit"
+# Refused before anything is built: the release exists, the tag exists only on GitHub (no release, not here),
+# the current commit isn't on GitHub, or GitHub can't be asked.
+for case in "exists:STUB_RELEASE_EXISTS:the GitHub Release v0.2.0 exists already" \
+  "remote-tag:STUB_REMOTE_TAG:the tag v0.2.0 exists already on GitHub" \
+  "unpushed:STUB_COMMIT_MISSING:isn't on GitHub: push it first" \
+  "api-down:STUB_API_DOWN:can't ask GitHub about releases/tags/v0.2.0"; do
+  IFS=: read -r name var want <<<"$case"
+  run "$name" "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1 "$var=1"
+  [[ $status != 0 ]] && grep -qF "$want" "$work/$name.out" || fail "$name: must refuse with \"$want\": $(tail -1 "$work/$name.out")"
+  [[ -f "$work/xcodebuild.log" ]] && fail "$name: built before refusing"
+  grep -q "release create" "$work/gh.log" 2>/dev/null && fail "$name: created a release"
+done
 run publish-nokey "${notary[@]}" PUBLISH=1
 [[ $status != 0 ]] && grep -q "PUBLISH=1 needs SPARKLE_ED_KEY_FILE" "$work/publish-nokey.out" || fail "publish-nokey: must refuse"
 run publish-plain SIGN_IDENTITY="$appledev" SPARKLE_ED_KEY_FILE="$key" PUBLISH=1

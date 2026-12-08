@@ -171,8 +171,21 @@ if (( publish )); then
   (( notarize )) || fail "PUBLISH=1 needs notarization (NOTARY_KEY, NOTARY_KEY_ID and NOTARY_ISSUER)"
   [[ -n "$ed_key" ]] || fail "PUBLISH=1 needs SPARKLE_ED_KEY_FILE: without the appcast Sparkle can't offer the release"
   command -v gh >/dev/null || fail "PUBLISH=1 needs the GitHub CLI (gh)"
-  if gh release view "$tag" >/dev/null 2>&1; then fail "the GitHub Release $tag exists already: raise the version"; fi
+  # on_github PATH: whether the GitHub API has PATH in this repository (0 yes, 1 a 404, or a 422 for an
+  # unknown commit); anything else stops
+  # the run, since an answer it can't read could hide a release or a tag that exists.
+  on_github() {
+    local err
+    if err="$(gh api "repos/{owner}/{repo}/$1" --silent 2>&1)"; then return 0; fi
+    [[ "$err" == *"HTTP 404"* || "$err" == *"HTTP 422"* ]] && return 1
+    fail "can't ask GitHub about $1: $err"
+  }
+  head="$(git rev-parse HEAD)" || fail "can't read the current commit"
+  if on_github "releases/tags/$tag"; then fail "the GitHub Release $tag exists already: raise the version"; fi
   if git rev-parse -q --verify "refs/tags/$tag" >/dev/null 2>&1; then fail "the tag $tag exists already: raise the version"; fi
+  if on_github "git/ref/tags/$tag"; then fail "the tag $tag exists already on GitHub: raise the version"; fi
+  # The release is made at this commit: GitHub must have it, or the tag would point somewhere else.
+  on_github "commits/$head" || fail "the current commit $head isn't on GitHub: push it first"
 fi
 
 team_text="${team:-taken from the identity}"
@@ -301,5 +314,5 @@ if (( ! publish )); then
   exit 0
 fi
 gh release create "$tag" "$zip" "$appcast" --title "CornControl $short" --generate-notes --latest \
-  --target "$(git rev-parse HEAD)" || fail "gh couldn't create the GitHub Release $tag"
+  --target "$head" || fail "gh couldn't create the GitHub Release $tag"
 echo "release: published the GitHub Release $tag"
