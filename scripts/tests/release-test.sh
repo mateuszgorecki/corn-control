@@ -36,7 +36,8 @@ esac
 STUB
 # xcodebuild: records each call with the search list at that moment; a Developer ID signature fails
 # unless its keychain is on the list, as the real codesign would. The app it makes has the agent, the daemon,
-# Sparkle's helpers and an Info.plist with version STUB_SHORT (default 0.2.0), build STUB_BUILD (default 2).
+# cornctl (none with STUB_NO_CORNCTL), Sparkle's helpers and an Info.plist with version STUB_SHORT (default
+# 0.2.0), build STUB_BUILD (default 2).
 cat >"$stub/xcodebuild" <<STUB
 #!/usr/bin/env bash
 make_app() {
@@ -44,6 +45,7 @@ make_app() {
   mkdir -p "\$c/MacOS" "\$c/Library/LoginItems/CornControlAgent.app" "\$s/Updater.app" "\$s/XPCServices/Installer.xpc" \
     "\$s/XPCServices/Downloader.xpc"
   : >"\$c/MacOS/corn-controld"; : >"\$s/Autoupdate"
+  [[ -n "\${STUB_NO_CORNCTL:-}" ]] || { mkdir -p "\$c/Helpers"; : >"\$c/Helpers/cornctl"; }
   printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleVersion</key><string>%s</string><key>CFBundleShortVersionString</key><string>%s</string></dict></plist>\n' \
     "\${STUB_BUILD:-2}" "\${STUB_SHORT:-0.2.0}" >"\$c/Info.plist"
 }
@@ -68,7 +70,8 @@ else
   make_app "\$archive/Products/Applications/CornControl.app"
 fi
 STUB
-# codesign: every binary is signed well; STUB_HELPER_BAD=runtime|timestamp|devid spoils one Sparkle helper.
+# codesign: every binary is signed well; STUB_HELPER_BAD=runtime|timestamp|devid spoils one Sparkle helper,
+# STUB_CORNCTL_BAD=runtime|timestamp|team spoils cornctl.
 cat >"$stub/codesign" <<'STUB'
 #!/usr/bin/env bash
 if [[ " $* " == *" -dv "* ]]; then
@@ -81,13 +84,23 @@ if [[ " $* " == *" -dv "* ]]; then
       devid) authority="Authority=Apple Development: Example Dev (ZZZZZZZZZ9)" ;;
     esac
   fi
+  team="TeamIdentifier=ABCDE12345"
+  if [[ "${*: -1}" == *"/Contents/Helpers/cornctl" ]]; then
+    case "${STUB_CORNCTL_BAD:-}" in
+      runtime) flags="0x0(none)" ;;
+      timestamp) stamp="Signed Time=Dec 1, 2026 at 9:00:00 AM" ;;
+      team) team="TeamIdentifier=OTHER12345" ;;
+    esac
+  fi
   printf '%s\n' "Identifier=example" "CodeDirectory v=20500 size=1 flags=$flags hashes=1+7 location=embedded" \
-    "$authority" "$stamp" "TeamIdentifier=ABCDE12345" >&2
+    "$authority" "$stamp" "$team" >&2
 fi
 STUB
 # gh: logs every call. `gh api` answers like GitHub: the release exists with STUB_RELEASE_EXISTS, the tag with
 # STUB_REMOTE_TAG, the commit unless STUB_COMMIT_MISSING (a 422 as for an unknown SHA); STUB_422=releases or ref
 # answers that query with a 422 (a validation or anti-spam refusal); STUB_API_DOWN fails every call without an HTTP status.
+# For the release notes: the latest release is STUB_PREV_TAG (none, a 404, when empty), its commit STUB_PREV_SHA,
+# and `gh pr list` prints $work/prs.tsv (merge commit, number, title), or fails with STUB_PR_LIST_FAIL.
 cat >"$stub/gh" <<STUB
 #!/usr/bin/env bash
 echo "\$*" >>"$work/gh.log"
@@ -347,6 +360,16 @@ for bad in runtime timestamp devid; do
   [[ $status != 0 ]] && grep -q "Updater.app: " "$work/helper-$bad.out" || fail "helper-$bad: a badly signed helper must fail"
 done
 grep -q "Sparkle.framework/Versions/B/XPCServices/Installer.xpc: " "$work/nokey.out" || fail "nokey: the Installer XPC wasn't checked"
+
+# 11a. cornctl in Contents/Helpers is checked like the daemon: there at all, hardened runtime, a secure timestamp
+#      and the app's team (the production daemon refuses clients of another team).
+grep -q "CornControl.app/Contents/Helpers/cornctl: " "$work/nokey.out" || fail "nokey: cornctl wasn't checked"
+run no-cornctl "${notary[@]}" STUB_NO_CORNCTL=1
+[[ $status != 0 ]] && grep -q "Contents/Helpers/cornctl is missing" "$work/no-cornctl.out" || fail "no-cornctl: a missing cornctl must fail"
+for bad in runtime timestamp team; do
+  run "cornctl-$bad" "${notary[@]}" STUB_CORNCTL_BAD="$bad"
+  [[ $status != 0 ]] && grep -q "Contents/Helpers/cornctl: " "$work/cornctl-$bad.out" || fail "cornctl-$bad: a badly signed cornctl must fail"
+done
 
 # 12. Versions: the built app must carry project.yml's version and build number, and a build number that isn't an
 #     integer is refused before building (a copy of the scripts with its own project.yml).

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Builds CornControl.app for distribution: Release archive, signed with a Developer ID Application
-# identity, hardened runtime and a secure timestamp on every binary (app, agent, daemon and Sparkle's
-# helpers), then `codesign --verify --deep --strict` and `spctl --assess` (rejected until notarized; that's
-# expected). Notarizes and staples only when all three notary variables are set; otherwise it stops after the
-# signed build and says notarization was skipped.
+# identity, hardened runtime and a secure timestamp on every binary (app, agent, daemon, `cornctl` in
+# Contents/Helpers and Sparkle's helpers), then `codesign --verify --deep --strict` and `spctl --assess`
+# (rejected until notarized; that's expected). Notarizes and staples only when all three notary variables
+# are set; otherwise it stops after the signed build and says notarization was skipped.
 #
 # Output in OUT: CornControl.app and, when notarized, CornControl.zip made from the stapled app (the
 # upload to Apple is a separate zip that is deleted). Without notarization the zip is
@@ -26,7 +26,7 @@
 #                       every client) and an Apple Development identity works by full name or SHA-1;
 #                       neither can be notarized.
 #   DEVELOPMENT_TEAM    Team ID (default: DEVELOPMENT_TEAM in project.yml, else the one in a Developer ID
-#                       identity's name). The script checks that app, agent and daemon share one team.
+#                       identity's name). The script checks that app, agent, daemon and cornctl share one team.
 #   SIGN_KEYCHAIN       keychain holding the identity when it isn't in the user's search list. It is
 #                       added to the front of that list for the run (archive and export both need it)
 #                       and the list is put back afterwards. The script never unlocks a keychain.
@@ -232,16 +232,18 @@ built_short="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$
 codesign --verify --deep --strict --verbose=2 "$app"
 
 # Every binary that runs: hardened runtime, and unless ad-hoc a secure timestamp and one team for all of
-# them (the production daemon only accepts clients of its own team).
+# them (the production daemon only accepts clients of its own team, cornctl included).
 app_team=""
 (( adhoc )) || app_team="$(codesign -dv "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
 if (( ! adhoc )); then
   [[ "$app_team" =~ ^[A-Z0-9]{10}$ ]] || fail "CornControl.app has no Team ID in its signature"
   [[ -z "$team" || "$app_team" == "$team" ]] || fail "CornControl.app is signed by team $app_team, not $team"
 fi
-for bin in "$app" "$app/Contents/Library/LoginItems/CornControlAgent.app" "$app/Contents/MacOS/corn-controld"; do
-  info="$(codesign -dv --verbose=4 "$bin" 2>&1)"
+for bin in "$app" "$app/Contents/Library/LoginItems/CornControlAgent.app" "$app/Contents/MacOS/corn-controld" \
+  "$app/Contents/Helpers/cornctl"; do
   name="${bin#"$out/"}"
+  [[ -e "$bin" ]] || fail "$name is missing"
+  info="$(codesign -dv --verbose=4 "$bin" 2>&1)"
   grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime' <<<"$info" || fail "$name: no hardened runtime"
   if (( ! adhoc )); then
     grep -q '^Timestamp=' <<<"$info" || fail "$name: no secure timestamp"
