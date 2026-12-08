@@ -14,6 +14,9 @@ devid=2222222222222222222222222222222222222222
 appledev=1111111111111111111111111111111111111111
 keychain="$work/Signing Keys/release keys.keychain-db"
 mkdir -p "$(dirname "$keychain")"; : >"$keychain"
+# The version and build number in project.yml: the stub's app carries them, so a version bump needs no change here.
+short="$(sed -nE 's/^ *MARKETING_VERSION: *"?([^"]*)"? *$/\1/p' "$root/project.yml" | head -1)"
+build="$(sed -nE 's/^ *CURRENT_PROJECT_VERSION: *"?([^"]*)"? *$/\1/p' "$root/project.yml" | head -1)"
 fails=0
 fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
 
@@ -37,7 +40,7 @@ STUB
 # xcodebuild: records each call with the search list at that moment; a Developer ID signature fails
 # unless its keychain is on the list, as the real codesign would. The app it makes has the agent, the daemon,
 # cornctl (none with STUB_NO_CORNCTL), Sparkle's helpers and an Info.plist with version STUB_SHORT (default
-# 0.2.0), build STUB_BUILD (default 2).
+# project.yml's), build STUB_BUILD (default project.yml's).
 cat >"$stub/xcodebuild" <<STUB
 #!/usr/bin/env bash
 make_app() {
@@ -47,7 +50,7 @@ make_app() {
   : >"\$c/MacOS/corn-controld"; : >"\$s/Autoupdate"
   [[ -n "\${STUB_NO_CORNCTL:-}" ]] || { mkdir -p "\$c/Helpers"; : >"\$c/Helpers/cornctl"; }
   printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleVersion</key><string>%s</string><key>CFBundleShortVersionString</key><string>%s</string></dict></plist>\n' \
-    "\${STUB_BUILD:-2}" "\${STUB_SHORT:-0.2.0}" >"\$c/Info.plist"
+    "\${STUB_BUILD:-$build}" "\${STUB_SHORT:-$short}" >"\$c/Info.plist"
 }
 log="$work/xcodebuild.log"
 { printf '%s\n' "--- call"; printf '%s\n' "\$@"; echo "--- search list"; cat "$work/search-list"; } >>"\$log"
@@ -291,9 +294,9 @@ cast="$work/out-key/appcast.xml"
   || fail "key: sign_update called as \"$(tr '\n' ' ' <"$work/sign.log" 2>/dev/null)\""
 xmllint --noout "$cast" 2>/dev/null || fail "key: the appcast isn't well-formed XML"
 size="$(stat -f %z "$work/out-key/CornControl.zip")"
-for want in "<sparkle:version>2</sparkle:version>" "<sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>" \
+for want in "<sparkle:version>$build</sparkle:version>" "<sparkle:shortVersionString>$short</sparkle:shortVersionString>" \
   "<sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>" \
-  "url=\"https://github.com/mateuszgorecki/corn-control/releases/download/v0.2.0/CornControl.zip\"" \
+  "url=\"https://github.com/mateuszgorecki/corn-control/releases/download/v$short/CornControl.zip\"" \
   "length=\"$size\"" "sparkle:edSignature=\"c2lnbmF0dXJl+/stub==\""; do
   grep -qF "$want" "$cast" 2>/dev/null || fail "key: the appcast lacks $want"
 done
@@ -321,7 +324,7 @@ run badkey "${notary[@]}" SPARKLE_ED_KEY_FILE="$work/keys/missing"
 [[ $status != 0 ]] && grep -q "SPARKLE_ED_KEY_FILE .* is not a readable file" "$work/badkey.out" || fail "badkey: must refuse"
 [[ -f "$work/xcodebuild.log" ]] && fail "badkey: built before refusing"
 
-# 10. Publishing: PUBLISH=1 creates the release v0.2.0 with the zip and the appcast. Refused before anything is
+# 10. Publishing: PUBLISH=1 creates the release v<version> with the zip and the appcast. Refused before anything is
 #     built when the release or the tag exists (also only on GitHub), when GitHub doesn't have the current commit,
 #     without the key or notarization, or for any other PUBLISH value.
 # The notes: the pull requests merged after the latest release (v0.1.0 at HEAD~2) up to HEAD, synthetic titles.
@@ -332,9 +335,9 @@ printf '%s\t%s\t%s\n' "$(git -C "$root" rev-parse HEAD)" 41 "Ship the tool, than
   0000000000000000000000000000000000000000 38 "Merged elsewhere" >"$work/prs.tsv"
 run publish "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1 "${prev[@]}"
 [[ $status == 0 ]] || { fail "publish: exit $status"; cat "$work/publish.out" >&2; }
-grep -qx "release create v0.2.0 $work/out-publish/CornControl.zip $work/out-publish/appcast.xml .*" "$work/gh.log" 2>/dev/null \
+grep -qx "release create v$short $work/out-publish/CornControl.zip $work/out-publish/appcast.xml .*" "$work/gh.log" 2>/dev/null \
   || fail "publish: gh release create not called with the zip and the appcast: $(cat "$work/gh.log" 2>/dev/null)"
-grep -q "published the GitHub Release v0.2.0" "$work/publish.out" || fail "publish: doesn't say it published"
+grep -q "published the GitHub Release v$short" "$work/publish.out" || fail "publish: doesn't say it published"
 grep -q "release create .* --notes-file $work/out-publish/release-notes.md " "$work/gh.log" 2>/dev/null \
   || fail "publish: the release doesn't get the written notes"
 grep -q -- "--generate-notes" "$work/gh.log" 2>/dev/null && fail "publish: GitHub's generated notes (they name authors) are used"
@@ -361,12 +364,12 @@ done
 # Refused before anything is built: the release exists, the tag exists only on GitHub (no release, not here),
 # the current commit isn't on GitHub, or GitHub can't be asked. A 422 means "no such commit" only for the commit;
 # for the release or the tag it settles nothing, so the run stops.
-for case in "exists:STUB_RELEASE_EXISTS=1:the GitHub Release v0.2.0 exists already" \
-  "remote-tag:STUB_REMOTE_TAG=1:the tag v0.2.0 exists already on GitHub" \
+for case in "exists:STUB_RELEASE_EXISTS=1:the GitHub Release v$short exists already" \
+  "remote-tag:STUB_REMOTE_TAG=1:the tag v$short exists already on GitHub" \
   "unpushed:STUB_COMMIT_MISSING=1:isn't on GitHub: push it first" \
-  "api-down:STUB_API_DOWN=1:can't ask GitHub about releases/tags/v0.2.0" \
-  "release-422:STUB_422=releases:can't ask GitHub about releases/tags/v0.2.0: gh: Validation Failed (HTTP 422)" \
-  "tag-422:STUB_422=ref:can't ask GitHub about git/ref/tags/v0.2.0: gh: Validation Failed (HTTP 422)"; do
+  "api-down:STUB_API_DOWN=1:can't ask GitHub about releases/tags/v$short" \
+  "release-422:STUB_422=releases:can't ask GitHub about releases/tags/v$short: gh: Validation Failed (HTTP 422)" \
+  "tag-422:STUB_422=ref:can't ask GitHub about git/ref/tags/v$short: gh: Validation Failed (HTTP 422)"; do
   IFS=: read -r name var want <<<"$case"
   run "$name" "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1 "$var"
   [[ $status != 0 ]] && grep -qF "$want" "$work/$name.out" || fail "$name: must refuse with \"$want\": $(tail -1 "$work/$name.out")"
@@ -403,8 +406,8 @@ done
 
 # 12. Versions: the built app must carry project.yml's version and build number, and a build number that isn't an
 #     integer is refused before building (a copy of the scripts with its own project.yml).
-run version "${notary[@]}" STUB_BUILD=3
-[[ $status != 0 ]] && grep -q "built app is version \"0.2.0\" build \"3\"" "$work/version.out" || fail "version: must refuse"
+run version "${notary[@]}" STUB_BUILD=$((build + 1))
+[[ $status != 0 ]] && grep -q "built app is version \"$short\" build \"$((build + 1))\"" "$work/version.out" || fail "version: must refuse"
 mkdir -p "$work/repo/scripts"
 cp "$root/scripts/release.sh" "$root/scripts/appcast.sh" "$root/scripts/release-notes.sh" "$work/repo/scripts/"
 for bad in '"2.1"' '"0"' '"b5"' '""'; do
