@@ -134,6 +134,7 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         if case var .status(report) = answer {
             report.resolver = resolver?.status()
             report.clock = time.tamper
+            report.commandLink = commandLink?.state
             if case .waiting(nil) = report.uninstall { report.uninstall = .waiting(until: resolver?.cooldownEnds) }
             return .status(report)
         }

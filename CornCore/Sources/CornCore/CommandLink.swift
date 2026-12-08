@@ -47,8 +47,8 @@ public struct CommandLink: Sendable {
         return app
     }
 
-    /// What is at the link's path.
-    public enum State: Equatable, Sendable {
+    /// What is at the link's path; the daemon reports it in `StatusReport.commandLink`.
+    public enum State: Codable, Hashable, Sendable {
         /// Our link, pointing at `target`.
         case linked
         /// Nothing.
@@ -66,6 +66,12 @@ public struct CommandLink: Sendable {
             case .stale: "cornctl in /usr/local/bin points at an earlier copy of the app: the daemon fixes it while it runs"
             case .foreign: "cornctl isn't linked: /usr/local/bin/cornctl is another file, which corn-control leaves alone"
             }
+        }
+
+        /// The app's line for the state the daemon `reported`: `nil` (no answer yet, or a daemon that keeps no
+        /// link, like the dev daemon) reads as unknown rather than as missing.
+        public static func line(reported: State?) -> String {
+            reported?.summary ?? "cornctl in Terminal: unknown until the daemon reports it"
         }
     }
 

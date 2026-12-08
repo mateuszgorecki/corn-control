@@ -15,6 +15,9 @@ final class CommandLinkKeeper {
         link = CommandLink(app: app, record: Store.productionDirectory.appendingPathComponent(CommandLink.recordName))
     }
 
+    /// What is at the link's path now, read with the store's record (root only), for the status the app polls.
+    var state: CommandLink.State { link.inspect() }
+
     /// Keeps the link, or removes it once `uninstalled`.
     func sync(uninstalled: Bool) {
         let line: String?

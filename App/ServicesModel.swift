@@ -31,8 +31,6 @@ final class ServicesModel {
     private(set) var unregisterProblems: [String] = []
     /// Both services were unregistered after the uninstall.
     private(set) var unregistered = false
-    /// The `cornctl` link the daemon keeps in /usr/local/bin, as last read.
-    private(set) var commandLink: CommandLink.State = .missing
 
     static let daemonPlist = "pl.mateusz.corncontrol.daemon.plist"
     static let agentPlist = "pl.mateusz.corncontrol.agent.plist"
@@ -70,8 +68,6 @@ final class ServicesModel {
             if services[i].state == .enabled || services[i].state == .requiresApproval { services[i].problem = nil }
         }
         didLogStates = true
-        commandLink = CommandLink(app: Bundle.main.bundleURL,
-                                  record: Store.productionDirectory.appendingPathComponent(CommandLink.recordName)).inspect()
     }
 
     /// Registers each service that isn't registered yet; a failure is kept in words next to its service.
@@ -141,9 +137,12 @@ final class ServicesModel {
     }
 }
 
-/// One line per service with its state, its last error and, while approval is pending, a way to System Settings.
+/// One line per service with its state, its last error and, while approval is pending, a way to System Settings;
+/// then whether `cornctl` works in Terminal, as the daemon's polled status reports it.
 struct ServicesView: View {
     let model: ServicesModel
+    /// The link state from the daemon's last status, `nil` before it answered.
+    let commandLink: CommandLink.State?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -159,9 +158,9 @@ struct ServicesView: View {
                 }
             }
             HStack(alignment: .firstTextBaseline) {
-                Image(systemName: model.commandLink == .linked ? "terminal.fill" : "terminal")
-                    .foregroundStyle(model.commandLink == .linked ? .green : .secondary)
-                Text(verbatim: model.commandLink.summary)
+                Image(systemName: commandLink == .linked ? "terminal.fill" : "terminal")
+                    .foregroundStyle(commandLink == .linked ? .green : .secondary)
+                Text(verbatim: CommandLink.State.line(reported: commandLink))
                     .accessibilityIdentifier("service.cornctl")
             }
             if model.needsApproval || !model.allRunning {
