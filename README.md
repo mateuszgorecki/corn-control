@@ -124,7 +124,7 @@ Stage 0 is in place: the shared `CornCore` package (data model, rule matching, w
 
 1. Copy `CornControl.app` to `/Applications` and open it.
 2. The app registers its two background services: the root daemon `corn-controld` (the single source of truth for blocks and locks) and the user agent that watches browsers and apps. macOS asks you to allow them: open **System Settings → General → Login Items & Extensions** (the app's **Open Login Items…** button goes there) and turn corn-control on under "Allow in the Background".
-3. Back in the app, each service shows `running`. Until then the window says which one is still waiting for approval.
+3. Back in the app, each service shows `running`; the app starts the agent right after you allow it. Until then the window says which one is still waiting for approval, or that the agent is allowed but not running.
 4. `cornctl` comes with the app: once the daemon runs, type `cornctl status` (or `cornctl migrate`, below) in Terminal, nothing to build. The daemon keeps `/usr/local/bin/cornctl` linked to the copy inside the app (`Contents/Helpers/cornctl`), and the window says whether it is. It never replaces a `cornctl` there that it didn't put there.
 
 ### Uninstall

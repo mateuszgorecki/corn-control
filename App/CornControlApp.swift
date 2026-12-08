@@ -13,6 +13,11 @@ struct CornControlMain {
             exit(MainActor.assumeIsolated { ServicesModel.unregisterAll().isEmpty ? 0 : 1 })
         }
         #endif
+        // The live check of the agent start (hidden; Release too, since it runs against a Developer ID build):
+        // touches the agent only, never the daemon.
+        if CommandLine.arguments.contains("--restart-agent-service") {
+            exit(MainActor.assumeIsolated { ServicesModel.restartAgentService() ? 0 : 1 })
+        }
         CornControlApp.main()
     }
 }
@@ -145,6 +150,10 @@ struct MenuBarContent: View {
         if services.needsApproval {
             Text("Waiting for approval in Login Items")
             Button("Open Login Items…") { services.openLoginItems() }
+            Divider()
+        } else if services.agentStalled {
+            Text("The agent isn't running")
+            Button("Start Agent") { services.startAgent() }
             Divider()
         }
         if model.unreachable != nil {
