@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end check of the dev daemon over XPC: import, status, lock refusal, not-a-browser list, unlock delay, restart,
 # outage record, uninstall, clock tampering, restart for a replaced binary (an update).
-# Takes up to 3 min (the fixture's delay lock is 1 minute, then the next minute tick). Needs a GUI or user launchd session.
+# Takes up to 5 min (the fixture's delay lock is 1 minute, then the next minute tick). Needs a GUI or user launchd session.
 #
 #   Daemon/Tests/dev-smoke.sh [CORN_CONTROLD] [CORNCTL]
 #
@@ -123,12 +123,13 @@ grep -q "ignoring the system clock" "$work/daemon.out" || fail "the daemon shoul
 
 # An update replaces the executable: the daemon saves its state and exits, launchd's KeepAlive starts the new file,
 # and the new daemon serves the same state with no outage recorded. The binary runs from a copy, which is replaced
-# by moving another copy over it, as a bundle replacement does.
+# by moving another copy over it, as a bundle replacement does. A test switch holds every resolver guard pass 35 s,
+# longer than the 30 s between passes, so one is always under way: the exit has to wait for it.
 stop
 mkdir -p "$work/bin"
 cp "$daemon" "$work/bin/corn-controld"
 served="$(grep -c "corn-controld serving" "$work/daemon.out")"
-start "$work/bin/corn-controld" --watch-binary
+start "$work/bin/corn-controld" --watch-binary --guard-delay 35
 before="$(ctl status)"
 outages="$(grep -c "the daemon was not running from " <<<"$before" || true)"
 listed="$(ctl list)"
@@ -137,15 +138,19 @@ chmod 500 "$store"
 cp "$daemon" "$work/bin/corn-controld.new"
 mv -f "$work/bin/corn-controld.new" "$work/bin/corn-controld"
 echo "waiting for the daemon to notice its new binary…"
-for _ in $(seq 60); do grep -q "a new corn-controld is on disk, staying for now: can't save" "$work/daemon.out" && break; sleep 1; done
+for _ in $(seq 120); do grep -q "a new corn-controld is on disk, staying for now: can't save" "$work/daemon.out" && break; sleep 1; done
 grep -q "a new corn-controld is on disk, staying for now: can't save" "$work/daemon.out" \
   || { chmod 700 "$store"; fail "the daemon should stay up while it can't save"; }
 ctl status >/dev/null || { chmod 700 "$store"; fail "the daemon should still answer while it can't save"; }
 [[ "$(grep -c "corn-controld serving" "$work/daemon.out")" == $((served + 1)) ]] \
   || { chmod 700 "$store"; fail "the daemon exited although it couldn't save"; }
 chmod 700 "$store"
-for _ in $(seq 60); do grep -q "a new corn-controld is on disk: exiting" "$work/daemon.out" && break; sleep 1; done
+for _ in $(seq 120); do grep -q "a new corn-controld is on disk: exiting" "$work/daemon.out" && break; sleep 1; done
 grep -q "a new corn-controld is on disk: exiting" "$work/daemon.out" || fail "the daemon did not exit for its new binary"
+# The guard pass under way when it decided to go finished first (the daemon's drain of the guard).
+grep -q "test switch: guard pass started" "$work/daemon.out" || fail "no guard pass was held"
+last="$(sed -n '/a new corn-controld is on disk: exiting/q;/test switch: guard pass /p' "$work/daemon.out" | tail -1)"
+[[ "$last" == *"guard pass finished"* ]] || fail "the daemon exited for its new binary during a guard pass: $last"
 # This start and the one launchd made for the new binary.
 for _ in $(seq 40); do [[ "$(grep -c "corn-controld serving" "$work/daemon.out")" -ge $((served + 2)) ]] && break; sleep 0.5; done
 [[ "$(grep -c "corn-controld serving" "$work/daemon.out")" -ge $((served + 2)) ]] || fail "launchd did not start the new binary"

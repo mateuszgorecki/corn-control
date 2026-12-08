@@ -10,6 +10,7 @@ import Foundation
 ///         [--cooldown SECONDS]   Debug builds: how long a loosening filter change waits (default 30 min)
 ///         [--system]             Debug builds, root: run the real resolver, pf and DNS settings (test names)
 ///         [--watch-binary]       Debug builds: exit when the executable is replaced, as production does
+///         [--guard-delay SECONDS] Debug builds: every resolver guard pass holds the guard this long (logged)
 ///
 /// See `DaemonArguments`.
 
@@ -25,11 +26,11 @@ setvbuf(stdout, nil, _IOLBF, 0)
 /// `networkTime` asks network time after a reboot (production only: the dev daemon keeps its reboot holds,
 /// the offline fallback, and fetches nothing).
 /// `watchBinary` exits once an update replaced the executable on disk, so launchd's KeepAlive starts the new one
-/// (production, and the dev test switch).
+/// (production, and the dev test switch). `guardDelay` holds every resolver guard pass that long (a test switch).
 func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID: UInt32? = nil,
            backstop: Bool = true, presets: Bool = false, networkTime: Bool = false, system: SystemResolver? = nil,
            names: ResolverNames = .production, cooldown: TimeInterval = ResolverCooldown.standard,
-           watchBinary: Bool = false) -> Never {
+           watchBinary: Bool = false, guardDelay: TimeInterval? = nil) -> Never {
     let service: DaemonService
     let time = TrustedTime(store: store)
     do {
@@ -41,7 +42,7 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
     // The root test mode writes test preference domains no browser reads.
     let resolver = ResolverService(queue: service.queue, store: store.directory, names: names, system: system,
                                    policies: names == .test ? BrowserPolicies.test : BrowserPolicies.production,
-                                   cooldown: cooldown, instant: time.instant,
+                                   cooldown: cooldown, guardDelay: guardDelay, instant: time.instant,
                                    uninstalled: { service.isUninstalled }) { service.resolverInputs() }
     resolver.onPass = { service.finishUninstallIfReady() }
     service.resolver = resolver
@@ -111,5 +112,5 @@ case let .devServe(directory):
     serve(store: Store(directory: dir), endpoint: .dev(directory: dir), clients: .anyone, onlyUID: getuid(),
           backstop: options.backstop, system: options.system ? SystemResolver() : nil,
           names: options.system ? .test : .production, cooldown: options.cooldown ?? ResolverCooldown.standard,
-          watchBinary: options.watchBinary)
+          watchBinary: options.watchBinary, guardDelay: options.guardDelay)
 }

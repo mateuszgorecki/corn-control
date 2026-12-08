@@ -86,18 +86,19 @@ if [[ " $* " == *" -dv "* ]]; then
 fi
 STUB
 # gh: logs every call. `gh api` answers like GitHub: the release exists with STUB_RELEASE_EXISTS, the tag with
-# STUB_REMOTE_TAG, the commit unless STUB_COMMIT_MISSING (a 422 as for an unknown SHA); STUB_API_DOWN fails every
-# call without an HTTP status.
+# STUB_REMOTE_TAG, the commit unless STUB_COMMIT_MISSING (a 422 as for an unknown SHA); STUB_422=releases or ref
+# answers that query with a 422 (a validation or anti-spam refusal); STUB_API_DOWN fails every call without an HTTP status.
 cat >"$stub/gh" <<STUB
 #!/usr/bin/env bash
 echo "\$*" >>"$work/gh.log"
 answer() { [[ -n "\$1" ]] && return 0; echo "gh: Not Found (HTTP \${2:-404})" >&2; exit 1; }
+refused() { if [[ "\${STUB_422:-}" == "\$1" ]]; then echo "gh: Validation Failed (HTTP 422)" >&2; exit 1; fi; }
 case "\$1 \$2" in
   "api repos/{owner}/{repo}/"*)
     [[ -z "\${STUB_API_DOWN:-}" ]] || { echo "error connecting to api.github.com" >&2; exit 1; }
     case "\$2" in
-      */releases/tags/*) answer "\${STUB_RELEASE_EXISTS:-}" ;;
-      */git/ref/tags/*) answer "\${STUB_REMOTE_TAG:-}" ;;
+      */releases/tags/*) refused releases; answer "\${STUB_RELEASE_EXISTS:-}" ;;
+      */git/ref/tags/*) refused ref; answer "\${STUB_REMOTE_TAG:-}" ;;
       */commits/*) answer "\$([[ -z "\${STUB_COMMIT_MISSING:-}" ]] && echo yes)" 422 ;;
       *) echo "gh stub: unexpected \$*" >&2; exit 1 ;;
     esac ;;
@@ -315,13 +316,16 @@ grep -q "published the GitHub Release v0.2.0" "$work/publish.out" || fail "publi
 grep -q "release create .* --target $(git -C "$root" rev-parse HEAD)" "$work/gh.log" 2>/dev/null \
   || fail "publish: the release isn't made at the current commit"
 # Refused before anything is built: the release exists, the tag exists only on GitHub (no release, not here),
-# the current commit isn't on GitHub, or GitHub can't be asked.
-for case in "exists:STUB_RELEASE_EXISTS:the GitHub Release v0.2.0 exists already" \
-  "remote-tag:STUB_REMOTE_TAG:the tag v0.2.0 exists already on GitHub" \
-  "unpushed:STUB_COMMIT_MISSING:isn't on GitHub: push it first" \
-  "api-down:STUB_API_DOWN:can't ask GitHub about releases/tags/v0.2.0"; do
+# the current commit isn't on GitHub, or GitHub can't be asked. A 422 means "no such commit" only for the commit;
+# for the release or the tag it settles nothing, so the run stops.
+for case in "exists:STUB_RELEASE_EXISTS=1:the GitHub Release v0.2.0 exists already" \
+  "remote-tag:STUB_REMOTE_TAG=1:the tag v0.2.0 exists already on GitHub" \
+  "unpushed:STUB_COMMIT_MISSING=1:isn't on GitHub: push it first" \
+  "api-down:STUB_API_DOWN=1:can't ask GitHub about releases/tags/v0.2.0" \
+  "release-422:STUB_422=releases:can't ask GitHub about releases/tags/v0.2.0: gh: Validation Failed (HTTP 422)" \
+  "tag-422:STUB_422=ref:can't ask GitHub about git/ref/tags/v0.2.0: gh: Validation Failed (HTTP 422)"; do
   IFS=: read -r name var want <<<"$case"
-  run "$name" "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1 "$var=1"
+  run "$name" "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1 "$var"
   [[ $status != 0 ]] && grep -qF "$want" "$work/$name.out" || fail "$name: must refuse with \"$want\": $(tail -1 "$work/$name.out")"
   [[ -f "$work/xcodebuild.log" ]] && fail "$name: built before refusing"
   grep -q "release create" "$work/gh.log" 2>/dev/null && fail "$name: created a release"

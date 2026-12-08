@@ -242,6 +242,16 @@ public final class ResolverGuard {
         state = .running
     }
 
+    /// Saves what the guard holds only in memory (a pf enable reference whose save failed), so the daemon that
+    /// starts next reads it from disk and can release it; throws while the disk doesn't take it. The daemon
+    /// calls it on the guard's queue before it exits for an update.
+    public func handOver() throws {
+        guard system != nil else { return }
+        do { try saveHeld() } catch {
+            throw ResolverFailure("can't keep pf's enable reference on disk: \(error)")
+        }
+    }
+
     /// Whether nothing of the resolver is up: the service isn't loaded, the anchor is gone and no pf enable
     /// reference is held. Always true without a system (dev mode).
     public var isDown: Bool {

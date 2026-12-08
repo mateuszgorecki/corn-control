@@ -162,6 +162,11 @@ private let settings = ResolverSettings(upstream: "filtering-upstream", bootstra
         #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--dev", "/d", "--watch-binary"], debug: false) }
         let watching = try DaemonArguments.parse(["--dev", "/d", "--watch-binary"], debug: true)
         #expect(watching.watchBinary && watching.switches == ["--watch-binary"])
+        #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--dev", "/d", "--guard-delay", "5"], debug: false) }
+        #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--dev", "/d", "--guard-delay", "0"], debug: true) }
+        let held = try DaemonArguments.parse(["--dev", "/d", "--watch-binary", "--guard-delay", "35"], debug: true)
+        #expect(held.guardDelay == 35)
+        #expect(try DaemonArguments.parse(["--dev-serve", "/d"] + held.switches, debug: true).guardDelay == 35)
         #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--dev", "/d", "--cooldown", "-1"], debug: true) }
         #expect(throws: DaemonArguments.Failure.self) { try DaemonArguments.parse(["--cooldown", "5"], debug: true) }
         let a = try DaemonArguments.parse(["--dev", "/d", "--no-backstop", "--cooldown", "5", "--system"], debug: true)
@@ -662,6 +667,44 @@ final class FakeFlags: FileFlags, @unchecked Sendable {
         #expect(try tokens(g) == ["1001"])
         system.calls = []
         ResolverGuard(paths: ResolverPaths(store: dir), system: system).reconcile(settings: nil, at: Date())
+        #expect(system.calls.contains("release 1001") && !system.pfOn)
+    }
+
+    @Test func anUpdateExitSavesAPendingReferenceOnTheGuardsQueueOrStays() throws {
+        let dir = temporaryStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let system = FakeResolverSystem()
+        system.answers = true
+        system.pfOn = false
+        let g = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        try blockReferenceFile(g, system)
+        defer { try? setWritable(g, true) }
+        // The last pass before the exit enables pf but can't save the reference.
+        g.reconcile(settings: settings, at: Date())
+        #expect(system.references.map(\.token) == ["1001"] && !FileManager.default.fileExists(atPath: g.paths.pfTokens.path))
+        let guardQueue = DispatchQueue(label: "test.guard")
+        var saved: [String] = []
+        func handOff() -> UpdateHandoff.Outcome {
+            UpdateHandoff.prepare(blocked: nil, drain: { try guardQueue.sync { try g.handOver() } }, now: { Date() },
+                                  saves: [("the state", { _ in saved.append("state") })])
+        }
+        // While the disk refuses it, the daemon stays and saves nothing else.
+        guard case let .stay(why) = handOff() else { Issue.record("exited with the reference unsaved"); return }
+        #expect(why.hasPrefix("can't hand over the resolver: can't keep pf's enable reference on disk"))
+        #expect(saved.isEmpty)
+        // The next try, with the disk writable, saves it and exits.
+        try setWritable(g, true)
+        #expect(handOff() == .exit)
+        #expect(saved == ["state"])
+        #expect(try tokens(g) == ["1001"])
+        // Nothing pending: handing over again changes nothing.
+        try g.handOver()
+        // The new daemon's guard reads it from disk: no second reference, and it is released when the resolver goes.
+        let next = ResolverGuard(paths: ResolverPaths(store: dir), system: system)
+        system.calls = []
+        next.reconcile(settings: settings, at: Date())
+        #expect(next.state == .running && !system.calls.contains("enable"))
+        next.reconcile(settings: nil, at: Date())
         #expect(system.calls.contains("release 1001") && !system.pfOn)
     }
 

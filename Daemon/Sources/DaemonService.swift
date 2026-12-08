@@ -257,7 +257,8 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     /// Why the last update exit was put off, so a repeated reason is logged once.
     private var updateExitPutOff: String?
 
-    /// An update replaced the executable: waits for the resolver's guarded writes in flight, saves the clock,
+    /// An update replaced the executable: waits for the resolver's guarded writes in flight and saves the pf
+    /// enable reference the guard holds only in memory, saves the clock,
     /// the state and a heartbeat marked as an update exit (with the metering watermark), then exits so launchd's
     /// KeepAlive starts the new binary, which reads all of it. Nothing is torn down: pf, the resolver's
     /// settings and the file flags stay as they are, so blocking has no gap. A save that fails keeps this
@@ -265,11 +266,13 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     func exitForUpdate() {
         dispatchPrecondition(condition: .onQueue(queue))
         refreshClock()
-        let now = now()
-        let outcome = UpdateHandoff.prepare(blocked: resolver?.updateExitBlocked, drain: { resolver?.drainGuard() }, saves: [
-            ("the trusted clock", { try self.time.saveOrThrow() }),
-            ("the state", { try self.store.save(self.controller.state) }),
-            ("the heartbeat", { try self.store.saveHeartbeat(self.controller.updateExitHeartbeat(at: now)) }),
+        // The exit's time is read after the drain, which can take long (a guard pass downloading the resolver):
+        // the new daemon measures its restart, and keeps the metering watermark, from it.
+        let outcome = UpdateHandoff.prepare(blocked: resolver?.updateExitBlocked, drain: { try resolver?.drainGuard() },
+                                            now: { self.now() }, saves: [
+            ("the trusted clock", { _ in try self.time.saveOrThrow() }),
+            ("the state", { _ in try self.store.save(self.controller.state) }),
+            ("the heartbeat", { try self.store.saveHeartbeat(self.controller.updateExitHeartbeat(at: $0)) }),
         ])
         switch outcome {
         case .exit:
