@@ -12,7 +12,9 @@
 # Updates: with a notarized zip and SPARKLE_ED_KEY_FILE set, the zip is signed with Sparkle's `sign_update`
 # and appcast.xml written next to it (one item: build number, version, minimum macOS 14.0, the zip's download
 # URL on the GitHub Release v<version>, its length and EdDSA signature). PUBLISH=1 then creates that GitHub
-# Release with `gh` (CornControl.zip and appcast.xml as assets); without PUBLISH nothing is published. The
+# Release with `gh` (CornControl.zip and appcast.xml as assets, and notes listing the pull requests merged since
+# the previous release, without authors or mentions: scripts/release-notes.sh; kept in OUT as release-notes.md);
+# without PUBLISH nothing is published. The
 # version and build number come from MARKETING_VERSION and CURRENT_PROJECT_VERSION in project.yml; the build
 # number must be an integer, one higher than any release before (Sparkle compares it).
 #
@@ -54,6 +56,8 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 # shellcheck source=scripts/appcast.sh
 source "$root/scripts/appcast.sh"
+# shellcheck source=scripts/release-notes.sh
+source "$root/scripts/release-notes.sh"
 out="${OUT:-$root/.build/release}"
 derived="${DERIVED_DATA:-$root/.build/xcode-release}"
 identity="${SIGN_IDENTITY:-Developer ID Application}"
@@ -63,6 +67,7 @@ zip="$out/CornControl.zip"
 unnotarized_zip="$out/CornControl-unnotarized.zip"
 upload_zip="$out/CornControl-upload.zip"
 appcast="$out/appcast.xml"
+notes_file="$out/release-notes.md"
 fail() { echo "release: $*" >&2; exit 1; }
 
 command -v xcodegen >/dev/null || fail "xcodegen missing (brew install xcodegen)"
@@ -187,12 +192,13 @@ if (( publish )); then
   if on_github "git/ref/tags/$tag"; then fail "the tag $tag exists already on GitHub: raise the version"; fi
   # The release is made at this commit: GitHub must have it, or the tag would point somewhere else.
   on_github "commits/$head" commit || fail "the current commit $head isn't on GitHub: push it first"
+  notes="$(release_notes "$head" 2>&1)" || fail "can't write the release notes: $notes"
 fi
 
 team_text="${team:-taken from the identity}"
 (( adhoc )) && team_text="none (ad-hoc)"
 echo "release: CornControl $short (build $build), identity \"${cert_name:-$identity}\" ${sign_hash:+($sign_hash) }team $team_text, output $out"
-rm -rf "$archive" "$app" "$zip" "$unnotarized_zip" "$upload_zip" "$appcast"
+rm -rf "$archive" "$app" "$zip" "$unnotarized_zip" "$upload_zip" "$appcast" "$notes_file"
 mkdir -p "$out"
 xcodegen generate --quiet
 
@@ -316,6 +322,7 @@ if (( ! publish )); then
   echo "release: not published (PUBLISH=1 creates the GitHub Release $tag with the zip and the appcast)"
   exit 0
 fi
-gh release create "$tag" "$zip" "$appcast" --title "CornControl $short" --generate-notes --latest \
+printf '%s\n' "$notes" >"$notes_file" || fail "can't write $notes_file"
+gh release create "$tag" "$zip" "$appcast" --title "CornControl $short" --notes-file "$notes_file" --latest \
   --target "$head" || fail "gh couldn't create the GitHub Release $tag"
 echo "release: published the GitHub Release $tag"

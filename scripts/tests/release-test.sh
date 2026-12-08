@@ -111,10 +111,13 @@ case "\$1 \$2" in
     [[ -z "\${STUB_API_DOWN:-}" ]] || { echo "error connecting to api.github.com" >&2; exit 1; }
     case "\$2" in
       */releases/tags/*) refused releases; answer "\${STUB_RELEASE_EXISTS:-}" ;;
+      */releases/latest) answer "\${STUB_PREV_TAG:-}"; echo "\$STUB_PREV_TAG" ;;
       */git/ref/tags/*) refused ref; answer "\${STUB_REMOTE_TAG:-}" ;;
+      */commits/"\${STUB_PREV_TAG:-none}") echo "\${STUB_PREV_SHA:-}" ;;
       */commits/*) answer "\$([[ -z "\${STUB_COMMIT_MISSING:-}" ]] && echo yes)" 422 ;;
       *) echo "gh stub: unexpected \$*" >&2; exit 1 ;;
     esac ;;
+  "pr list") [[ -z "\${STUB_PR_LIST_FAIL:-}" ]] || { echo "gh: HTTP 502" >&2; exit 1; }; cat "$work/prs.tsv" ;;
   "release create") exit 0 ;;
   *) echo "gh stub: unexpected \$*" >&2; exit 1 ;;
 esac
@@ -321,13 +324,40 @@ run badkey "${notary[@]}" SPARKLE_ED_KEY_FILE="$work/keys/missing"
 # 10. Publishing: PUBLISH=1 creates the release v0.2.0 with the zip and the appcast. Refused before anything is
 #     built when the release or the tag exists (also only on GitHub), when GitHub doesn't have the current commit,
 #     without the key or notarization, or for any other PUBLISH value.
-run publish "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1
+# The notes: the pull requests merged after the latest release (v0.1.0 at HEAD~2) up to HEAD, synthetic titles.
+prev=(STUB_PREV_TAG=v0.1.0 STUB_PREV_SHA="$(git -C "$root" rev-parse HEAD~2)")
+printf '%s\t%s\t%s\n' "$(git -C "$root" rev-parse HEAD)" 41 "Ship the tool, thanks @example-user" \
+  "$(git -C "$root" rev-parse HEAD~1)" 40 "Fix the @mention-looking title" \
+  "$(git -C "$root" rev-parse HEAD~3)" 39 "Merged before the latest release" \
+  0000000000000000000000000000000000000000 38 "Merged elsewhere" >"$work/prs.tsv"
+run publish "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1 "${prev[@]}"
 [[ $status == 0 ]] || { fail "publish: exit $status"; cat "$work/publish.out" >&2; }
 grep -qx "release create v0.2.0 $work/out-publish/CornControl.zip $work/out-publish/appcast.xml .*" "$work/gh.log" 2>/dev/null \
   || fail "publish: gh release create not called with the zip and the appcast: $(cat "$work/gh.log" 2>/dev/null)"
 grep -q "published the GitHub Release v0.2.0" "$work/publish.out" || fail "publish: doesn't say it published"
+grep -q "release create .* --notes-file $work/out-publish/release-notes.md " "$work/gh.log" 2>/dev/null \
+  || fail "publish: the release doesn't get the written notes"
+grep -q -- "--generate-notes" "$work/gh.log" 2>/dev/null && fail "publish: GitHub's generated notes (they name authors) are used"
+want_notes="$(printf '%s\n' "## Changes" "" "- Fix the ＠mention-looking title (#40)" "- Ship the tool, thanks ＠example-user (#41)")"
+[[ "$(cat "$work/out-publish/release-notes.md" 2>/dev/null)" == "$want_notes" ]] \
+  || fail "publish: the notes are \"$(cat "$work/out-publish/release-notes.md" 2>/dev/null)\", want \"$want_notes\""
+grep -q "@" "$work/out-publish/release-notes.md" 2>/dev/null && fail "publish: an @ in the notes"
 grep -q "release create .* --target $(git -C "$root" rev-parse HEAD)" "$work/gh.log" 2>/dev/null \
   || fail "publish: the release isn't made at the current commit"
+# No release yet: every pull request merged into HEAD's history. The notes can't be written (GitHub can't list the
+# pull requests, or the latest release isn't in HEAD's history): refused before anything is built.
+run first "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1
+[[ $status == 0 ]] || { fail "first: exit $status"; cat "$work/first.out" >&2; }
+[[ "$(grep -c '^- ' "$work/out-first/release-notes.md" 2>/dev/null)" == 3 ]] \
+  || fail "first: the notes should list the 3 pull requests in HEAD's history: $(cat "$work/out-first/release-notes.md" 2>/dev/null)"
+for case in "pr-list:STUB_PR_LIST_FAIL=1:can't list the merged pull requests" \
+  "foreign-prev:STUB_PREV_SHA=0000000000000000000000000000000000000000:the latest release v0.1.0 (0000000000000000000000000000000000000000) isn't in the history"; do
+  IFS=: read -r name var want <<<"$case"
+  run "$name" "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1 "${prev[@]}" "$var"
+  [[ $status != 0 ]] && grep -qF "can't write the release notes: $want" "$work/$name.out" \
+    || fail "$name: must refuse with \"$want\": $(tail -1 "$work/$name.out")"
+  [[ -f "$work/xcodebuild.log" ]] && fail "$name: built before refusing"
+done
 # Refused before anything is built: the release exists, the tag exists only on GitHub (no release, not here),
 # the current commit isn't on GitHub, or GitHub can't be asked. A 422 means "no such commit" only for the commit;
 # for the release or the tag it settles nothing, so the run stops.
@@ -376,7 +406,7 @@ done
 run version "${notary[@]}" STUB_BUILD=3
 [[ $status != 0 ]] && grep -q "built app is version \"0.2.0\" build \"3\"" "$work/version.out" || fail "version: must refuse"
 mkdir -p "$work/repo/scripts"
-cp "$root/scripts/release.sh" "$root/scripts/appcast.sh" "$work/repo/scripts/"
+cp "$root/scripts/release.sh" "$root/scripts/appcast.sh" "$root/scripts/release-notes.sh" "$work/repo/scripts/"
 for bad in '"2.1"' '"0"' '"b5"' '""'; do
   sed -E "s/^( *CURRENT_PROJECT_VERSION:).*/\1 $bad/" "$root/project.yml" >"$work/repo/project.yml"
   script="$work/repo/scripts/release.sh" run build-number "${notary[@]}"
@@ -404,6 +434,16 @@ grep -qF "<pubDate>Tue, 01 Dec 2026 09:00:00 +0000</pubDate>" "$work/escaped.xml
 write_appcast "$work/bad.xml" 2.0 0.2.0 u 1 s 2>/dev/null && fail "write_appcast: a non-integer build number should fail"
 write_appcast "$work/bad.xml" 2 0.2.0 u 1k s 2>/dev/null && fail "write_appcast: a length that isn't bytes should fail"
 write_appcast "$work/bad.xml" 2 0.2.0 u 1 "" 2>/dev/null && fail "write_appcast: an empty signature should fail"
+
+# 14. scripts/release-notes.sh alone: only pull requests merged in the range, by number, `@` defused, and a line
+#     that says so when there are none.
+# shellcheck source=scripts/release-notes.sh
+source "$root/scripts/release-notes.sh"
+notes="$(printf '%s\t%s\t%s\n' bbb 12 "Second @a" aaa 3 "First" ccc 7 "Outside" aaa x "No number" |
+  format_release_notes "$(printf '%s\n' aaa bbb)")"
+[[ "$notes" == "$(printf '%s\n' "## Changes" "" "- First (#3)" "- Second ＠a (#12)")" ]] || fail "format_release_notes: $notes"
+notes="$(format_release_notes "aaa" </dev/null)"
+[[ "$notes" == *"- No pull requests merged since the previous release." ]] || fail "format_release_notes, none: $notes"
 
 (( fails == 0 )) || { echo "release-test: $fails failure(s)" >&2; exit 1; }
 echo "release-test: ok"
