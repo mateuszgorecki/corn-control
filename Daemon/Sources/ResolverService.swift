@@ -205,11 +205,12 @@ final class ResolverService: @unchecked Sendable {
     }
 
     /// Waits for the guard's work in flight (a write lifts a file's immutable flag and sets it again), so an
-    /// exit never leaves a file without it. Every guard pass is started from `queue`, so while the caller holds
-    /// `queue` no new one can start. Call on `queue`.
-    func drainGuard() {
+    /// exit never leaves a file without it, then saves, on the guard's queue, what the guard holds only in memory
+    /// (a pf enable reference whose save failed), so the next daemon owns it; throws when that save fails. Every
+    /// guard pass is started from `queue`, so while the caller holds `queue` no new one can start. Call on `queue`.
+    func drainGuard() throws {
         dispatchPrecondition(condition: .onQueue(queue))
-        guardQueue.sync {}
+        try guardQueue.sync { try resolverGuard.handOver() }
     }
 
     // MARK: Uninstall
