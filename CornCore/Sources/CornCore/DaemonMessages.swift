@@ -37,6 +37,8 @@ public enum DaemonRequest: Codable, Hashable, Sendable {
     case addNotBrowser(String)
     /// Takes an app off the not-a-browser list (always allowed: it tightens every block).
     case removeNotBrowser(String)
+    /// The statistics of the last `days` days (1 is today alone); a daemon that keeps none answers `failed`.
+    case stats(days: Int)
 }
 
 /// The daemon's answer.
@@ -50,6 +52,7 @@ public enum DaemonReply: Codable, Hashable, Sendable {
     case challenge(block: String, text: String)
     case status(StatusReport)
     case snapshot(DaemonState)
+    case stats(StatsReport)
 }
 
 /// Which blocks are in force now and how locked each one is.

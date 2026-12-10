@@ -26,6 +26,8 @@ let usage = """
       not-browsers add BUNDLE_ID   Mark an app as not a browser (refused while any block is locked).
       not-browsers remove BUNDLE_ID
                                    Take an app off the list (always allowed).
+      stats [--days N] [--json]    Stopped attempts (sites, apps) and allowance used per block over the last N
+                                   days (default 7; 1 is today), top sites and apps, hours and recent stops.
       migrate                      Take over from corn-control-macos.sh (needs the root daemon, the script
                                    unlocked, Protection and Adult on); waits until it is done.
       uninstall [--cancel]         Ask the daemon to take everything down (refused while a block is active,
@@ -277,6 +279,37 @@ func importConfiguration(_ args: inout [String], _ client: DaemonClient) throws 
     printMessage(try send(.importConfiguration(config), client))
 }
 
+/// Prints the statistics of the last `--days` days, as text or as JSON.
+func stats(_ args: inout [String], _ client: DaemonClient) throws {
+    let json = args.contains("--json")
+    args.removeAll { $0 == "--json" }
+    var days = 7
+    if let given = try value(after: "--days", in: &args) {
+        guard let n = Int(given), (1...BlockStats.retentionDays).contains(n) else {
+            throw Failure(description: "--days takes a number from 1 to \(BlockStats.retentionDays)")
+        }
+        days = n
+    }
+    try noMoreArguments(args)
+    let report: StatsReport
+    switch try client.send(.stats(days: days)) {
+    case let .stats(r): report = r
+    // A daemon from before statistics can't decode the request.
+    case let .failed(why) where why.hasPrefix("bad request"):
+        throw Failure(description: "this corn-controld keeps no statistics; update corn-control")
+    case let .failed(why), let .refused(why): throw Failure(description: why)
+    default: throw Failure(description: "unexpected reply")
+    }
+    if json {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        e.dateEncodingStrategy = .iso8601
+        print(String(decoding: try e.encode(report), as: UTF8.self))
+        return
+    }
+    print(StatsText.lines(report).joined(separator: "\n"))
+}
+
 /// Starts the migration from the script and follows it in `status` until it ends (or 15 minutes pass).
 func migrate(_ client: DaemonClient) throws {
     let reply = try send(.migrateFromScript, client)
@@ -343,6 +376,8 @@ do {
         try filters(&args, client)
     case "not-browsers":
         try notBrowsers(&args, client)
+    case "stats":
+        try stats(&args, client)
     case "migrate":
         try noMoreArguments(args)
         try migrate(client)

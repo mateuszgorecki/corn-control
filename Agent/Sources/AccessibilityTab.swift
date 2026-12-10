@@ -27,13 +27,14 @@ final class AXSession: @unchecked Sendable {
 
     /// Reads the focused window, sends a blocked tab to the first block page that takes or closes it,
     /// and calls `done` on the main actor.
-    func scan(policy: EffectivePolicy, pages: [BlockPage], firstPage: Int,
+    /// `now` stamps the stops (the daemon's time).
+    func scan(policy: EffectivePolicy, pages: [BlockPage], firstPage: Int, now: @escaping @Sendable () -> Date,
               done: @escaping @MainActor @Sendable (ScanResult) -> Void) {
         queue.async { [self] in
             prepareOnce()
             // The tab waits for the browser itself after each write, so no extra settle time.
             let redirector = Redirector(pages: pages, policy: policy, settle: {})
-            let result = scanNow(redirector: redirector, firstPage: firstPage)
+            let result = scanNow(redirector: redirector, firstPage: firstPage, now: now)
             DispatchQueue.main.async { MainActor.assumeIsolated { done(result) } }
         }
     }
@@ -48,7 +49,7 @@ final class AXSession: @unchecked Sendable {
 
     static let unreadable = "no readable page URL and no proof of an empty window in the focused window"
 
-    private func scanNow(redirector: Redirector, firstPage: Int) -> ScanResult {
+    private func scanNow(redirector: Redirector, firstPage: Int, now: () -> Date) -> ScanResult {
         do {
             let original: String
             switch try tab.read() {
@@ -58,12 +59,11 @@ final class AXSession: @unchecked Sendable {
             }
             guard let block = redirector.block(for: original) else { return ScanResult(outcome: .answered, frontURL: original, frontRead: true) }
             var result = ScanResult(outcome: .answered, frontURL: original, frontRead: true)
-            switch try redirector.redirectOrClose(tab, original: original, block: block, first: firstPage) {
-            case let .redirected(target, page):
-                result.redirected.append((original, target))
-                result.acceptedPage = page
-            case .closed:
-                result.closed.append(original)
+            let outcome = try redirector.redirectOrClose(tab, original: original, block: block, first: firstPage)
+            switch outcome {
+            case .redirected, .closed:
+                // Tier 2 sees the focused window only: the tab is the browser's front one.
+                result.sweep.left(original, to: outcome, block: block, tab: "\(pid)/focused", at: now())
             case .moved:
                 break
             case .unreadable:

@@ -224,6 +224,12 @@ import Testing
             let seconds = account.takeReport()
             _ = daemon.handle(report(seconds, at: boundary + 2), at: boundary + 2)
             #expect(daemon.state.usage == [old: 102, new: 1], "\(block.name)")
+            // The statistics charge the use to the day it happened on, not the day of the report.
+            var expected: [String: TimeInterval] = [:]
+            expected[BlockStats.day(boundary - 1, clock: warsaw), default: 0] += 2
+            expected[BlockStats.day(boundary, clock: warsaw), default: 0] += 1
+            let charged = Dictionary(daemon.stats.days.map { ($0.day, $0.allowanceSeconds) }, uniquingKeysWith: +)
+            #expect(charged == expected, "\(block.name)")
             account.acknowledge(daemon.state)
             #expect(account.policy(at: boundary + 2, clock: warsaw)?.active.first?.state == .metering(period: new, remaining: 299), "\(block.name)")
         }

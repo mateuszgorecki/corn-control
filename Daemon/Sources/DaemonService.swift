@@ -41,8 +41,13 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         // A gap since the last heartbeat is an outage; written at once, so a crash loop still records it.
         let beat = Heartbeat.started(at: start.date, saved: store.loadHeartbeat())
         if let gap = beat.outages.last, gap.to == start.date { say(gap.summary) }
+        // Statistics never decide anything: an unreadable file is logged and the daemon starts them afresh.
+        var stats = BlockStats()
+        do { stats = try store.loadStats() } catch {
+            log.error("can't read the statistics, starting them afresh: \(String(describing: error), privacy: .public)")
+        }
         controller = DaemonController(state: try store.load(), engine: LockEngine(clock: .system(), observed: start.observed),
-                                      lastUsageReport: start.date, heartbeat: beat)
+                                      lastUsageReport: start.date, heartbeat: beat, stats: stats)
         do { try store.saveHeartbeat(beat) } catch {
             log.error("can't save the heartbeat: \(String(describing: error), privacy: .public)")
         }
@@ -129,6 +134,7 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         if case .reportUsage = request {
             if reportsMissing { say("usage reports from the agent resumed") }
             reportsMissing = false
+            saveStats()
         }
         if case .refreshFilters = request { resolver?.sync(refreshAll: true) }
         if case var .status(report) = answer {
@@ -259,6 +265,24 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         return (controller.policy(at: now), browsers)
     }
 
+    /// Counts a stop the process backstop performed and saves the statistics. Call on `queue`.
+    func recordStop(_ event: StopEvent) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        if controller.recordStop(event) { saveStats() }
+    }
+
+    /// Writes the statistics if they changed; a failure is logged and tried again at the next change, and
+    /// never touches blocking. Call on `queue`.
+    private func saveStats() {
+        guard controller.statsUnsaved else { return }
+        do {
+            try store.saveStats(controller.stats)
+            controller.statsSaved()
+        } catch {
+            log.error("can't save the statistics: \(String(describing: error), privacy: .public)")
+        }
+    }
+
     /// Writes the heartbeat: when the daemon last ran, the agent's last report and its browsers. Call on `queue`.
     func beat() {
         dispatchPrecondition(condition: .onQueue(queue))
@@ -320,6 +344,8 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
                 log.error("save after tick failed: \(String(describing: error), privacy: .public)")
             }
         }
+        controller.pruneStats(at: now)
+        saveStats()
         report(reason: reason)
         resolver?.sync()
         finishUninstallIfReady()

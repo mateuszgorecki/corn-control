@@ -9,6 +9,12 @@ public struct UsageAccount: Sendable {
     public private(set) var meter = UsageMeter()
     /// Seconds taken from the meter for the report being sent.
     public private(set) var inFlight: [AllowancePeriod: TimeInterval] = [:]
+    /// Stops performed since the last report, for the daemon's statistics (oldest first).
+    public private(set) var stops: [StopEvent] = []
+    /// Stops taken for the report being sent.
+    public private(set) var stopsInFlight: [StopEvent] = []
+    /// At most this many stops wait for the daemon; the oldest go first.
+    public static let maxPendingStops = 500
 
     public init() {}
 
@@ -33,14 +39,23 @@ public struct UsageAccount: Sendable {
         meter.tick(elapsed: elapsed, idle: idle, app: app, url: url, tabUnreadable: tabUnreadable, policy: policy)
     }
 
-    /// Whether some counted use hasn't been recorded by the daemon yet (in the meter or on its way).
+    /// Whether some counted use or a stop hasn't been recorded by the daemon yet (waiting or on its way).
     public var hasUnreported: Bool {
-        meter.pending.contains { $0.value > 0 } || inFlight.contains { $0.value > 0 }
+        meter.pending.contains { $0.value > 0 } || inFlight.contains { $0.value > 0 } || !stops.isEmpty || !stopsInFlight.isEmpty
     }
 
-    /// Moves the meter's seconds into `inFlight` and returns them for a report.
+    /// Notes a stop for the next report.
+    public mutating func noteStop(_ stop: StopEvent) {
+        stops.append(stop)
+        if stops.count > Self.maxPendingStops { stops.removeFirst(stops.count - Self.maxPendingStops) }
+    }
+
+    /// Moves the meter's seconds into `inFlight` and returns them for a report; the stops noted so far go
+    /// with them (`stopsInFlight`).
     public mutating func takeReport() -> [AllowancePeriod: TimeInterval] {
         inFlight = meter.take()
+        stopsInFlight = stops
+        stops = []
         return inFlight
     }
 
@@ -49,6 +64,7 @@ public struct UsageAccount: Sendable {
     @discardableResult
     public mutating func acknowledge(_ state: DaemonState) -> Bool {
         inFlight = [:]
+        stopsInFlight = []
         return update(state)
     }
 
@@ -56,6 +72,10 @@ public struct UsageAccount: Sendable {
     public mutating func reportFailed() {
         meter.restore(inFlight)
         inFlight = [:]
+        let pending = stops
+        stops = stopsInFlight
+        stopsInFlight = []
+        for stop in pending { noteStop(stop) }
     }
 
     /// Takes a state the daemon sent (a fetch). Returns whether the configuration or locks changed.
