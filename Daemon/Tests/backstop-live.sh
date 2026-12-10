@@ -121,7 +121,7 @@ took=$(closed_within 30) || fail "Calculator still runs $((($(now_ms) - t0) / 10
 after=$((($(now_ms) - t0) / 1000))
 echo "allowance: Calculator closed ${after} s after the daemon started (silence limit 60 s)"
 ((after >= 59)) || fail "Calculator was closed after ${after} s, before the agent counted as silent"
-logged "no usage reports from the agent for 60 s" allowance || fail "the daemon did not log the silence"
+logged "the agent is silent for 60 s" allowance || fail "the daemon did not log the silence"
 logged "closing Calculator \(pid [0-9]+, .*\): blocked by Calculator allowance" allowance || fail "the daemon did not log closing Calculator"
 ctl status | grep -q "Calculator allowance: blocking, allowance used up" || fail "status: $(ctl status)"
 pkill -x Calculator 2>/dev/null || true

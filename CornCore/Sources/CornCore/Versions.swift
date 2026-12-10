@@ -38,7 +38,7 @@ public struct UpdateSkew: Equatable, Sendable {
     /// One process behind the app.
     public struct Lag: Equatable, Sendable {
         public var part: String
-        /// `nil` for a daemon too old to report its version.
+        /// `nil` for a daemon too old to report its version, or an agent too old to send one.
         public var from: ComponentVersion?
         public var to: ComponentVersion
 
@@ -56,15 +56,18 @@ public struct UpdateSkew: Equatable, Sendable {
 
     /// The skew between the app's `app` version and what `status` reports; `nil` when nothing is behind (or the
     /// app doesn't know its own version). A daemon that reports no version predates versions, so it is behind;
-    /// an agent that reports none is unknown and not called behind.
+    /// so is an agent that reported without one (`agentReported`), while an agent that hasn't reported yet is
+    /// unknown and not called behind.
     public init?(app: ComponentVersion?, status: StatusReport) {
         guard let app else { return nil }
         var lags: [Lag] = []
         if status.daemonVersion.map({ $0.isOlder(than: app) }) ?? true {
             lags.append(Lag(part: "daemon", from: status.daemonVersion, to: app))
         }
-        if let agent = status.agentVersion, agent.isOlder(than: app) {
-            lags.append(Lag(part: "agent", from: agent, to: app))
+        if let agent = status.agentVersion {
+            if agent.isOlder(than: app) { lags.append(Lag(part: "agent", from: agent, to: app)) }
+        } else if status.agentReported == true {
+            lags.append(Lag(part: "agent", from: nil, to: app))
         }
         guard !lags.isEmpty else { return nil }
         self.lags = lags

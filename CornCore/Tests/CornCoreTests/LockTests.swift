@@ -15,7 +15,7 @@ struct SeededRNG: RandomNumberGenerator {
 }
 
 @Suite struct LockTests {
-    let engine = LockEngine(clock: warsaw, unlockedDuration: 15 * 60)
+    let engine = LockEngine(clock: warsaw)
 
     @Test func noLockIsNeverLocked() {
         #expect(!engine.isLocked(Block(name: "x"), state: LockState(), at: .now))
@@ -34,9 +34,84 @@ struct SeededRNG: RandomNumberGenerator {
         #expect(!engine.tick(b, state: &s, at: t0.addingTimeInterval(3599)))
         #expect(engine.tick(b, state: &s, at: t0.addingTimeInterval(3600)))
         #expect(!engine.isLocked(b, state: s, at: t0.addingTimeInterval(3601)))
-        // Relocks after the unlocked period.
-        engine.tick(b, state: &s, at: t0.addingTimeInterval(3600 + 15 * 60))
-        #expect(engine.isLocked(b, state: s, at: t0.addingTimeInterval(3600 + 15 * 60)))
+        // The unlock has no end (D181): a week later it still holds, until the block is locked again.
+        let week = t0.addingTimeInterval(3600 + 7 * 24 * 3600)
+        #expect(!engine.tick(b, state: &s, at: week))
+        #expect(s == LockState(unlocked: true))
+        #expect(!engine.isLocked(b, state: s, at: week))
+        engine.lockAgain(&s)
+        #expect(engine.isLocked(b, state: s, at: week))
+        // The configured delay holds again: a new request waits the full hour from now.
+        #expect(try engine.requestUnlock(b, state: &s, at: week) == .wait(until: week.addingTimeInterval(3600)))
+    }
+
+    @Test func everyUnlockHasNoEnd() throws {
+        let year = 365 * 24 * 3600.0 + 3 * 3600  // at 21:00, outside the lock window
+        let t = local(2026, 12, 1, 18, 0)
+        var none = LockState()
+        let windowed = Block(name: "w", lockWindow: LockWindow(kind: .unlockableOnlyDuring, startMinute: 17 * 60, endMinute: 19 * 60))
+        #expect(try engine.requestUnlock(windowed, state: &none, at: t) == .none)
+        var text = LockState()
+        var rng = SeededRNG(state: 5)
+        let typed = Block(name: "t", lock: .randomText(length: 4, kind: .characters, hidden: false, clearOnError: false))
+        guard case let .typeText(challenge, _, _) = try engine.requestUnlock(typed, state: &text, at: t, rng: &rng) else {
+            Issue.record("expected text challenge"); return
+        }
+        try engine.submit(challenge, for: typed, state: &text, at: t)
+        for (block, var s) in [(windowed, none), (typed, text)] as [(Block, LockState)] {
+            #expect(s == LockState(unlocked: true))
+            engine.tick(block, state: &s, at: t.addingTimeInterval(year))
+            // Even once the lock window closes again, the unlock holds.
+            #expect(!engine.isLocked(block, state: s, at: t.addingTimeInterval(year)), Comment(rawValue: block.name))
+        }
+    }
+
+    @Test func lockingAgainRestoresTheConfiguredLock() throws {
+        let b = Block(name: "x", lock: .randomText(length: 6, kind: .words, hidden: true, clearOnError: true))
+        let t = local(2026, 12, 1, 18, 0)
+        var s = LockState()
+        var rng = SeededRNG(state: 9)
+        guard case let .typeText(first, _, _) = try engine.requestUnlock(b, state: &s, at: t, rng: &rng) else {
+            Issue.record("expected text challenge"); return
+        }
+        try engine.submit(first, for: b, state: &s, at: t)
+        engine.lockAgain(&s)
+        #expect(s == LockState())
+        #expect(engine.isLocked(b, state: s, at: t))
+        // Same kind and settings, a new text.
+        guard case let .typeText(second, hidden, clear) = try engine.requestUnlock(b, state: &s, at: t, rng: &rng) else {
+            Issue.record("expected text challenge"); return
+        }
+        #expect(second.split(separator: " ").count == 6 && hidden && clear && second != first)
+        // Locking again also cancels a pending challenge.
+        engine.lockAgain(&s)
+        #expect(throws: UnlockError.noChallenge) { try engine.submit(second, for: b, state: &s, at: t) }
+    }
+
+    /// State saved by an older daemon: a window still running becomes an unlock with no end, one that is over
+    /// (by date or by observed time) leaves the block locked.
+    @Test func anOldUnlockWindowIsMigrated() throws {
+        let b = Block(name: "x", lock: .delay(minutes: 60))
+        let t = local(2026, 12, 1, 18, 0)
+        let old = try JSONDecoder().decode(LockState.self, from: Data(#"{"unlockedUntil": \#(t.addingTimeInterval(60).timeIntervalSinceReferenceDate)}"#.utf8))
+        #expect(old == LockState(unlockedUntil: t.addingTimeInterval(60)))
+        #expect(!engine.isLocked(b, state: old, at: t))
+        var running = old
+        engine.tick(b, state: &running, at: t)
+        #expect(running == LockState(unlocked: true))
+        #expect(!engine.isLocked(b, state: running, at: t.addingTimeInterval(3600)))
+
+        var over = LockState(unlockedUntil: t.addingTimeInterval(-60))
+        #expect(engine.isLocked(b, state: over, at: t))
+        engine.tick(b, state: &over, at: t)
+        #expect(over == LockState())
+
+        var observed = engine
+        observed.observed = 1000
+        var observedOver = LockState(unlockedUntil: t.addingTimeInterval(60), unlockedUntilObserved: 999)
+        #expect(observed.isLocked(b, state: observedOver, at: t))
+        observed.tick(b, state: &observedOver, at: t)
+        #expect(observedOver == LockState())
     }
 
     @Test func randomTextLock() throws {
@@ -132,7 +207,6 @@ struct SeededRNG: RandomNumberGenerator {
         var n = old
         n.web = []
         let t = local(2026, 12, 1, 12, 0)
-        let s = LockState(unlockedUntil: t.addingTimeInterval(60))
-        #expect(engine.authorize(from: old, to: n, state: s, at: t) == .allowed)
+        #expect(engine.authorize(from: old, to: n, state: LockState(unlocked: true), at: t) == .allowed)
     }
 }

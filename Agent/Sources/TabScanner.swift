@@ -45,6 +45,14 @@ final class BrowserSession: @unchecked Sendable {
         queue = DispatchQueue(label: "pl.mateusz.corncontrol.agent.browser.\(pid)")
     }
 
+    /// Reads the Automation consent to this process without prompting, and calls `done` on the main actor.
+    func checkConsent(done: @escaping @MainActor @Sendable (AutomationConsent) -> Void) {
+        queue.async { [pid] in
+            let consent = AutomationConsent.of(pid: pid)
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(consent) } }
+        }
+    }
+
     /// Reads the front tab (or all tabs), sends blocked ones to the first block page that takes,
     /// and calls `done` on the main actor.
     /// `now` stamps the stops (the daemon's time).

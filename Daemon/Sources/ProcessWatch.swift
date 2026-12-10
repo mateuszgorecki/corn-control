@@ -16,17 +16,38 @@ enum ProcessList {
         var pids = [pid_t](repeating: 0, count: Int(capacity) + 64)
         let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
         guard count > 0 else { return [] }
-        return pids.prefix(Int(count)).compactMap(entry)
+        return pids.prefix(Int(count)).compactMap { entry($0) }
     }
 
-    /// One process as it is now, `nil` when it is gone or can't be read.
-    static func entry(_ pid: pid_t) -> ProcessEntry? {
+    /// Every process whose executable was deleted while it runs (an updater moved a new bundle over its own and
+    /// deleted the old one), listed with `StaleAgents.unlinkedPath` of its process name.
+    static func unlinked() -> [ProcessEntry] {
+        let capacity = proc_listallpids(nil, 0)
+        guard capacity > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(capacity) + 64)
+        let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+        guard count > 0 else { return [] }
+        return pids.prefix(Int(count)).compactMap { entry($0, unlinked: true) }.filter { !$0.path.hasPrefix("/") }
+    }
+
+    /// One process as it is now, `nil` when it is gone or can't be read. With `unlinked`, a process whose
+    /// executable was deleted is listed with `StaleAgents.unlinkedPath` of its process name.
+    static func entry(_ pid: pid_t, unlinked: Bool = false) -> ProcessEntry? {
         guard pid > 0 else { return nil }
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
         var path = [CChar](repeating: 0, count: pathSize)
-        guard proc_pidpath(pid, &path, UInt32(pathSize)) > 0 else { return nil }
+        let read: String
+        if proc_pidpath(pid, &path, UInt32(pathSize)) > 0 {
+            read = String(cString: path)
+        } else if unlinked, errno == ENOENT {
+            let name = withUnsafeBytes(of: info.pbi_name) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            guard !name.isEmpty else { return nil }
+            read = StaleAgents.unlinkedPath(name: name)
+        } else {
+            return nil
+        }
         // Read again after the path: an `exec` in between changes neither, but a pid reused in between does.
         var again = proc_bsdinfo()
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &again, size) == size,
@@ -34,7 +55,7 @@ enum ProcessList {
         else { return nil }
         return ProcessEntry(pid: pid, uid: info.pbi_ruid, euid: info.pbi_uid,
                             started: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
-                            path: String(cString: path))
+                            path: read)
     }
 }
 
@@ -76,11 +97,18 @@ final class ProcessWatch: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var bundleIDs = BundleIDReader()
     private var engines = BrowserEngineReader()
+    /// Ends our agent while it runs from a file an update replaced (production only: see `StaleAgents`).
+    private var staleAgents: StaleAgents?
+    /// How long the agent has gone without a report.
+    private let agentQuietFor: () -> TimeInterval
 
     /// `inputs` gives the policy and the browsers to close at each pass.
     init(queue: DispatchQueue, backstop: ProcessBackstop, interval: TimeInterval = 2, now: @escaping () -> Date,
-         stopped: @escaping (StopEvent) -> Void = { _ in },
+         stopped: @escaping (StopEvent) -> Void = { _ in }, staleAgents: StaleAgents? = nil,
+         agentQuietFor: @escaping () -> TimeInterval = { 0 },
          inputs: @escaping () -> (policy: EffectivePolicy, browsers: BrowserBackstop?)) {
+        self.staleAgents = staleAgents
+        self.agentQuietFor = agentQuietFor
         self.queue = queue
         self.stopped = stopped
         self.now = now
@@ -101,7 +129,9 @@ final class ProcessWatch: @unchecked Sendable {
     private func check() {
         let (policy, browsers) = inputs()
         // Nothing to list while no blocking block has app rules and browsers are left alone.
-        let processes = ProcessBackstop.needsProcesses(policy: policy, browsers: browsers) ? ProcessList.all() : []
+        var processes = ProcessBackstop.needsProcesses(policy: policy, browsers: browsers) ? ProcessList.all() : []
+        // Before the browsers: an agent ended here is started again by launchd and reports within seconds.
+        endStaleAgents(&processes)
         let actions = backstop.step(processes: processes, policy: policy, browsers: browsers,
                                     bundleID: { bundleIDs.bundleID(of: $0) }, engine: { engines.engine(of: $0) }, at: now())
         for action in actions {
@@ -121,6 +151,32 @@ final class ProcessWatch: @unchecked Sendable {
                 }
             case let .kill(p, block):
                 send(SIGKILL, to: p.pid, "force-killing \(Self.name(p.path)) (pid \(p.pid)): still running, blocked by \(block)")
+            }
+        }
+    }
+
+    /// Ends the agent while it runs from a file an update replaced and can't reach the daemon. `processes` is
+    /// listed here when the pass didn't list them. On `queue`.
+    private func endStaleAgents(_ processes: inout [ProcessEntry]) {
+        guard var stale = staleAgents else { return }
+        let quiet = agentQuietFor()
+        var candidates: [ProcessEntry] = []
+        if quiet >= StaleAgents.quiet {
+            if processes.isEmpty { processes = ProcessList.all() }
+            candidates = processes + ProcessList.unlinked()
+        }
+        let actions = stale.step(processes: candidates, quietFor: quiet, at: now(),
+                                 codeChanged: { RunningCode.changedOnDisk(pid: $0.pid) })
+        staleAgents = stale
+        for action in actions {
+            let p = action.process
+            guard ProcessList.entry(p.pid, unlinked: true)?.generation == p.generation else { continue }
+            switch action {
+            case .terminate:
+                send(SIGTERM, to: p.pid, "the agent (pid \(p.pid)) runs from a file an update replaced, so the daemon "
+                    + "refuses its reports: ending it so launchd starts the new one")
+            case .kill:
+                send(SIGKILL, to: p.pid, "force-killing the agent (pid \(p.pid)) that runs from a replaced file")
             }
         }
     }

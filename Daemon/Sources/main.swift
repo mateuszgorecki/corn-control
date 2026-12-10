@@ -59,8 +59,15 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
     resolver.start()
     let check = NetworkTimeCheck(queue: service.queue, time: time) { back in service.timeConfirmed(back: back) }
     if networkTime { check.start() }
+    // Only where the daemon checks its clients' code signature can an agent be locked out by an update.
+    var staleAgents: StaleAgents?
+    if case .requirement = clients, let daemon = Bundle.main.executablePath {
+        let agent = StaleAgents.agentPath(daemon: daemon)
+        staleAgents = StaleAgents(paths: [agent, URL(fileURLWithPath: agent).resolvingSymlinksInPath().path])
+    }
     let watch = ProcessWatch(queue: service.queue, backstop: .current(onlyUID: onlyUID), now: time.now,
-                             stopped: { service.recordStop($0) }) {
+                             stopped: { service.recordStop($0) }, staleAgents: staleAgents,
+                             agentQuietFor: { service.agentQuietFor() }) {
         service.backstopInputs()
     }
     // The heartbeat tells the next start how long the daemon was not running.

@@ -6,7 +6,7 @@ import Testing
 /// it, what was in force at shutdown stays in force (`RebootHold`).
 @Suite struct RebootHoldTests {
     let t0 = local(2026, 12, 1, 16, 0)  // Tuesday
-    let engine = LockEngine(clock: warsaw, unlockedDuration: 15 * 60)
+    let engine = LockEngine(clock: warsaw)
 
     /// Tuesday 9:00–17:00.
     let work = Block(name: "Work", mode: .scheduled, web: ["video.example"],

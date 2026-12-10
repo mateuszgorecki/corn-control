@@ -25,6 +25,11 @@ final class Agent {
         var front = FrontTabRecord()
         /// The kind of answer tier 1's URL getter last gave, logged when it changes.
         var frontAnswer: String?
+        /// The Automation consent to this process when last checked; `nil` before the check that precedes
+        /// the first tier-1 event.
+        var consent: AutomationConsent?
+        /// The key its Automation prompt counts under (once per agent run).
+        var consentKey: String { bundleID ?? name }
     }
 
     private let feed: PolicyFeed
@@ -59,6 +64,10 @@ final class Agent {
     private var permission: UNAuthorizationStatus?
     private var nextPermissionCheck = Date.distantPast
     private let permissionInterval: TimeInterval = 5
+    /// Which browsers' Automation prompt this run caused (each prompts once).
+    private var automation = AutomationRequests()
+    /// When browsers whose tier 1 failed have their Automation consent checked again (it may be allowed since).
+    private var nextConsentCheck = Date.distantPast
 
     /// Tier 1: front tab about once a second, every tab every `fullScanInterval` seconds.
     /// Tier 2: the focused window every `tier2Interval` seconds (no background tabs), so a blocked page
@@ -116,37 +125,25 @@ final class Agent {
         AgentLog.say("agent started, Accessibility \(trusted ? "allowed" : "not allowed"), block pages \(pages.map(\.base.absoluteString).joined(separator: ", "))")
     }
 
-    /// Whether a pending update exit was already logged as waiting for its usage report.
-    private var updateWaitLogged = false
-    /// A report for the update exit is on its way.
-    private var updateFlushing = false
+    /// Runs the update exit once an update replaced the executable (see `exitForUpdate`).
+    private lazy var updateExit = AgentUpdateExiter(
+        flush: { [feed] done in feed.flush(done) },
+        unreported: { [feed] in feed.hasUnreported() },
+        lockedOut: { RunningCode.ownChangedOnDisk() },
+        schedule: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated(work) } },
+        exit: { reason in
+            AgentLog.say(reason)
+            exit(0)
+        },
+        log: AgentLog.say)
 
     /// An update replaced the agent's executable: reports the counted use, then exits so launchd's KeepAlive
     /// starts the new binary. The report goes out on the feed's queue, so enforcement and metering go on
-    /// meanwhile; the agent exits only once a report was recorded and nothing counted since is unreported
-    /// (checked on the main queue, where the meter ticks, right before the exit). Otherwise it reports again,
-    /// or, when the daemon can't be reached, keeps enforcing and tries at the next check.
-    func exitForUpdate(attempt: Int = 1) {
-        guard !updateFlushing else { return }
-        updateFlushing = true
-        feed.flush { [weak self] recorded in
-            guard let self else { return }
-            updateFlushing = false
-            switch AgentUpdateExit.next(recorded: recorded, unreported: feed.hasUnreported(), attempt: attempt) {
-            case .exit:
-                AgentLog.say("a new agent is on disk: exiting so launchd starts it")
-                exit(0)
-            case .reportAgain:
-                // Use counted while the report was on its way: report that too.
-                exitForUpdate(attempt: attempt + 1)
-                return
-            case .wait:
-                break
-            }
-            if !updateWaitLogged { AgentLog.say("a new agent is on disk; staying until the use counted so far is reported") }
-            updateWaitLogged = true
-        }
-    }
+    /// meanwhile; the agent exits once a report was recorded and nothing counted since is unreported (checked on
+    /// the main queue, where the meter ticks, right before the exit), or at once when the daemon refuses this
+    /// process for good (its code no longer matches the file on disk). Otherwise it keeps enforcing and tries
+    /// again every few seconds on its own (`AgentUpdateExiter`).
+    func exitForUpdate() { updateExit.start() }
 
     private func tick() {
         let now = feed.now()
@@ -155,6 +152,7 @@ final class Agent {
         useNotBrowsers(policy)
         meter(policy, at: now)
         checkPermission(at: now)
+        recheckConsent(at: now)
         postNotices(policy)
         enforceProcesses(policy)
         scanTabs(policy, tier: .appleEvents)
@@ -308,6 +306,12 @@ final class Agent {
             switch tier {
             case .appleEvents:
                 guard let session = b.session else { continue }
+                if b.consent == nil {
+                    // Before the first event: macOS prompts for an event only while nobody asked yet.
+                    browsers[pid]?.scanning = true
+                    session.checkConsent { [weak self] consent in self?.consentChecked(pid: pid, consent) }
+                    continue
+                }
                 let all = now.timeIntervalSince(b.lastFullScan) >= fullScanInterval
                 browsers[pid]?.scanning = true
                 if all { browsers[pid]?.lastFullScan = now }
@@ -319,6 +323,56 @@ final class Agent {
             case .close:
                 continue
             }
+        }
+    }
+
+    /// The consent check before a browser's first tier-1 event: lets that event ask (once per browser), or
+    /// leaves tier 1 for this process when macOS wouldn't prompt.
+    private func consentChecked(pid: pid_t, _ consent: AutomationConsent) {
+        guard var b = browsers[pid] else { return }
+        b.scanning = false
+        b.consent = consent
+        let before = b.tiers.active(accessibilityTrusted: trusted)
+        switch automation.firstContact(b.consentKey, consent: consent) {
+        case .send:
+            let asking = consent == .notAsked ? ", asking now (the prompt names \(AutomationSettings.entryName))" : ""
+            AgentLog.say("\(b.name) Automation: \(consent.label)\(asking)")
+        case let .skip(why):
+            AgentLog.say("\(b.name) Automation: \(consent.label), tier 1 not tried (\(why); "
+                + "System Settings → Privacy & Security → Automation → \(AutomationSettings.entryName))")
+            b.tiers.record(.denied, for: .appleEvents)
+        }
+        logTier(&b)
+        browsers[pid] = b
+        if b.tiers.active(accessibilityTrusted: trusted) != before { enforceProcesses() }
+    }
+
+    /// Every `permissionInterval` seconds, checks the Automation consent of browsers whose tier 1 failed after
+    /// a consent check; one allowed since gets tier 1 again (as if the browser had just started).
+    private func recheckConsent(at now: Date) {
+        guard now >= nextConsentCheck else { return }
+        nextConsentCheck = now.addingTimeInterval(permissionInterval)
+        for (pid, b) in browsers where !b.scanning && b.consent != nil && b.tiers.appleEvents.state.isUnavailable {
+            guard let session = b.session else { continue }
+            browsers[pid]?.scanning = true
+            session.checkConsent { [weak self] consent in self?.consentRechecked(pid: pid, consent) }
+        }
+    }
+
+    private func consentRechecked(pid: pid_t, _ consent: AutomationConsent) {
+        guard var b = browsers[pid] else { return }
+        b.scanning = false
+        let retry = AutomationRequests.retry(last: b.consent, now: consent)
+        if consent != b.consent { AgentLog.say("\(b.name) Automation: \(consent.label) now") }
+        b.consent = consent
+        if retry {
+            let before = b.tiers.active(accessibilityTrusted: trusted)
+            b.tiers.retryAppleEvents()
+            logTier(&b)
+            browsers[pid] = b
+            if b.tiers.active(accessibilityTrusted: trusted) != before { enforceProcesses() }
+        } else {
+            browsers[pid] = b
         }
     }
 

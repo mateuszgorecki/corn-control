@@ -10,6 +10,8 @@ public enum DaemonRequest: Codable, Hashable, Sendable {
     case setEnabled(block: String, enabled: Bool)
     /// Starts an unlock, or answers a random-text challenge when `text` is given.
     case unlock(block: String, text: String?)
+    /// Locks a block again: ends its unlock or cancels a pending one (always allowed, it tightens).
+    case lock(block: String)
     /// Replaces the whole configuration; every changed or removed block goes through the lock rules.
     case importConfiguration(Configuration)
     /// Creates a block, or replaces the block with the same ID through the lock rules.
@@ -25,6 +27,8 @@ public enum DaemonRequest: Codable, Hashable, Sendable {
     /// Switches a filter on (always allowed) or off (needs an unlock if it is locked).
     case setFilterEnabled(filter: String, enabled: Bool)
     case unlockFilter(filter: String, text: String?)
+    /// Locks a filter again, like `lock` for a block.
+    case lockFilter(filter: String)
     /// Fetches the lists of every filter that is on now, instead of at their next refresh.
     case refreshFilters
     /// Takes over from `corn-control-macos.sh` (`ScriptMigration`); `status` follows its progress.
@@ -85,6 +89,9 @@ public struct StatusReport: Codable, Hashable, Sendable {
     public var daemonVersion: ComponentVersion?
     /// The version the agent sent with its last usage report; `nil` while none did.
     public var agentVersion: ComponentVersion?
+    /// Whether an agent reported to this daemon since it started (with a version or without one, as an agent
+    /// from before versions does); `nil` from a daemon that doesn't say.
+    public var agentReported: Bool?
     /// Why the daemon stays though a new executable is on disk; `nil` when it isn't waiting for that.
     public var updateWait: String?
 
@@ -92,7 +99,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
                 resolver: ResolverStatus? = nil, clock: ClockTamper? = nil, agentSilentSince: Date? = nil,
                 browsersClosed: Bool = false, outages: [DaemonOutage] = [], uninstall: UninstallStatus? = nil,
                 commandLink: CommandLink.State? = nil, daemonVersion: ComponentVersion? = nil,
-                agentVersion: ComponentVersion? = nil, updateWait: String? = nil) {
+                agentVersion: ComponentVersion? = nil, agentReported: Bool? = nil, updateWait: String? = nil) {
         self.at = at
         self.blocks = blocks
         self.usageReportsMissing = usageReportsMissing
@@ -106,12 +113,13 @@ public struct StatusReport: Codable, Hashable, Sendable {
         self.commandLink = commandLink
         self.daemonVersion = daemonVersion
         self.agentVersion = agentVersion
+        self.agentReported = agentReported
         self.updateWait = updateWait
     }
 
     enum CodingKeys: String, CodingKey {
         case at, blocks, usageReportsMissing, filters, resolver, clock, agentSilentSince, browsersClosed, outages, uninstall,
-             commandLink, daemonVersion, agentVersion, updateWait
+             commandLink, daemonVersion, agentVersion, agentReported, updateWait
     }
 
     /// A daemon that doesn't report the agent's silence or outages sends none.
@@ -130,6 +138,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
         commandLink = try c.decodeIfPresent(CommandLink.State.self, forKey: .commandLink)
         daemonVersion = try c.decodeIfPresent(ComponentVersion.self, forKey: .daemonVersion)
         agentVersion = try c.decodeIfPresent(ComponentVersion.self, forKey: .agentVersion)
+        agentReported = try c.decodeIfPresent(Bool.self, forKey: .agentReported)
         updateWait = try c.decodeIfPresent(String.self, forKey: .updateWait)
     }
 
@@ -166,8 +175,11 @@ public struct BlockStatus: Codable, Hashable, Sendable {
         /// No lock and no lock window.
         case none
         case locked
-        /// Loosening is allowed; `until` is `nil` when a lock window alone allows it right now.
-        case unlocked(until: Date?)
+        /// Loosening is allowed. `untilLockedAgain` is true for an unlock with no end, which lasts until the
+        /// block is locked again (`until` is then `nil`, so an older app shows it without a time); otherwise
+        /// `until` is the end of an older daemon's unlock window, or `nil` when a lock window alone allows
+        /// loosening right now.
+        case unlocked(until: Date?, untilLockedAgain: Bool? = nil)
         /// A delay unlock is counting down.
         case waiting(until: Date)
         /// A random-text challenge is waiting for an answer.
