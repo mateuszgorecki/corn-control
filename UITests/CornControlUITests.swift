@@ -34,11 +34,11 @@ final class CornControlUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Calculator.app (com.apple.calculator)"].waitForExistence(timeout: 5))
         reveal(app.textFields["editor.name"])
         shot("editor", of: app.sheets.firstMatch)
-        press(app.radioGroups["schedule.mode"].radioButtons["On a schedule"])
+        press(app.buttons["schedule.mode.On a schedule"])
         press(app.buttons["schedule.addSegment"])  // today
         replace(app.textFields["segment.0.from"], with: "00:00")
         replace(app.textFields["segment.0.to"], with: "24:00")
-        press(app.radioGroups["lock.kind"].radioButtons["Delay"])
+        press(app.buttons["lock.kind.Delay"])
         replace(app.textFields["lock.delay"], with: "1")
         shot("editor-schedule-lock", of: app.sheets.firstMatch)
         press(app.buttons["editor.save"])
@@ -67,6 +67,15 @@ final class CornControlUITests: XCTestCase {
             assertDisabled(app.buttons[id])
         }
         assertDisabled(element("editor.enabled"))
+        // Moving the segment to another day isn't offered: the day menu holds only its own day.
+        let day = app.popUpButtons["segment.0.day"]
+        press(day)
+        let today = day.value as? String ?? ""
+        XCTAssertTrue(day.menuItems[today].waitForExistence(timeout: 5))
+        for other in ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] where other != today {
+            XCTAssertFalse(day.menuItems[other].exists, other)
+        }
+        app.typeKey(.escape, modifierFlags: [])
         reveal(app.staticTexts["exceptions.locked"])
         reveal(app.buttons["exceptions.remove.social.example/help"])
         XCTAssertTrue(app.buttons["exceptions.remove.social.example/help"].isEnabled)
@@ -77,7 +86,19 @@ final class CornControlUITests: XCTestCase {
         XCTAssertEqual(loosens.value as? String, "This loosens a locked block")
         XCTAssertTrue(app.buttons["schedule.unlock"].exists)
         XCTAssertFalse(save.isEnabled)
+        // The flagged section offers no further loosening: the segment still can't be removed.
+        assertDisabled(app.buttons["segment.0.remove"])
         shot("editor-locked", of: app.sheets.firstMatch)
+        // An empty end time breaks the draft but unlocks nothing elsewhere.
+        replace(app.textFields["segment.0.to"], with: "")
+        app.textFields["segment.0.to"].typeKey(.delete, modifierFlags: [])
+        XCTAssertTrue(wait { !save.isEnabled })
+        assertDisabled(app.buttons["sites.remove.video.example"])
+        assertDisabled(element("editor.enabled"))
+        // Weaker lock kinds are greyed out, not only refused (a delay lock takes neither None nor Random text).
+        for kind in ["None", "Random text"] { assertDisabled(app.buttons["lock.kind.\(kind)"]) }
+        XCTAssertTrue(app.buttons["lock.kind.Delay"].isEnabled)
+        XCTAssertTrue(app.buttons["schedule.mode.Always"].isEnabled, "always on is stricter")
         replace(app.textFields["segment.0.to"], with: "24:00")
         XCTAssertTrue(wait { !loosens.exists })
         XCTAssertTrue(save.isEnabled)
@@ -125,7 +146,7 @@ final class CornControlUITests: XCTestCase {
         type("Typing", into: app.textFields["editor.name"])
         type("typing.example", into: app.textViews["sites.input"])
         press(app.buttons["sites.add"])
-        press(app.radioGroups["lock.kind"].radioButtons["Random text"])
+        press(app.buttons["lock.kind.Random text"])
         replace(app.textFields["lock.length"], with: "8")
         press(app.buttons["editor.save"])
         XCTAssertTrue(app.buttons["block.unlock.Typing"].waitForExistence(timeout: 5))
@@ -204,13 +225,13 @@ final class CornControlUITests: XCTestCase {
         XCTAssertTrue(app.buttons["sites.remove.*item=42*"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["sites.problem"].exists)
         // Friday 18:00 to Monday 00:00.
-        press(app.radioGroups["schedule.mode"].radioButtons["On a schedule"])
+        press(app.buttons["schedule.mode.On a schedule"])
         press(app.buttons["schedule.addSegment"])
         pick("Friday", in: app.popUpButtons["segment.0.day"])
         replace(app.textFields["segment.0.from"], with: "18:00")
         pick("Monday", in: app.popUpButtons["segment.0.endDay"])
         replace(app.textFields["segment.0.to"], with: "00:00")
-        press(app.radioGroups["lock.kind"].radioButtons["Random text"])
+        press(app.buttons["lock.kind.Random text"])
         replace(app.textFields["lock.length"], with: "500")
         pick("words", in: app.popUpButtons["lock.textKind"])
         press(app.descendants(matching: .any).matching(identifier: "lock.hidden").firstMatch)  // checkbox or switch
@@ -322,7 +343,7 @@ final class CornControlUITests: XCTestCase {
         press(app.buttons["filter.edit.Protection"])
         reveal(app.staticTexts["editor.alwaysLocked"])
         XCTAssertFalse(app.buttons["editor.delete"].exists)
-        XCTAssertFalse(app.radioGroups["lock.kind"].exists)
+        XCTAssertFalse(app.buttons["lock.kind.None"].exists)
         press(app.buttons["editor.cancel"])
         XCTAssertTrue(wait { !self.app.buttons["editor.cancel"].exists })
         // Its list (on since the start) shows the fixture's entry count and when it was fetched.

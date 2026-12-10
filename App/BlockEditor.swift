@@ -284,17 +284,14 @@ struct ScheduleEditor: View {
     /// Set while the block is locked: choices that would loosen it are disabled.
     var stricter: StricterOnly?
 
+    /// A pop-up menu can't grey out one item on macOS, so choices that aren't offered are left out.
     private func offers(_ change: (inout BlockDraft) -> Void) -> Bool { stricter?.offers(change) ?? true }
 
     var body: some View {
-        Picker("When", selection: $draft.mode) {
-            Text("Always").tag(BlockMode.continuous)
-                .disabled(!offers { $0.mode = .continuous })
-            Text("On a schedule").tag(BlockMode.scheduled)
-                .disabled(!offers { $0.mode = .scheduled })
-        }
-        .pickerStyle(.segmented)
-        .accessibilityIdentifier("schedule.mode")
+        ChoiceRow(label: "When", selection: $draft.mode, key: "schedule.mode", choices: [
+            .init(title: "Always", value: .continuous, enabled: offers { $0.mode = .continuous }),
+            .init(title: "On a schedule", value: .scheduled, enabled: offers { $0.mode = .scheduled }),
+        ])
         if draft.mode == .continuous {
             BreakEditor(rule: $draft.continuousBreak, key: "continuous",
                         offers: { rule in offers { $0.continuousBreak = rule } })
@@ -304,8 +301,8 @@ struct ScheduleEditor: View {
                 VStack(alignment: .leading) {
                     HStack {
                         Picker("Day", selection: $segment.day) {
-                            ForEach(0..<7, id: \.self) { d in
-                                Text(Self.dayNames[d]).tag(d).disabled(!offers { $0.segments[i].day = d })
+                            ForEach((0..<7).filter { d in offers { $0.segments[i].day = d } }, id: \.self) { d in
+                                Text(Self.dayNames[d]).tag(d)
                             }
                         }
                         .labelsHidden()
@@ -317,9 +314,8 @@ struct ScheduleEditor: View {
                             .accessibilityIdentifier("segment.\(i).from")
                         Text("to").fixedSize()
                         Picker("End day", selection: $segment.endsAfterDays) {
-                            ForEach(0...7, id: \.self) { n in
+                            ForEach((0...7).filter { n in offers { $0.segments[i].endsAfterDays = n } }, id: \.self) { n in
                                 Text(Self.endDayName(start: segment.day, after: n)).tag(n)
-                                    .disabled(!offers { $0.segments[i].endsAfterDays = n })
                             }
                         }
                         .labelsHidden()
@@ -385,8 +381,8 @@ struct BreakEditor: View {
                     .accessibilityIdentifier("\(key).allowanceMinutes")
                 Text("min per")
                 Picker("Reset", selection: $rule.reset) {
-                    ForEach([AllowanceReset.segment, .day, .week], id: \.self) { reset in
-                        Text(reset.rawValue).tag(reset).disabled(!offers { $0.reset = reset })
+                    ForEach([AllowanceReset.segment, .day, .week].filter { r in offers { $0.reset = r } }, id: \.self) { reset in
+                        Text(reset.rawValue).tag(reset)
                     }
                 }
                 .labelsHidden()
@@ -409,13 +405,11 @@ struct LockEditor: View {
     }
 
     var body: some View {
-        Picker("Lock", selection: $lock.kind) {
-            Text("None").tag(LockDraft.Kind.none).disabled(!offers { $0.kind = .none })
-            Text("Random text").tag(LockDraft.Kind.randomText).disabled(!offers { $0.kind = .randomText })
-            Text("Delay").tag(LockDraft.Kind.delay).disabled(!offers { $0.kind = .delay })
-        }
-        .pickerStyle(.segmented)
-        .accessibilityIdentifier("lock.kind")
+        ChoiceRow(label: "Lock", selection: $lock.kind, key: "lock.kind", choices: [
+            .init(title: "None", value: .none, enabled: offers { $0.kind = .none }),
+            .init(title: "Random text", value: .randomText, enabled: offers { $0.kind = .randomText }),
+            .init(title: "Delay", value: .delay, enabled: offers { $0.kind = .delay }),
+        ])
         switch lock.kind {
         case .none:
             EmptyView()
@@ -426,8 +420,9 @@ struct LockEditor: View {
                     .frame(width: 60)
                     .accessibilityIdentifier("lock.length")
                 Picker("Length in", selection: $lock.textKind) {
-                    Text("characters").tag(TextKind.characters).disabled(!offers { $0.textKind = .characters })
-                    Text("words").tag(TextKind.words).disabled(!offers { $0.textKind = .words })
+                    ForEach([TextKind.characters, .words].filter { k in offers { $0.textKind = k } }, id: \.self) { kind in
+                        Text(kind == .characters ? "characters" : "words").tag(kind)
+                    }
                 }
                 .labelsHidden()
                 .fixedSize()
@@ -454,10 +449,10 @@ struct LockEditor: View {
             .accessibilityIdentifier("lock.window")
         if lock.hasLockWindow {
             Picker("Unlocking is", selection: $lock.window.kind) {
-                Text("impossible during").tag(LockWindow.Kind.lockedDuring)
-                    .disabled(!offers { $0.window.kind = .lockedDuring })
-                Text("only possible during").tag(LockWindow.Kind.unlockableOnlyDuring)
-                    .disabled(!offers { $0.window.kind = .unlockableOnlyDuring })
+                ForEach([LockWindow.Kind.lockedDuring, .unlockableOnlyDuring].filter { k in offers { $0.window.kind = k } },
+                        id: \.self) { kind in
+                    Text(kind == .lockedDuring ? "impossible during" : "only possible during").tag(kind)
+                }
             }
             HStack {
                 TextField("From", text: $lock.window.from).labelsHidden().frame(width: 70).accessibilityIdentifier("lock.window.from")
@@ -472,6 +467,42 @@ struct LockEditor: View {
                     ))
                     .toggleStyle(.button)
                     .disabled(!offers { if !$0.window.days.insert(d).inserted { $0.window.days.remove(d) } })
+                }
+            }
+        }
+    }
+}
+
+/// One of a few choices as a row of buttons, the chosen one highlighted. Unlike a segmented or radio
+/// picker on macOS, a single disabled choice greys out. Each button is `<key>.<title>`.
+struct ChoiceRow<Value: Hashable>: View {
+    struct Choice {
+        var title: String
+        var value: Value
+        var enabled = true
+    }
+
+    let label: String
+    @Binding var selection: Value
+    let key: String
+    let choices: [Choice]
+
+    var body: some View {
+        LabeledContent(label) {
+            HStack(spacing: 4) {
+                ForEach(choices.indices, id: \.self) { i in
+                    let choice = choices[i]
+                    let chosen = choice.value == selection
+                    Group {
+                        if chosen {
+                            Button(choice.title) {}.buttonStyle(.borderedProminent)
+                        } else {
+                            Button(choice.title) { selection = choice.value }.buttonStyle(.bordered)
+                        }
+                    }
+                    .disabled(!choice.enabled && !chosen)
+                    .accessibilityAddTraits(chosen ? .isSelected : [])
+                    .accessibilityIdentifier("\(key).\(choice.title)")
                 }
             }
         }

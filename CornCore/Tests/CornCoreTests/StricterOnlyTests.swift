@@ -62,13 +62,48 @@ import Testing
         #expect(editor { $0.segments[0].breakRule.minutes = "20" }.loosened == [.schedule])
         #expect(editor { $0.segments[0].breakRule.minutes = "5" }.loosened.isEmpty)
 
-        // While the schedule loosens, other parts stay guarded; a half-typed time is judged once it reads.
+    }
+
+    @Test func aLooseningSectionOffersOnlyStepsBack() {
+        // A shortened segment: removing it, moving it or a later-starting allowance period stay disabled;
+        // a longer end (back towards the saved block) and other parts' stricter edits stay offered.
         let shortened = editor { $0.segments[0].to = "16:00" }
+        #expect(shortened.loosened == [.schedule])
+        #expect(shortened.loosens)
+        #expect(!shortened.offers { $0.segments.removeAll() })
+        #expect(!shortened.offers { $0.segments[0].day = 2 })
+        #expect(!shortened.offers { $0.segments[0].breakRule.reset = .segment })
+        #expect(shortened.offers { $0.segments[0].endsAfterDays = 1 })
+        #expect(shortened.offers { $0.segments[0].breakRule.allowance = false })
         #expect(!shortened.offers { $0.web = [] })
-        #expect(shortened.offers { $0.segments[0].to = "17:00" })
-        let typing = editor { $0.segments[0].to = "1" }
-        #expect(typing.loosened.isEmpty)
-        #expect(typing.offers { $0.segments[0].to = "17" })
+        #expect(shortened.offers { _ = $0.addRules("c.example") })
+
+        // A shortened delay: weaker kinds stay disabled; adding a "locked during" window is still stricter.
+        let shorterDelay = editor { $0.lock.delayMinutes = "1" }
+        #expect(shorterDelay.loosened == [.lock])
+        #expect(!shorterDelay.offers { $0.lock.kind = .none })
+        #expect(!shorterDelay.offers { $0.lock.kind = .randomText })
+        #expect(shorterDelay.offers { $0.lock.hasLockWindow = true; $0.lock.window.kind = .lockedDuring })
+    }
+
+    @Test func anInvalidFieldUnlocksNothing() {
+        // An empty end time: the draft doesn't build, yet every other part is judged as before.
+        let blank = editor { $0.segments[0].to = "" }
+        #expect(blank.draft.block == nil)
+        #expect(!blank.offers { $0.web.removeAll { $0 == "a.example" } })
+        #expect(!blank.offers { $0.apps = [] })
+        #expect(!blank.offers { $0.enabled = false })
+        #expect(!blank.offers { $0.lock.kind = .none })
+        #expect(!blank.offers { _ = $0.addRules("b.example/free", exceptions: true) })
+        #expect(blank.offers { _ = $0.addRules("c.example") })
+        #expect(blank.offers { $0.exceptions = [] })
+        #expect(blank.offers { $0.lock.delayMinutes = "30" })
+        // The broken section itself offers nothing until it reads.
+        #expect(!blank.offers { $0.segments.removeAll() })
+        #expect(!blank.offers { $0.segments[0].endsAfterDays = 1 })
+        #expect(blank.loosened.isEmpty)
+        #expect(editor { $0.segments[0].to = ""; $0.web = [] }.loosened == [.sites])
+        #expect(editor { $0.lock.delayMinutes = ""; $0.segments[0].to = "16:00" }.loosened == [.schedule])
     }
 
     @Test func lockOffersOnlyStrongerSettings() {
