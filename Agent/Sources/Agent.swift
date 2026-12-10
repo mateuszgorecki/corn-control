@@ -312,10 +312,10 @@ final class Agent {
                 browsers[pid]?.scanning = true
                 if all { browsers[pid]?.lastFullScan = now }
                 session.scan(allTabs: all, firstContact: b.tiers.appleEvents.firstContact, policy: policy, pages: pages,
-                             firstPage: b.firstPage, done: done)
+                             firstPage: b.firstPage, now: { [feed] in feed.now() }, done: done)
             case .accessibility:
                 browsers[pid]?.scanning = true
-                b.ax.scan(policy: policy, pages: pages, firstPage: b.firstPage, done: done)
+                b.ax.scan(policy: policy, pages: pages, firstPage: b.firstPage, now: { [feed] in feed.now() }, done: done)
             case .close:
                 continue
             }
@@ -332,30 +332,20 @@ final class Agent {
         }
         let before = b.tiers.active(accessibilityTrusted: trusted)
         if let outcome = result.outcome { b.tiers.record(outcome, for: tier) }
-        if let page = result.acceptedPage, page != b.firstPage {
+        if let page = result.sweep.acceptedPage, page != b.firstPage {
             AgentLog.say("\(b.name) refused \(pages[b.firstPage].base.scheme ?? "") block page, using \(pages[page].base.absoluteString)")
             b.firstPage = page
         }
         if result.outcome == .timedOut { AgentLog.say("\(b.name) didn't answer on \(tier): \(result.detail ?? "")") }
-        for (from, to) in result.redirected { AgentLog.say("redirected \(b.name) via \(tier): \(from) -> \(to)") }
-        for url in result.closed { AgentLog.say("closed a tab of \(b.name) via \(tier): \(url) (no block page took)") }
-        noteSiteStops(result.redirected.map(\.0) + result.closed)
+        for (from, to) in result.sweep.redirected { AgentLog.say("redirected \(b.name) via \(tier): \(from) -> \(to)") }
+        for url in result.sweep.closed { AgentLog.say("closed a tab of \(b.name) via \(tier): \(url) (no block page took)") }
+        // Stamped with the block that enforced them and when, even if the scan failed after them.
+        for stop in result.sweep.stops { feed.noteStop(stop) }
         let after = b.tiers.active(accessibilityTrusted: trusted)
         if after != before, let detail = result.detail { AgentLog.say("\(b.name) \(tier) failed: \(detail)") }
         logTier(&b)
         browsers[pid] = b
         if after != before { enforceProcesses() }
-    }
-
-    /// Notes a stop per blocked URL a tab left, for the daemon's statistics (only the domain goes on).
-    private func noteSiteStops(_ urls: [String]) {
-        guard !urls.isEmpty else { return }
-        let now = feed.now()
-        guard let policy = feed.policy(at: now) else { return }
-        for url in urls {
-            guard let block = policy.blockingBlock(for: url), let stop = StopEvent.site(url, block: block.id, at: now) else { continue }
-            feed.noteStop(stop)
-        }
     }
 
     // MARK: Notifications

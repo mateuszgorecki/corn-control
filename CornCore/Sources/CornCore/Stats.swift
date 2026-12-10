@@ -7,22 +7,29 @@ public struct StopEvent: Codable, Hashable, Sendable {
         case app
     }
 
+    /// Names this stop, so a report sent again (its reply was lost) counts it once; `nil` from an agent
+    /// that doesn't say.
+    public var id: UUID?
     public var at: Date
     public var block: UUID
     public var kind: Kind
     /// The domain for a site (never a full URL), the bundle ID (else the executable's name) for an app.
     public var target: String
+    /// An opaque name of the tab a site stop happened in, for the repeat window; never stored.
+    public var tab: String?
 
-    public init(at: Date, block: UUID, kind: Kind, target: String) {
+    public init(id: UUID? = UUID(), at: Date, block: UUID, kind: Kind, target: String, tab: String? = nil) {
+        self.id = id
         self.at = at
         self.block = block
         self.kind = kind
         self.target = target
+        self.tab = tab
     }
 
     /// A site stop for `url`, keeping only its host; `nil` for anything that is not `http(s)`.
-    public static func site(_ url: String, block: UUID, at: Date) -> StopEvent? {
-        NormalizedURL(url).map { StopEvent(at: at, block: block, kind: .site, target: $0.host) }
+    public static func site(_ url: String, block: UUID, at: Date, tab: String? = nil) -> StopEvent? {
+        NormalizedURL(url).map { StopEvent(at: at, block: block, kind: .site, target: $0.host, tab: tab) }
     }
 
     /// An app stop: the bundle ID, else the last path component of `path`.
@@ -42,9 +49,9 @@ public struct DayStats: Codable, Hashable, Sendable {
     public var allowanceSeconds: TimeInterval = 0
     /// Stops per hour of the day, 24 entries.
     public var hours = [Int](repeating: 0, count: 24)
-    /// Stops per domain; at most `BlockStats.maxTargets` names a day.
+    /// Stops per domain; at most `BlockStats.maxTargets` names a day (see `BlockStats.count`).
     public var sites: [String: Int] = [:]
-    /// Stops per app; at most `BlockStats.maxTargets` names a day.
+    /// Stops per app, kept like `sites`.
     public var apps: [String: Int] = [:]
 
     public init(day: String, block: UUID) {
@@ -54,42 +61,72 @@ public struct DayStats: Codable, Hashable, Sendable {
 }
 
 /// The daemon's statistics: daily aggregates per block and a capped ring of recent stops, kept
-/// `retentionDays` days. Repeated hits of the same block and target within `repeatWindow` count once.
+/// `retentionDays` days. Hits of the same block and target in the same tab (or of the same app) within
+/// `repeatWindow` of the attempt they repeat count once, and a stop whose ID was seen before never again.
 public struct BlockStats: Codable, Sendable, Equatable {
     public static let retentionDays = 90
     public static let recentLimit = 500
-    /// Hits of the same block, kind and target closer than this to the previous hit are one attempt.
+    /// A hit this close to the counted attempt of the same block, target and tab belongs to it. The window
+    /// is fixed: further hits don't extend it, so an attempt made again later counts again.
     public static let repeatWindow: TimeInterval = 10
-    /// Distinct domains (or apps) kept per block and day; stops past it count only in the totals.
-    public static let maxTargets = 100
+    /// Distinct domains (or apps) counted per block and day; past it a new name takes the place of the least
+    /// counted one (see `count`).
+    public static let maxTargets = 1000
+    /// Stop IDs remembered, so a report sent again counts nothing twice (more than the agent ever holds back).
+    public static let seenLimit = 4 * UsageAccount.maxPendingStops
 
     /// Oldest day first, then by block.
     public private(set) var days: [DayStats] = []
-    /// Oldest first, at most `recentLimit`.
+    /// Oldest first by time, at most `recentLimit`.
     public private(set) var recent: [StopEvent] = []
-    /// The last hit per block, kind and target (memory only), for the repeat window.
+    /// The IDs of the latest stops received (counted or not), oldest first; stored, so they outlive a restart.
+    private var seen: [UUID] = []
+    private var seenSet: Set<UUID> = []
+    /// When the attempt counted last per block, kind, target and tab (memory only), for the repeat window.
     private var lastHit: [HitKey: Date] = [:]
 
     private struct HitKey: Hashable, Sendable {
         var block: UUID
         var kind: StopEvent.Kind
         var target: String
+        var tab: String?
     }
 
-    enum CodingKeys: String, CodingKey { case days, recent }
+    enum CodingKeys: String, CodingKey { case days, recent, seen }
 
     public init() {}
 
-    public static func == (a: BlockStats, b: BlockStats) -> Bool { a.days == b.days && a.recent == b.recent }
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        days = try c.decodeIfPresent([DayStats].self, forKey: .days) ?? []
+        recent = try c.decodeIfPresent([StopEvent].self, forKey: .recent) ?? []
+        seen = try c.decodeIfPresent([UUID].self, forKey: .seen) ?? []
+        seenSet = Set(seen)
+    }
 
-    /// Counts a stop unless it repeats one within `repeatWindow`; returns whether it was counted.
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(days, forKey: .days)
+        try c.encode(recent, forKey: .recent)
+        try c.encode(seen, forKey: .seen)
+    }
+
+    public static func == (a: BlockStats, b: BlockStats) -> Bool { a.days == b.days && a.recent == b.recent && a.seen == b.seen }
+
+    /// Counts a stop unless its ID was seen or it repeats an attempt within `repeatWindow`; returns whether it
+    /// was counted.
     @discardableResult
     public mutating func record(_ event: StopEvent, clock: WeekClock) -> Bool {
-        let key = HitKey(block: event.block, kind: event.kind, target: event.target)
-        let previous = lastHit[key]
-        // Every hit extends the window, so a tab that keeps reloading the blocked page counts once.
-        lastHit[key] = max(previous ?? event.at, event.at)
-        if let previous, abs(event.at.timeIntervalSince(previous)) < Self.repeatWindow { return false }
+        var event = event
+        if let id = event.id {
+            guard seenSet.insert(id).inserted else { return false }
+            seen.append(id)
+            if seen.count > Self.seenLimit { seenSet.subtract(seen.prefix(seen.count - Self.seenLimit)); seen.removeFirst(seen.count - Self.seenLimit) }
+        }
+        let key = HitKey(block: event.block, kind: event.kind, target: event.target, tab: event.tab)
+        if let counted = lastHit[key], abs(event.at.timeIntervalSince(counted)) < Self.repeatWindow { return false }
+        lastHit[key] = event.at
+        event.tab = nil
         let hour = clock.calendar.component(.hour, from: event.at)
         update(day: Self.day(event.at, clock: clock), block: event.block) { d in
             switch event.kind {
@@ -102,7 +139,9 @@ public struct BlockStats: Codable, Sendable, Equatable {
             }
             if d.hours.indices.contains(hour) { d.hours[hour] += 1 }
         }
-        recent.append(event)
+        // Reports bring older stops after the backstop's newer ones: keep the ring in time order, drop the oldest.
+        let i = recent.lastIndex { $0.at <= event.at }.map { $0 + 1 } ?? 0
+        recent.insert(event, at: i)
         if recent.count > Self.recentLimit { recent.removeFirst(recent.count - Self.recentLimit) }
         return true
     }
@@ -172,9 +211,17 @@ public struct BlockStats: Codable, Sendable, Equatable {
         days.sort { ($0.day, $0.block.uuidString) < ($1.day, $1.block.uuidString) }
     }
 
-    private static func count(_ target: String, in counts: inout [String: Int]) {
-        guard counts[target] != nil || counts.count < maxTargets else { return }
-        counts[target, default: 0] += 1
+    /// Counts `target`. Past `maxTargets` names, a new one takes the place of the least counted name and
+    /// starts from its count (space-saving): a name stopped often always ranks, at worst overcounted by
+    /// the count it took over.
+    static func count(_ target: String, in counts: inout [String: Int]) {
+        if counts[target] != nil || counts.count < maxTargets {
+            counts[target, default: 0] += 1
+            return
+        }
+        guard let least = counts.min(by: { ($0.value, $1.key) < ($1.value, $0.key) }) else { return }
+        counts[least.key] = nil
+        counts[target] = least.value + 1
     }
 
     /// `yyyy-MM-dd` of `date` in the clock's calendar.

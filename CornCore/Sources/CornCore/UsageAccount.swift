@@ -39,9 +39,9 @@ public struct UsageAccount: Sendable {
         meter.tick(elapsed: elapsed, idle: idle, app: app, url: url, tabUnreadable: tabUnreadable, policy: policy)
     }
 
-    /// Whether some counted use hasn't been recorded by the daemon yet (in the meter or on its way).
+    /// Whether some counted use or a stop hasn't been recorded by the daemon yet (waiting or on its way).
     public var hasUnreported: Bool {
-        meter.pending.contains { $0.value > 0 } || inFlight.contains { $0.value > 0 }
+        meter.pending.contains { $0.value > 0 } || inFlight.contains { $0.value > 0 } || !stops.isEmpty || !stopsInFlight.isEmpty
     }
 
     /// Notes a stop for the next report.

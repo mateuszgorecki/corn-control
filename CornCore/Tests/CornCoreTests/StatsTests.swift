@@ -31,21 +31,43 @@ import Testing
 
     // MARK: Dedup
 
-    @Test func repeatedHitsWithinTheWindowCountOnce() {
+    @Test func repeatedHitsOfOneTabCountOnceWithinAFixedWindow() {
         var s = BlockStats()
-        #expect(did(s.record(site("video.example", at: t0), clock: warsaw)))
-        // A tab that keeps reloading the page every few seconds stays one attempt: every hit extends the window.
-        #expect(!did(s.record(site("video.example", at: t0 + 4), clock: warsaw)))
-        #expect(!did(s.record(site("video.example", at: t0 + 12), clock: warsaw)))
-        #expect(!did(s.record(site("video.example", at: t0 + 20), clock: warsaw)))
-        // Another domain, another block or an app is its own attempt.
-        #expect(did(s.record(site("other.example", at: t0 + 21), clock: warsaw)))
-        #expect(did(s.record(site("video.example", at: t0 + 21, block: games), clock: warsaw)))
-        #expect(did(s.record(app("video.example", at: t0 + 21), clock: warsaw)))
-        // A quiet spell longer than the window starts a new attempt.
-        #expect(did(s.record(site("video.example", at: t0 + 31), clock: warsaw)))
-        #expect(s.days.map(\.siteStops).reduce(0, +) == 4)
-        #expect(s.recent.count == 5)
+        func hit(_ host: String, _ dt: TimeInterval, tab: String, block: UUID? = nil) -> Bool {
+            var e = site(host, at: t0 + dt, block: block)
+            e.tab = tab
+            return s.record(e, clock: warsaw)
+        }
+        #expect(hit("video.example", 0, tab: "1/1/1"))
+        // A tab that reloads the page within the window is the same attempt.
+        #expect(!hit("video.example", 4, tab: "1/1/1"))
+        #expect(!hit("video.example", 9, tab: "1/1/1"))
+        // The window doesn't stretch with each hit: past it the same tab makes a new attempt.
+        #expect(hit("video.example", 10, tab: "1/1/1"))
+        #expect(!hit("video.example", 15, tab: "1/1/1"))
+        // Two tabs sent away from the same domain in one scan are two attempts.
+        #expect(hit("video.example", 15, tab: "1/1/2"))
+        // Another domain or block in the same tab is its own attempt.
+        #expect(hit("other.example", 16, tab: "1/1/1"))
+        #expect(hit("video.example", 16, tab: "1/1/1", block: games))
+        #expect(s.days.map(\.siteStops).reduce(0, +) == 5)
+        // The tab's name is never stored.
+        #expect(s.recent.allSatisfy { $0.tab == nil })
+    }
+
+    @Test func aStopSeenBeforeNeverCountsAgainEvenAfterARestart() throws {
+        var s = BlockStats()
+        let stop = site("video.example", at: t0)
+        #expect(did(s.record(stop, clock: warsaw)))
+        // The report was saved but its reply lost: the agent sends the stop again, long after the window.
+        var again = stop
+        again.at = t0 + 600
+        #expect(!did(s.record(again, clock: warsaw)))
+        // The daemon restarted from stats.json meanwhile: the ID is still known.
+        var loaded = try JSONDecoder().decode(BlockStats.self, from: JSONEncoder().encode(s))
+        #expect(!did(loaded.record(again, clock: warsaw)))
+        #expect(did(loaded.record(site("video.example", at: t0 + 600), clock: warsaw)))
+        #expect(loaded.days[0].siteStops == 2)
     }
 
     // MARK: Aggregation
@@ -72,14 +94,38 @@ import Testing
         #expect(s.days.map(\.day) == s.days.map(\.day).sorted())
     }
 
-    @Test func distinctTargetsPerDayAreCappedButStillCounted() {
+    @Test func aTargetStoppedOftenRanksEvenPastTheNameLimit() {
         var s = BlockStats()
         for i in 0..<(BlockStats.maxTargets + 5) {
             s.record(site("site\(i).example", at: t0 + Double(i)), clock: warsaw)
         }
+        // A name first seen once the day's list is full, and then stopped most often.
+        for i in 0..<3 { s.record(site("late.example", at: t0 + 2000 + Double(i) * 20), clock: warsaw) }
         let day = s.days[0]
-        #expect(day.siteStops == BlockStats.maxTargets + 5)
+        #expect(day.siteStops == BlockStats.maxTargets + 8)
         #expect(day.sites.count == BlockStats.maxTargets)
+        let config = Configuration(blocks: [Block(id: video, name: "Video", web: ["video.example"])])
+        let top = s.report(days: 1, at: t0 + 3000, configuration: config, clock: warsaw).blocks[0].topSites(1)
+        #expect(top.first?.name == "late.example")
+    }
+
+    @Test func recentStopsStayInTimeOrderAndTheOldestGoFirst() {
+        var s = BlockStats()
+        // The backstop's stop arrives at once, the agent's older one with its next report.
+        s.record(app("com.example.game", at: t0 + 2), clock: warsaw)
+        s.record(site("video.example", at: t0 + 1), clock: warsaw)
+        #expect(s.recent.map(\.at) == [t0 + 1, t0 + 2])
+        let config = Configuration(blocks: [Block(id: video, name: "Video"), Block(id: games, name: "Games")])
+        #expect(s.report(days: 1, at: t0 + 5, configuration: config, clock: warsaw).recent.map(\.at) == [t0 + 2, t0 + 1])
+        // A full ring drops the oldest by time, not the first received.
+        for i in 0..<(BlockStats.recentLimit - 2) {
+            s.record(site("s\(i).example", at: t0 + 100 + Double(i)), clock: warsaw)
+        }
+        s.record(site("late.example", at: t0 + 1.5), clock: warsaw)
+        #expect(s.recent.count == BlockStats.recentLimit)
+        #expect(s.recent.first?.at == t0 + 1.5)
+        #expect(s.recent.contains { $0.target == "com.example.game" })
+        #expect(!s.recent.contains { $0.target == "video.example" })
     }
 
     @Test func theRecentRingKeepsTheNewest() {
@@ -235,9 +281,65 @@ import Testing
         _ = account.takeReport()
         account.acknowledge(DaemonState())
         #expect(account.stops.isEmpty && account.stopsInFlight.isEmpty)
+        #expect(!account.hasUnreported)
 
         for i in 0..<(UsageAccount.maxPendingStops + 2) { account.noteStop(site("s\(i).example", at: t0)) }
         #expect(account.stops.count == UsageAccount.maxPendingStops && account.stops.first?.target == "s2.example")
+    }
+
+    @Test func aStopNotedDuringTheUpdateFlushKeepsTheAgentRunning() {
+        var account = UsageAccount()
+        _ = account.takeReport()
+        // A tab is sent away while the last report is on its way.
+        account.noteStop(site("video.example", at: t0))
+        account.acknowledge(DaemonState())
+        #expect(account.hasUnreported)
+        #expect(AgentUpdateExit.next(recorded: true, unreported: account.hasUnreported, attempt: 1) != .exit)
+        _ = account.takeReport()
+        #expect(account.hasUnreported)  // on its way
+        account.acknowledge(DaemonState())
+        #expect(AgentUpdateExit.next(recorded: true, unreported: account.hasUnreported, attempt: 2) == .exit)
+    }
+
+    // MARK: Scans
+
+    var redirector: Redirector {
+        let config = Configuration(blocks: [Block(id: video, name: "Video", web: ["video.example"])])
+        let page = BlockPage(base: URL(string: "http://127.0.0.1:9/blocked.html")!)
+        return Redirector(pages: [page], policy: EffectivePolicy(configuration: config, at: t0), settle: {})
+    }
+
+    @Test func aScanKeepsTheTabsSentAwayBeforeALaterTabFails() {
+        let r = redirector
+        let first = FakeTab(url: "https://video.example/a", accepts: { _ in true })
+        let second = FakeTab(url: "https://video.example/b", accepts: { _ in true }, throwsOn: { _ in true },
+                             error: TabFailure.timedOut("no answer"))
+        var sweep = TabSweep()
+        #expect(throws: TabFailure.self) {
+            try r.sweep([(first, "1/1/1"), (second, "1/1/2")], first: 0, now: { t0 + 7 }, into: &sweep)
+        }
+        #expect(sweep.redirected.map(\.original) == ["https://video.example/a"])
+        #expect(sweep.stops.map(\.target) == ["video.example"] && sweep.stops.first?.tab == "1/1/1")
+
+        // A refusal ends the sweep the same way.
+        let refusing = FakeTab(url: "https://video.example/c", accepts: { _ in false })
+        var refused = TabSweep()
+        try? r.sweep([(FakeTab(url: "https://video.example/a", accepts: { _ in true }), "1/1/1"), (refusing, "1/1/3")],
+                     first: 0, now: { t0 }, into: &refused)
+        #expect(refused.refused == "https://video.example/c" && refused.stops.count == 1)
+    }
+
+    @Test func aScanStampsTheBlockThatEnforcedItAndWhen() throws {
+        // The scan runs on the policy it was handed, even if the block has ended by the time it reports.
+        var times = [t0 + 3, t0 + 4].makeIterator()
+        var sweep = TabSweep()
+        try redirector.sweep([(FakeTab(url: "https://video.example/a", accepts: { _ in true }), "1/1/1"),
+                              (FakeTab(url: "https://other.example/", accepts: { _ in true }), "1/1/2"),
+                              (FakeTab(url: "https://video.example/b", accepts: { _ in true }), "1/1/3")],
+                             first: 0, now: { times.next()! }, into: &sweep)
+        #expect(sweep.stops.map(\.block) == [video, video])
+        #expect(sweep.stops.map(\.at) == [t0 + 3, t0 + 4])
+        #expect(sweep.stops.map(\.tab) == ["1/1/1", "1/1/3"])
     }
 
     // MARK: Wire and store

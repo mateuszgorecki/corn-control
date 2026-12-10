@@ -6,12 +6,8 @@ struct ScanResult: Sendable {
     /// `nil` when the scan didn't reach the browser in a way that says anything (it quit meanwhile).
     var outcome: TierTracker.Outcome?
     var detail: String?
-    /// `(original, block page)` for every tab that left a blocked URL.
-    var redirected: [(String, String)] = []
-    /// Blocked URLs whose tab was closed because no block page took (tier 2).
-    var closed: [String] = []
-    /// The first block page this browser accepted, so later redirects start there.
-    var acceptedPage: Int?
+    /// The tabs sent away or closed and their stops, kept also when the scan failed later.
+    var sweep = TabSweep()
     /// The URL the front tab of the front window showed when it was read (for metering).
     var frontURL: String?
     /// Whether the front tab was read at all (`frontURL` is `nil` for an empty tab too).
@@ -51,24 +47,33 @@ final class BrowserSession: @unchecked Sendable {
 
     /// Reads the front tab (or all tabs), sends blocked ones to the first block page that takes,
     /// and calls `done` on the main actor.
+    /// `now` stamps the stops (the daemon's time).
     func scan(allTabs: Bool, firstContact: Bool, policy: EffectivePolicy, pages: [BlockPage], firstPage: Int,
-              done: @escaping @MainActor @Sendable (ScanResult) -> Void) {
+              now: @escaping @Sendable () -> Date, done: @escaping @MainActor @Sendable (ScanResult) -> Void) {
         queue.async { [self] in
             let events = Events(pid: pid, codes: dictionary, timeout: firstContact ? Self.firstContactTimeout : Self.eventTimeout)
             let redirector = Redirector(pages: pages, policy: policy, settle: { usleep(300_000) })
-            let result = Self.scanNow(events, allTabs: allTabs, redirector: redirector, firstPage: firstPage)
+            let result = Self.scanNow(events, allTabs: allTabs, redirector: redirector, firstPage: firstPage, now: now)
             DispatchQueue.main.async { MainActor.assumeIsolated { done(result) } }
         }
     }
 
-    private static func scanNow(_ events: Events, allTabs: Bool, redirector: Redirector, firstPage: Int) -> ScanResult {
+    private static func scanNow(_ events: Events, allTabs: Bool, redirector: Redirector, firstPage: Int,
+                                now: () -> Date) -> ScanResult {
         var result = ScanResult(outcome: .answered)
+        // A failure ends the scan but keeps the tabs already sent away.
+        func failed(_ outcome: TierTracker.Outcome?, _ detail: String) -> ScanResult {
+            var r = ScanResult(outcome: outcome, detail: detail)
+            r.sweep = result.sweep
+            return r
+        }
         do {
-            var tabs: [EventTab] = []
+            var tabs: [(tab: TabHandle, id: String)] = []
             if allTabs {
                 for (w, urls) in try events.allURLs().enumerated() {
                     for (t, url) in urls.enumerated() where url.map({ redirector.block(for: $0) != nil }) ?? false {
-                        tabs.append(EventTab(events: events, specifier: events.tab(t + 1, ofWindow: w + 1)))
+                        tabs.append((EventTab(events: events, specifier: events.tab(t + 1, ofWindow: w + 1)),
+                                     "\(events.pid)/\(w + 1)/\(t + 1)"))
                     }
                 }
                 let source = FrontEvents(events: events)
@@ -80,28 +85,16 @@ final class BrowserSession: @unchecked Sendable {
                 let front = try FrontTab.read(source)
                 result.take(front)
                 if case let .present(url) = front, redirector.block(for: url) != nil {
-                    tabs.append(EventTab(events: events, specifier: events.visibleTab()))
+                    tabs.append((EventTab(events: events, specifier: events.visibleTab()), "\(events.pid)/1/front"))
                 }
             }
-            var first = firstPage
-            for tab in tabs {
-                guard let original = try tab.url(), let block = redirector.block(for: original) else { continue }
-                switch try redirector.redirect(tab, original: original, block: block, first: first) {
-                case let .redirected(target, page):
-                    result.redirected.append((original, target))
-                    result.acceptedPage = page
-                    first = page
-                case .moved, .closed, .unreadable:  // tier 1 never closes tabs; its reads are never unreadable
-                    continue
-                case .refused:
-                    return ScanResult(outcome: .refused, detail: "kept \(original)")
-                }
-            }
+            try redirector.sweep(tabs, first: firstPage, now: now, into: &result.sweep)
+            if let original = result.sweep.refused { return failed(.refused, "kept \(original)") }
         } catch let failure as TabFailure {
             switch failure {
-            case let .denied(why): return ScanResult(outcome: .denied, detail: why)
-            case let .timedOut(why): return ScanResult(outcome: .timedOut, detail: why)
-            case let .gone(why): return ScanResult(outcome: nil, detail: why)
+            case let .denied(why): return failed(.denied, why)
+            case let .timedOut(why): return failed(.timedOut, why)
+            case let .gone(why): return failed(nil, why)
             }
         } catch {
             // The browser answered but rejected a request (a tab closed meanwhile): the front tab keeps

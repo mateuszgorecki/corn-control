@@ -142,7 +142,10 @@ public struct DaemonController: Sendable {
         let before = state.usage
         if state.usage.record(report, since: since, at: now, configuration: state.configuration, clock: clock) {
             for (period, seconds) in state.usage {
-                stats.addAllowance(seconds - (before[period] ?? 0), block: period.blockID, at: now, clock: clock)
+                // The use happened between the previous report and now, and not before its period began: a
+                // report across midnight charges yesterday's period to yesterday.
+                let at = min(max(since, period.start), now)
+                stats.addAllowance(seconds - (before[period] ?? 0), block: period.blockID, at: at, clock: clock)
             }
             statsUnsaved = true
         }
@@ -150,7 +153,9 @@ public struct DaemonController: Sendable {
         let blocks = Set(state.configuration.blocks.map(\.id))
         for var stop in report.stops ?? [] where blocks.contains(stop.block) {
             stop.at = min(stop.at, now)
-            if stats.record(stop, clock: clock) { statsUnsaved = true }
+            stats.record(stop, clock: clock)
+            // Even a stop not counted is remembered by its ID, which has to outlive a restart.
+            statsUnsaved = true
         }
         return true
     }
