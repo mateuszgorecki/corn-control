@@ -161,9 +161,12 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
             agentVersion = r.agent
             agentReported = true
         }
-        if case .reportUsage = request {
-            if reportsMissing { say("usage reports from the agent resumed") }
-            reportsMissing = false
+        if case let .reportUsage(r) = request {
+            if r.final == true, case .snapshot = answer { say("the agent's last report before it exits was recorded") }
+            if r.showsLiveness, case .snapshot = answer {
+                if reportsMissing { say("usage reports from the agent resumed") }
+                reportsMissing = false
+            }
             saveStats()
         }
         if case .refreshFilters = request { resolver?.sync(refreshAll: true) }

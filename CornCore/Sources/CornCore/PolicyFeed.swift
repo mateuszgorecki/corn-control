@@ -26,8 +26,13 @@ public final class PolicyFeed: @unchecked Sendable {
     private var reachable: Bool?
     private var reportsFailing = false
     private var timers: [DispatchSourceTimer] = []
-    /// Bundle IDs of the browsers the agent knows, sent with every report; every access holds `lock`.
-    private var browsers: [String] = []
+    /// Bundle IDs of the browsers the agent knows, sent with every report once listed; every access holds `lock`.
+    private var browsers: [String]?
+    /// The agent has enforced once (`markEnforced`); every access holds `lock`.
+    private var enforced = false
+    /// The agent is terminating (a final flush was asked for): every report from then on is final, the periodic
+    /// ones and any still queued included; every access holds `lock`.
+    private var terminating = false
 
     /// `log` gets a line for each change worth logging (reachability, failing reports, a new policy).
     /// `version` is the agent's, sent with every report.
@@ -89,6 +94,11 @@ public final class PolicyFeed: @unchecked Sendable {
         lock.withLock { browsers = sorted }
     }
 
+    /// The agent has enforced once (`FirstEnforcement`): its reports count as liveness from now on.
+    public func markEnforced() {
+        lock.withLock { enforced = true }
+    }
+
     /// Counts one meter tick (see `UsageMeter.tick`); returns the blocks counted.
     public func meter(elapsed: TimeInterval, idle: TimeInterval, app: AppIdentity?, url: String?, tabUnreadable: Bool,
                policy: EffectivePolicy) -> Set<UUID> {
@@ -128,8 +138,11 @@ public final class PolicyFeed: @unchecked Sendable {
     }
 
     /// Sends the counted use now on the feed's queue, without blocking the caller, and calls `done` on the main
-    /// queue with whether the daemon recorded it. The agent calls it before it exits for an update.
-    public func flush(_ done: @escaping @MainActor @Sendable (Bool) -> Void) {
+    /// queue with whether the daemon recorded it. The agent calls it before it exits for an update, and with
+    /// `final` on SIGTERM: a final report records the use but doesn't count as liveness. `final` latches at once,
+    /// in the caller, so no report sent after it (a periodic one, or one already queued) claims liveness.
+    public func flush(final: Bool = false, _ done: @escaping @MainActor @Sendable (Bool) -> Void) {
+        if final { lock.withLock { terminating = true } }
         queue.async { [self] in
             let recorded = report()
             DispatchQueue.main.async { MainActor.assumeIsolated { done(recorded) } }
@@ -150,10 +163,13 @@ public final class PolicyFeed: @unchecked Sendable {
             reportsFailing = true
             return false
         }
-        let (seconds, stops, browsers) = lock.withLock { (account.takeReport(), account.stopsInFlight, browsers) }
+        let (seconds, stops, browsers, enforced, final) = lock.withLock {
+            (account.takeReport(), account.stopsInFlight, browsers, enforced, terminating)
+        }
         do {
             let reply = try client.send(.reportUsage(UsageReport(seconds: seconds, at: now(), browsers: browsers,
-                                                                 stops: stops.isEmpty ? nil : stops, agent: version)))
+                                                                 stops: stops.isEmpty ? nil : stops, agent: version,
+                                                                 final: final ? true : nil, enforcing: enforced)))
             if case let .failed(why) = reply {
                 // Not recorded: read the daemon's time again before the next try.
                 lock.withLock { anchorDoubted = true }

@@ -8,15 +8,16 @@ enum ProcessList {
     /// `PROC_PIDPATHINFO_MAXSIZE` (the C macro is not imported into Swift).
     private static let pathSize = 4 * Int(MAXPATHLEN)
 
-    /// Every process whose executable path and credentials can be read.
-    static func all() -> [ProcessEntry] {
+    /// Every process whose executable path and credentials can be read; with `unlinked`, also those whose
+    /// executable was deleted (listed with `StaleAgents.unlinkedPath` of their process name).
+    static func all(unlinked: Bool = false) -> [ProcessEntry] {
         let capacity = proc_listallpids(nil, 0)
         guard capacity > 0 else { return [] }
         // Room for processes started between the two calls.
         var pids = [pid_t](repeating: 0, count: Int(capacity) + 64)
         let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
         guard count > 0 else { return [] }
-        return pids.prefix(Int(count)).compactMap { entry($0) }
+        return pids.prefix(Int(count)).compactMap { entry($0, unlinked: unlinked) }
     }
 
     /// Every process whose executable was deleted while it runs (an updater moved a new bundle over its own and
@@ -56,6 +57,32 @@ enum ProcessList {
         return ProcessEntry(pid: pid, uid: info.pbi_ruid, euid: info.pbi_uid,
                             started: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
                             path: read)
+    }
+}
+
+/// The code identity of a running process from the kernel (`csops`), which keeps the code directory of every
+/// process it runs: unlike the Security framework, which looks for the code on disk, it still answers once the
+/// executable was deleted or moved.
+enum KernelCodeIdentity {
+    @_silgen_name("csops")
+    private static func csops(_ pid: pid_t, _ ops: UInt32, _ address: UnsafeMutableRawPointer?, _ size: Int) -> Int32
+
+    /// `CS_OPS_STATUS`, `CS_OPS_IDENTITY` and `CS_PLATFORM_BINARY` from `<sys/codesign.h>` (not in the SDK).
+    private static let opsStatus: UInt32 = 0
+    private static let opsIdentity: UInt32 = 11
+    private static let platformBinary: UInt32 = 0x0400_0000
+
+    /// The identity of `p`, `nil` when it is unsigned, gone, or its pid now belongs to another process.
+    static func read(_ p: ProcessEntry) -> CodeIdentity? {
+        var status: UInt32 = 0
+        guard csops(p.pid, opsStatus, &status, MemoryLayout<UInt32>.size) == 0 else { return nil }
+        // A blob: magic and length (8 bytes), then the identifier, NUL-terminated.
+        var blob = [UInt8](repeating: 0, count: 1032)
+        guard csops(p.pid, opsIdentity, &blob, blob.count) == 0 else { return nil }
+        let identifier = String(decoding: blob.dropFirst(8).prefix { $0 != 0 }, as: UTF8.self)
+        // Read again after the identity: a pid reused in between is another process.
+        guard !identifier.isEmpty, ProcessList.entry(p.pid, unlinked: true)?.generation == p.generation else { return nil }
+        return CodeIdentity(identifier: identifier, platform: status & platformBinary != 0)
     }
 }
 
@@ -128,25 +155,33 @@ final class ProcessWatch: @unchecked Sendable {
     /// One pass. On `queue`.
     private func check() {
         let (policy, browsers) = inputs()
-        // Nothing to list while no blocking block has app rules and browsers are left alone.
-        var processes = ProcessBackstop.needsProcesses(policy: policy, browsers: browsers) ? ProcessList.all() : []
+        // Nothing to list while no blocking block has app rules and browsers are left alone. While browsers are
+        // closed, a browser whose bundle was deleted while it runs is listed too (by its code identity).
+        let unlinked = browsers != nil
+        var processes = ProcessBackstop.needsProcesses(policy: policy, browsers: browsers) ? ProcessList.all(unlinked: unlinked) : []
         // Before the browsers: an agent ended here is started again by launchd and reports within seconds.
-        endStaleAgents(&processes)
+        endStaleAgents(&processes, unlinkedListed: unlinked)
         let actions = backstop.step(processes: processes, policy: policy, browsers: browsers,
-                                    bundleID: { bundleIDs.bundleID(of: $0) }, engine: { engines.engine(of: $0) }, at: now())
+                                    bundleID: { bundleIDs.bundleID(of: $0) }, engine: { engines.engine(of: $0) },
+                                    codeIdentity: KernelCodeIdentity.read, at: now())
         for action in actions {
             let p = action.process
             // The pid read again right before the signal: same process, still blocked, not protected.
-            guard backstop.confirm(action, current: ProcessList.entry(p.pid), policy: policy, browsers: browsers,
-                                   bundleID: { bundleIDs.bundleID(of: $0) }, engine: { engines.engine(of: $0) })
+            guard backstop.confirm(action, current: ProcessList.entry(p.pid, unlinked: true), policy: policy, browsers: browsers,
+                                   bundleID: { bundleIDs.bundleID(of: $0) }, engine: { engines.engine(of: $0) },
+                                   codeIdentity: KernelCodeIdentity.read)
             else { continue }
             switch action {
             case let .terminate(p, block):
+                // What the stop is counted as, read while the process still runs: one that quits at once can't be
+                // read afterwards (a deleted bundle's code identity goes with it).
+                let blocking = backstop.block(for: p, policy: policy, browsers: browsers, bundleID: { bundleIDs.bundleID(of: $0) },
+                                              engine: { engines.engine(of: $0) }, codeIdentity: KernelCodeIdentity.read)
+                let bundleID = p.identities(bundleID: { bundleIDs.bundleID(of: $0) }).lazy.compactMap(\.bundleID).first
+                    ?? KernelCodeIdentity.read(p)?.identifier
                 send(SIGTERM, to: p.pid, "closing \(Self.name(p.path)) (pid \(p.pid), \(p.path)): blocked by \(block)")
                 // One attempt per process: the SIGKILL that may follow is the same one.
-                if let blocking = backstop.block(for: p, policy: policy, browsers: browsers, bundleID: { bundleIDs.bundleID(of: $0) },
-                                                 engine: { engines.engine(of: $0) }) {
-                    let bundleID = p.identities(bundleID: { bundleIDs.bundleID(of: $0) }).lazy.compactMap(\.bundleID).first
+                if let blocking {
                     stopped(.app(bundleID: bundleID, path: p.bundlePaths.first ?? p.path, block: blocking.id, at: now()))
                 }
             case let .kill(p, block):
@@ -156,14 +191,14 @@ final class ProcessWatch: @unchecked Sendable {
     }
 
     /// Ends the agent while it runs from a file an update replaced and can't reach the daemon. `processes` is
-    /// listed here when the pass didn't list them. On `queue`.
-    private func endStaleAgents(_ processes: inout [ProcessEntry]) {
+    /// listed here when the pass didn't list them; `unlinkedListed` tells whether it holds unlinked ones. On `queue`.
+    private func endStaleAgents(_ processes: inout [ProcessEntry], unlinkedListed: Bool) {
         guard var stale = staleAgents else { return }
         let quiet = agentQuietFor()
         var candidates: [ProcessEntry] = []
         if quiet >= StaleAgents.quiet {
-            if processes.isEmpty { processes = ProcessList.all() }
-            candidates = processes + ProcessList.unlinked()
+            if processes.isEmpty { processes = ProcessList.all(unlinked: unlinkedListed) }
+            candidates = unlinkedListed ? processes : processes + ProcessList.unlinked()
         }
         let actions = stale.step(processes: candidates, quietFor: quiet, at: now(),
                                  codeChanged: { RunningCode.changedOnDisk(pid: $0.pid) })

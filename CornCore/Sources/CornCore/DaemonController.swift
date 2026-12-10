@@ -135,16 +135,23 @@ public struct DaemonController: Sendable {
     }
 
     /// Adds the agent's report to the ledger (capped by the time since the previous report) and marks the
-    /// agent alive. A report from the future is refused as a whole (returns false): nothing is recorded,
-    /// the agent isn't marked alive and the next report's cap still starts at the last recorded one, so
-    /// the agent keeps the use and sends it again.
+    /// agent alive when the report `showsLiveness`: a final report of a terminating agent, or one sent before
+    /// its first full tick, records its use but leaves the silence where it was, so an agent killed again and
+    /// again before it enforces can't keep the backstop off. Its browser list counts only once the agent
+    /// enforces (before that it hasn't listed them). A report from the future is refused as a whole (returns
+    /// false): nothing is recorded, the agent isn't marked alive and the next report's cap still starts at
+    /// the last recorded one, so the agent keeps the use and sends it again.
     mutating func record(_ report: UsageReport, at now: Date) -> Bool {
         guard report.at <= now.addingTimeInterval(Metering.futureTolerance) else { return false }
         let since = meteredUntil ?? now
-        lastUsageReport = now
-        agentHeardAt = now
+        if report.showsLiveness {
+            lastUsageReport = now
+            agentHeardAt = now
+        }
         meteredUntil = now
-        if let browsers = report.browsers { reportedBrowsers = Set(browsers.prefix(Self.maxBrowsers)) }
+        if report.enforcing != false, let browsers = report.browsers {
+            reportedBrowsers = Set(browsers.prefix(Self.maxBrowsers))
+        }
         let before = state.usage
         if state.usage.record(report, since: since, at: now, configuration: state.configuration, clock: clock) {
             for (period, seconds) in state.usage {
