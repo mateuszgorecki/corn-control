@@ -51,6 +51,26 @@ public struct ProcessEntry: Hashable, Sendable {
     }
 }
 
+/// What the kernel still knows about a running process's code after its bundle was deleted, moved or renamed:
+/// read by pid (the daemon asks the kernel, not the disk), so it is there when the bundle on disk is not.
+public struct CodeIdentity: Hashable, Sendable {
+    /// The signing identifier (for an app, normally its bundle ID).
+    public var identifier: String
+    /// Signed as part of the system (a platform binary): never closed by its identity.
+    public var platform: Bool
+
+    public init(identifier: String, platform: Bool = false) {
+        self.identifier = identifier
+        self.platform = platform
+    }
+}
+
+extension ProcessEntry {
+    /// Whether the executable was deleted while the process runs: listed by its process name
+    /// (`StaleAgents.unlinkedPath`), never with a real path.
+    public var isUnlinked: Bool { !path.hasPrefix("/") }
+}
+
 /// What the daemon's backstop never closes, whatever the rules say. Our own processes are recognized by
 /// what the user can't fake: in a team-signed build only by our team's code signature (`ProcessBackstop`),
 /// in a dev build by exact executable paths of the build; never by a bundle ID read from an `Info.plist`.
@@ -240,15 +260,23 @@ public struct ProcessBackstop: Sendable {
 
     /// The blocking block that catches the process, unless it is protected. With `browsers` in force, a
     /// process inside a browser bundle is caught by its block; `engine` reads the engine a bundle embeds.
+    /// A process whose bundle can't be read any more (deleted, moved out of a `.app`, its `Info.plist` gone)
+    /// is caught when its code identity (`codeIdentity`, from the kernel) is exactly a browser's bundle ID:
+    /// the browser's main process only (its helpers and extensions have identifiers of their own and the
+    /// helpers end with it), never a platform binary.
     public func block(for p: ProcessEntry, policy: EffectivePolicy, browsers: BrowserBackstop? = nil,
-                      bundleID: (String) -> String?, engine: (String) -> BrowserEngine? = { _ in nil }) -> Block? {
+                      bundleID: (String) -> String?, engine: (String) -> BrowserEngine? = { _ in nil },
+                      codeIdentity: (ProcessEntry) -> CodeIdentity? = { _ in nil }) -> Block? {
         if protected.protects(p) { return nil }
         let identities = p.identities(bundleID: bundleID)
-        for identity in identities {
-            if let block = policy.blockingBlock(for: identity) { return signedByUs(p) ? nil : block }
+        if !p.isUnlinked {
+            for identity in identities {
+                if let block = policy.blockingBlock(for: identity) { return signedByUs(p) ? nil : block }
+            }
         }
-        // A bare executable (no bundle) is never a browser.
-        if let browsers, !p.bundlePaths.isEmpty {
+        guard let browsers else { return nil }
+        // A bare executable (no bundle) is never a browser by its path.
+        if !p.bundlePaths.isEmpty {
             for identity in identities {
                 if browsers.isBrowser(bundleID: identity.bundleID, engine: engine(identity.path)) {
                     // An extension or a system part inside a browser is not that browser, but it may still be
@@ -258,7 +286,11 @@ public struct ProcessBackstop: Sendable {
                 }
             }
         }
-        return nil
+        // A readable bundle ID has the last word; only a process with none is asked for its code identity.
+        guard identities.allSatisfy({ $0.bundleID == nil }), let code = codeIdentity(p), !code.platform,
+              browsers.isBrowser(bundleID: code.identifier, engine: nil)
+        else { return nil }
+        return signedByUs(p) ? nil : browsers.block
     }
 
     /// Whether processes need to be listed at all: a blocking block has app rules, or browsers are closed.
@@ -271,7 +303,7 @@ public struct ProcessBackstop: Sendable {
     /// seconds while it stays; one that quit or is no longer blocked is forgotten.
     public mutating func step(processes: [ProcessEntry], policy: EffectivePolicy, browsers: BrowserBackstop? = nil,
                               bundleID: (String) -> String?, engine: (String) -> BrowserEngine? = { _ in nil },
-                              at now: Date) -> [Action] {
+                              codeIdentity: (ProcessEntry) -> CodeIdentity? = { _ in nil }, at now: Date) -> [Action] {
         guard Self.needsProcesses(policy: policy, browsers: browsers) else {
             signalled = [:]
             return []
@@ -279,7 +311,8 @@ public struct ProcessBackstop: Sendable {
         var actions: [Action] = []
         var still: [ProcessEntry.Generation: Date] = [:]
         for p in processes {
-            guard let block = block(for: p, policy: policy, browsers: browsers, bundleID: bundleID, engine: engine)
+            guard let block = block(for: p, policy: policy, browsers: browsers, bundleID: bundleID, engine: engine,
+                                    codeIdentity: codeIdentity)
             else { continue }
             if let earlier = signalled[p.generation] {
                 // A clock that went back must not postpone the SIGKILL.
@@ -302,9 +335,11 @@ public struct ProcessBackstop: Sendable {
     /// Whether `action` may still be sent: `current` (the pid read again just before the signal) is the
     /// same process generation, and is still blocked and unprotected under `policy`.
     public func confirm(_ action: Action, current: ProcessEntry?, policy: EffectivePolicy, browsers: BrowserBackstop? = nil,
-                        bundleID: (String) -> String?, engine: (String) -> BrowserEngine? = { _ in nil }) -> Bool {
+                        bundleID: (String) -> String?, engine: (String) -> BrowserEngine? = { _ in nil },
+                        codeIdentity: (ProcessEntry) -> CodeIdentity? = { _ in nil }) -> Bool {
         guard let current, current.generation == action.process.generation else { return false }
-        return block(for: current, policy: policy, browsers: browsers, bundleID: bundleID, engine: engine) != nil
+        return block(for: current, policy: policy, browsers: browsers, bundleID: bundleID, engine: engine,
+                     codeIdentity: codeIdentity) != nil
     }
 }
 

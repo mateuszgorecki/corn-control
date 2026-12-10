@@ -14,15 +14,27 @@ public struct UsageReport: Codable, Hashable, Sendable {
     public var stops: [StopEvent]?
     /// The agent's version; `nil` from an agent that doesn't say.
     public var agent: ComponentVersion?
+    /// Sent while the agent terminates (SIGTERM): its use is recorded, but a dying agent enforces nothing, so
+    /// the report doesn't count as liveness. `nil` from an agent that doesn't say (counts, as before).
+    public var final: Bool?
+    /// Whether the agent has finished at least one full enforcement tick. `false` until then: such a report
+    /// is not liveness and its browser list (not gathered yet) is ignored. `nil` from an agent that doesn't say.
+    public var enforcing: Bool?
 
     public init(seconds: [AllowancePeriod: TimeInterval], at: Date, browsers: [String]? = nil, stops: [StopEvent]? = nil,
-                agent: ComponentVersion? = nil) {
+                agent: ComponentVersion? = nil, final: Bool? = nil, enforcing: Bool? = nil) {
         self.seconds = seconds
         self.at = at
         self.browsers = browsers
         self.stops = stops
         self.agent = agent
+        self.final = final
+        self.enforcing = enforcing
     }
+
+    /// Whether the report shows an agent that runs and enforces, so the backstop stays off: neither a final
+    /// report nor one sent before the agent's first full tick.
+    public var showsLiveness: Bool { final != true && enforcing != false }
 }
 
 /// Limits the daemon puts on usage reports.

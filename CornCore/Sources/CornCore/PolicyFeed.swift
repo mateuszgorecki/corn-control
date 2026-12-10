@@ -26,8 +26,10 @@ public final class PolicyFeed: @unchecked Sendable {
     private var reachable: Bool?
     private var reportsFailing = false
     private var timers: [DispatchSourceTimer] = []
-    /// Bundle IDs of the browsers the agent knows, sent with every report; every access holds `lock`.
-    private var browsers: [String] = []
+    /// Bundle IDs of the browsers the agent knows, sent with every report once listed; every access holds `lock`.
+    private var browsers: [String]?
+    /// The agent finished a full enforcement tick (`markEnforced`); every access holds `lock`.
+    private var enforced = false
 
     /// `log` gets a line for each change worth logging (reachability, failing reports, a new policy).
     /// `version` is the agent's, sent with every report.
@@ -89,6 +91,11 @@ public final class PolicyFeed: @unchecked Sendable {
         lock.withLock { browsers = sorted }
     }
 
+    /// The agent finished a full enforcement tick: its reports count as liveness from now on.
+    public func markEnforced() {
+        lock.withLock { enforced = true }
+    }
+
     /// Counts one meter tick (see `UsageMeter.tick`); returns the blocks counted.
     public func meter(elapsed: TimeInterval, idle: TimeInterval, app: AppIdentity?, url: String?, tabUnreadable: Bool,
                policy: EffectivePolicy) -> Set<UUID> {
@@ -128,10 +135,11 @@ public final class PolicyFeed: @unchecked Sendable {
     }
 
     /// Sends the counted use now on the feed's queue, without blocking the caller, and calls `done` on the main
-    /// queue with whether the daemon recorded it. The agent calls it before it exits for an update.
-    public func flush(_ done: @escaping @MainActor @Sendable (Bool) -> Void) {
+    /// queue with whether the daemon recorded it. The agent calls it before it exits for an update, and with
+    /// `final` on SIGTERM: a final report records the use but doesn't count as liveness.
+    public func flush(final: Bool = false, _ done: @escaping @MainActor @Sendable (Bool) -> Void) {
         queue.async { [self] in
-            let recorded = report()
+            let recorded = report(final: final)
             DispatchQueue.main.async { MainActor.assumeIsolated { done(recorded) } }
         }
     }
@@ -144,16 +152,19 @@ public final class PolicyFeed: @unchecked Sendable {
     /// The report is stamped with a fresh anchor, so one taken before a sleep can't make it look early or late.
     /// True when the daemon recorded it.
     @discardableResult
-    private func report() -> Bool {
+    private func report(final: Bool = false) -> Bool {
         do { try refreshAnchor() } catch {
             if !reportsFailing { log("can't read the daemon's time, keeping the use for the next report: \(error)") }
             reportsFailing = true
             return false
         }
-        let (seconds, stops, browsers) = lock.withLock { (account.takeReport(), account.stopsInFlight, browsers) }
+        let (seconds, stops, browsers, enforced) = lock.withLock {
+            (account.takeReport(), account.stopsInFlight, browsers, enforced)
+        }
         do {
             let reply = try client.send(.reportUsage(UsageReport(seconds: seconds, at: now(), browsers: browsers,
-                                                                 stops: stops.isEmpty ? nil : stops, agent: version)))
+                                                                 stops: stops.isEmpty ? nil : stops, agent: version,
+                                                                 final: final ? true : nil, enforcing: enforced)))
             if case let .failed(why) = reply {
                 // Not recorded: read the daemon's time again before the next try.
                 lock.withLock { anchorDoubted = true }

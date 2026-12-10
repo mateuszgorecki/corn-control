@@ -88,7 +88,7 @@ extension AgentDelegate {
     /// Nonisolated, so its closures run on `queue` without the main actor (a closure formed on the main actor
     /// would trap there).
     nonisolated static func terminationSource(feed: PolicyFeed, queue: DispatchQueue) -> DispatchSourceSignal {
-        let exit = TerminationExit(flush: { done in feed.flush(done) },
+        let exit = TerminationExit(flush: { done in feed.flush(final: true, done) },
                                    after: { delay, work in queue.asyncAfter(deadline: .now() + delay, execute: work) },
                                    exit: { reason in
                                        AgentLog.say(reason)

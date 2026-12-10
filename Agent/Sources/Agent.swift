@@ -156,6 +156,8 @@ final class Agent {
         postNotices(policy)
         enforceProcesses(policy)
         scanTabs(policy, tier: .appleEvents)
+        // From now on the agent's reports keep the daemon's backstop off.
+        feed.markEnforced()
     }
 
     /// Applies the user's not-a-browser list from `policy`'s configuration: when it changed, the browser cache
