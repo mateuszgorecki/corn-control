@@ -251,8 +251,9 @@ public struct ProcessBackstop: Sendable {
         if let browsers, !p.bundlePaths.isEmpty {
             for identity in identities {
                 if browsers.isBrowser(bundleID: identity.bundleID, engine: engine(identity.path)) {
-                    // An extension or a system part inside a browser is not the browser.
-                    guard BrowserBackstop.closes(p.path, inBrowser: identity.path) else { return nil }
+                    // An extension or a system part inside a browser is not that browser, but it may still be
+                    // inside another one further in (a browser copied into an extension), so look on.
+                    guard BrowserBackstop.closes(p.path, inBrowser: identity.path) else { continue }
                     return signedByUs(p) ? nil : browsers.block
                 }
             }

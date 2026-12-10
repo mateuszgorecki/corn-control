@@ -16,17 +16,38 @@ enum ProcessList {
         var pids = [pid_t](repeating: 0, count: Int(capacity) + 64)
         let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
         guard count > 0 else { return [] }
-        return pids.prefix(Int(count)).compactMap(entry)
+        return pids.prefix(Int(count)).compactMap { entry($0) }
     }
 
-    /// One process as it is now, `nil` when it is gone or can't be read.
-    static func entry(_ pid: pid_t) -> ProcessEntry? {
+    /// Every process whose executable was deleted while it runs (an updater moved a new bundle over its own and
+    /// deleted the old one), listed with `StaleAgents.unlinkedPath` of its process name.
+    static func unlinked() -> [ProcessEntry] {
+        let capacity = proc_listallpids(nil, 0)
+        guard capacity > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(capacity) + 64)
+        let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+        guard count > 0 else { return [] }
+        return pids.prefix(Int(count)).compactMap { entry($0, unlinked: true) }.filter { !$0.path.hasPrefix("/") }
+    }
+
+    /// One process as it is now, `nil` when it is gone or can't be read. With `unlinked`, a process whose
+    /// executable was deleted is listed with `StaleAgents.unlinkedPath` of its process name.
+    static func entry(_ pid: pid_t, unlinked: Bool = false) -> ProcessEntry? {
         guard pid > 0 else { return nil }
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
         var path = [CChar](repeating: 0, count: pathSize)
-        guard proc_pidpath(pid, &path, UInt32(pathSize)) > 0 else { return nil }
+        let read: String
+        if proc_pidpath(pid, &path, UInt32(pathSize)) > 0 {
+            read = String(cString: path)
+        } else if unlinked, errno == ENOENT {
+            let name = withUnsafeBytes(of: info.pbi_name) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            guard !name.isEmpty else { return nil }
+            read = StaleAgents.unlinkedPath(name: name)
+        } else {
+            return nil
+        }
         // Read again after the path: an `exec` in between changes neither, but a pid reused in between does.
         var again = proc_bsdinfo()
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &again, size) == size,
@@ -34,7 +55,7 @@ enum ProcessList {
         else { return nil }
         return ProcessEntry(pid: pid, uid: info.pbi_ruid, euid: info.pbi_uid,
                             started: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
-                            path: String(cString: path))
+                            path: read)
     }
 }
 
@@ -139,13 +160,17 @@ final class ProcessWatch: @unchecked Sendable {
     private func endStaleAgents(_ processes: inout [ProcessEntry]) {
         guard var stale = staleAgents else { return }
         let quiet = agentQuietFor()
-        if quiet >= StaleAgents.quiet && processes.isEmpty { processes = ProcessList.all() }
-        let actions = stale.step(processes: processes, quietFor: quiet, at: now(), replaced: Self.replacedSinceStart,
-                                 codeChanged: Self.codeChanged)
+        var candidates: [ProcessEntry] = []
+        if quiet >= StaleAgents.quiet {
+            if processes.isEmpty { processes = ProcessList.all() }
+            candidates = processes + ProcessList.unlinked()
+        }
+        let actions = stale.step(processes: candidates, quietFor: quiet, at: now(),
+                                 codeChanged: { RunningCode.changedOnDisk(pid: $0.pid) })
         staleAgents = stale
         for action in actions {
             let p = action.process
-            guard ProcessList.entry(p.pid)?.generation == p.generation else { continue }
+            guard ProcessList.entry(p.pid, unlinked: true)?.generation == p.generation else { continue }
             switch action {
             case .terminate:
                 send(SIGTERM, to: p.pid, "the agent (pid \(p.pid)) runs from a file an update replaced, so the daemon "
@@ -154,22 +179,6 @@ final class ProcessWatch: @unchecked Sendable {
                 send(SIGKILL, to: p.pid, "force-killing the agent (pid \(p.pid)) that runs from a replaced file")
             }
         }
-    }
-
-    /// Whether the file at the process's path changed (its inode: a new file moved over it) after the process started.
-    static func replacedSinceStart(_ p: ProcessEntry) -> Bool {
-        var st = stat()
-        guard stat(p.path, &st) == 0 else { return false }
-        let changed = UInt64(max(0, st.st_ctimespec.tv_sec)) * 1_000_000 + UInt64(max(0, st.st_ctimespec.tv_nsec)) / 1000
-        return changed > p.started
-    }
-
-    /// Whether the running code of the process no longer matches its file on disk.
-    static func codeChanged(_ p: ProcessEntry) -> Bool {
-        var code: SecCode?
-        let attributes = [kSecGuestAttributePid: NSNumber(value: p.pid)] as CFDictionary
-        guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess, let code else { return false }
-        return SecCodeCheckValidity(code, [], nil) == errSecCSStaticCodeChanged
     }
 
     private func send(_ signal: Int32, to pid: Int32, _ message: String) {

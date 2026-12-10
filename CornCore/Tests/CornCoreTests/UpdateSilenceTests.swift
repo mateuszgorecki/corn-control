@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import Testing
 
 @testable import CornCore
@@ -167,8 +168,8 @@ import Testing
     let agent = "/Applications/CornControl.app/Contents/Library/LoginItems/CornControlAgent.app/Contents/MacOS/CornControlAgent"
 
     func stale(_ quiet: TimeInterval, _ checker: inout StaleAgents, _ processes: [ProcessEntry], at now: Date,
-               replaced: Bool = true, changed: Bool = true) -> [StaleAgents.Action] {
-        checker.step(processes: processes, quietFor: quiet, at: now, replaced: { _ in replaced }, codeChanged: { _ in changed })
+               changed: Bool = true) -> [StaleAgents.Action] {
+        checker.step(processes: processes, quietFor: quiet, at: now, codeChanged: { _ in changed })
     }
 
     @Test func theAgentPathFollowsTheDaemon() {
@@ -193,9 +194,8 @@ import Testing
         let running = ProcessEntry(pid: 300, uid: user, started: 1, path: agent)
         for pass in 0..<3 {
             let at = t0 + TimeInterval(pass * 2)
-            // The file was touched but holds the same code, or it was not replaced at all.
-            #expect(stale(60, &checker, [running], at: at, replaced: true, changed: false).isEmpty)
-            #expect(stale(60, &checker, [running], at: at, replaced: false, changed: true).isEmpty)
+            // The file was touched or moved but holds the same code.
+            #expect(stale(60, &checker, [running], at: at, changed: false).isEmpty)
         }
         // Another path, or a system account at our path, is never ours.
         let elsewhere = ProcessEntry(pid: 302, uid: user, started: 1, path: "/tmp/CornControlAgent")
@@ -209,21 +209,45 @@ import Testing
         #expect(stale(60, &checker, [fresh], at: t0 + 2).isEmpty)
     }
 
+    @Test func anAgentWhoseBundleAnUpdaterDeletedIsEndedToo() {
+        // An updater moved in a new bundle it prepared earlier and deleted the old one: the old agent's path
+        // can't be read any more, so the daemon lists it under its process name.
+        var checker = StaleAgents(paths: [agent])
+        let gone = ProcessEntry(pid: 310, uid: user, started: 1, path: StaleAgents.unlinkedPath(name: "CornControlAgent"))
+        let stranger = ProcessEntry(pid: 311, uid: user, started: 1, path: StaleAgents.unlinkedPath(name: "fox"))
+        let system = ProcessEntry(pid: 312, uid: 0, started: 1, path: StaleAgents.unlinkedPath(name: "CornControlAgent"))
+        #expect(stale(StaleAgents.quiet, &checker, [gone, stranger, system], at: t0).isEmpty)
+        #expect(stale(StaleAgents.quiet + 2, &checker, [gone, stranger, system], at: t0 + 2) == [.terminate(gone)])
+        // Never a real path: an unlinked listing can't stand for a file someone put there.
+        #expect(!StaleAgents.unlinkedPath(name: "CornControlAgent").hasPrefix("/"))
+    }
+
+    @Test func runningCodeCountsAMissingFileAsChanged() {
+        #expect(RunningCode.changed(copied: errSecSuccess, validity: errSecCSStaticCodeChanged))
+        #expect(RunningCode.changed(copied: RunningCode.fileNotFound, validity: nil))
+        #expect(RunningCode.changed(copied: errSecCSStaticCodeNotFound, validity: nil))
+        #expect(RunningCode.changed(copied: errSecSuccess, validity: RunningCode.fileNotFound))
+        #expect(!RunningCode.changed(copied: errSecSuccess, validity: errSecSuccess))
+        // A process that can't be read (gone, or no access) is not counted as changed.
+        #expect(!RunningCode.changed(copied: errSecCSNoSuchCode, validity: nil))
+        #expect(!RunningCode.changed(copied: errSecSuccess, validity: errSecCSUnsigned))
+    }
+
     // MARK: The backstop closes browsers only
 
     let safari = "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app"
     let chrome = "/Applications/Google Chrome.app"
 
-    func backstopCloses(_ path: String) -> Bool {
+    func backstopCloses(_ path: String, ids extra: [String: String] = [:], engines: [String: BrowserEngine] = [:]) -> Bool {
         let block = Block(name: "Adult websites", web: ["video.example"], exceptions: ["video.example/learn"])
         var c = DaemonController(state: DaemonState(configuration: Configuration(blocks: [block])),
                                  engine: LockEngine(clock: warsaw), lastUsageReport: t0)
         _ = c.handle(.reportUsage(UsageReport(seconds: [:], at: t0, browsers: ["com.apple.Safari", "com.google.Chrome"])), at: t0)
         let silent = t0 + Metering.silenceLimit + 1
         let backstop = ProcessBackstop(protected: ProtectedProcesses(ownPID: 400, ownPaths: []))
-        let ids = [safari: "com.apple.Safari", chrome: "com.google.Chrome"]
+        let ids = [safari: "com.apple.Safari", chrome: "com.google.Chrome"].merging(extra) { $1 }
         return backstop.block(for: ProcessEntry(pid: 500, uid: user, path: path), policy: c.policy(at: silent),
-                              browsers: c.browserBackstop(at: silent), bundleID: { ids[$0] }) != nil
+                              browsers: c.browserBackstop(at: silent), bundleID: { ids[$0] }, engine: { engines[$0] }) != nil
     }
 
     @Test func theBackstopClosesTheBrowserAndItsHelpers() {
@@ -250,6 +274,22 @@ import Testing
         #expect(!backstopCloses("/System/Library/CoreServices/Safari.app/Contents/MacOS/Safari"))
     }
 
+    @Test func aBrowserInsideAnotherBrowsersExtensionIsStillClosed() {
+        // A browser copied into an extension of a browser: the extension spares it from the outer one only.
+        let inner = chrome + "/Contents/PlugIns/x.appex/Google Chrome.app"
+        #expect(backstopCloses(inner + "/Contents/MacOS/Google Chrome", ids: [inner: "com.google.Chrome"]))
+        // The same inside a bundle of an app that only looks like a Gecko browser (an empty XUL file).
+        let outer = "/Users/me/Outer.app"
+        let nested = outer + "/Contents/PlugIns/Container.bundle/Google Chrome.app"
+        #expect(backstopCloses(nested + "/Contents/MacOS/Google Chrome", ids: [nested: "com.google.Chrome"],
+                               engines: [outer: .gecko]))
+        // A browser by its engine alone, nested in another browser's XPC service.
+        let fox = chrome + "/Contents/XPCServices/Updater.xpc/Fox.app"
+        #expect(backstopCloses(fox + "/Contents/MacOS/fox", engines: [fox: .gecko]))
+        // The extension itself, with no browser inside it, stays spared.
+        #expect(!backstopCloses(chrome + "/Contents/PlugIns/x.appex/Contents/MacOS/x", ids: [inner: "com.google.Chrome"]))
+    }
+
     @Test func theBrowserRuleReadsThePathBelowTheBrowser() {
         #expect(BrowserBackstop.closes(chrome + "/Contents/MacOS/Google Chrome", inBrowser: chrome))
         #expect(!BrowserBackstop.closes("/Applications/Other.app/Contents/MacOS/Other", inBrowser: chrome))
@@ -272,5 +312,54 @@ import Testing
         let quiet = StatusReport(at: t0, blocks: [], daemonVersion: app, agentVersion: nil)
         #expect(UpdateSkew(app: app, status: quiet) == nil)
         #expect(try DaemonWire.decode(StatusReport.self, from: DaemonWire.encode(old)) == old)
+    }
+}
+
+/// SIGTERM ends the agent after one bounded report, whatever the daemon does.
+@MainActor struct TerminationExitTests {
+    final class Calls: @unchecked Sendable {
+        var exits: [String] = []
+        var flushes = 0
+        var deadline: (@Sendable () -> Void)?
+        var delay: TimeInterval?
+        var reported: (@MainActor @Sendable (Bool) -> Void)?
+    }
+
+    func exit(_ calls: Calls) -> TerminationExit {
+        TerminationExit(flush: { done in calls.flushes += 1; calls.reported = done },
+                        after: { delay, work in calls.delay = delay; calls.deadline = work },
+                        exit: { calls.exits.append($0) })
+    }
+
+    @Test func aReportThatGoesThroughEndsTheAgentAtOnce() {
+        let calls = Calls()
+        let termination = exit(calls)
+        termination.terminate()
+        #expect(calls.flushes == 1 && calls.delay == 2 && calls.exits.isEmpty)
+        calls.reported?(true)
+        #expect(calls.exits == ["SIGTERM: the use counted so far is reported: exiting"])
+        // The deadline that fires later doesn't exit twice.
+        calls.deadline?()
+        #expect(calls.exits.count == 1)
+    }
+
+    @Test func aDaemonThatDoesntAnswerHoldsTheAgentTwoSecondsAtMost() {
+        let calls = Calls()
+        let termination = exit(calls)
+        termination.terminate()
+        // A second SIGTERM starts nothing new.
+        termination.terminate()
+        #expect(calls.flushes == 1)
+        calls.deadline?()
+        #expect(calls.exits == ["SIGTERM: no answer to the last report within 2 s: exiting"])
+        calls.reported?(false)
+        #expect(calls.exits.count == 1)
+    }
+
+    @Test func aRefusedReportStillEndsTheAgent() {
+        let calls = Calls()
+        exit(calls).terminate()
+        calls.reported?(false)
+        #expect(calls.exits == ["SIGTERM: the use counted so far couldn't be reported: exiting"])
     }
 }

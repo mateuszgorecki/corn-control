@@ -120,7 +120,7 @@ final class Agent {
     private lazy var updateExit = AgentUpdateExiter(
         flush: { [feed] done in feed.flush(done) },
         unreported: { [feed] in feed.hasUnreported() },
-        lockedOut: { OwnCode.changedOnDisk() },
+        lockedOut: { RunningCode.ownChangedOnDisk() },
         schedule: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated(work) } },
         exit: { reason in
             AgentLog.say(reason)

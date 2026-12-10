@@ -21,6 +21,10 @@ final class AgentDelegate: NSObject, NSApplicationDelegate {
     /// Exits for a replaced executable (production only: launchd's KeepAlive starts the new one; a dev agent
     /// started with `open` has nothing to start it again).
     private var update: BinaryWatcher?
+    /// Ends the agent on SIGTERM after one bounded report (`TerminationExit`).
+    private var termination: DispatchSourceSignal?
+    /// Where SIGTERM is handled and its deadline runs: never the main queue, which a hung call may hold.
+    private let terminationQueue = DispatchQueue(label: "pl.mateusz.corncontrol.agent.sigterm")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         MainActor.assumeIsolated {
@@ -58,8 +62,10 @@ final class AgentDelegate: NSObject, NSApplicationDelegate {
             }
             self.server = server
             let lead = UserDefaults.standard.integer(forKey: "NoticeLeadMinutes")
-            let agent = Agent(feed: PolicyFeed(client: DaemonClient(endpoint: endpoint, timeout: 5), log: AgentLog.say,
-                                                     version: ComponentVersion.current), pages: pages, noticeFile: noticeFile,
+            let feed = PolicyFeed(client: DaemonClient(endpoint: endpoint, timeout: 5), log: AgentLog.say,
+                                  version: ComponentVersion.current)
+            handleTermination(feed: feed)
+            let agent = Agent(feed: feed, pages: pages, noticeFile: noticeFile,
                               noticeLeadMinutes: (1...120).contains(lead) ? lead : NoticeTiming.defaultLeadMinutes,
                               forceTier2: forceTier2, assumeActive: assumeActive)
             agent.start()
@@ -74,6 +80,27 @@ final class AgentDelegate: NSObject, NSApplicationDelegate {
 }
 
 extension AgentDelegate {
+    /// On SIGTERM: one report of the use counted so far, then exit, after `TerminationExit.limit` at the latest.
+    @MainActor func handleTermination(feed: PolicyFeed) {
+        termination = Self.terminationSource(feed: feed, queue: terminationQueue)
+    }
+
+    /// Nonisolated, so its closures run on `queue` without the main actor (a closure formed on the main actor
+    /// would trap there).
+    nonisolated static func terminationSource(feed: PolicyFeed, queue: DispatchQueue) -> DispatchSourceSignal {
+        let exit = TerminationExit(flush: { done in feed.flush(done) },
+                                   after: { delay, work in queue.asyncAfter(deadline: .now() + delay, execute: work) },
+                                   exit: { reason in
+                                       AgentLog.say(reason)
+                                       Darwin.exit(0)
+                                   })
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: queue)
+        source.setEventHandler { exit.terminate() }
+        source.resume()
+        signal(SIGTERM, SIG_IGN)
+        return source
+    }
+
     /// See `Agent.exitForUpdate`.
     @MainActor func exitForUpdate() { agent?.exitForUpdate() }
 }
