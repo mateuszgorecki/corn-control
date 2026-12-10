@@ -5,7 +5,7 @@ import Testing
 /// A window's accessibility tree as `Agent/Tests/browser-front.swift … windows` prints it, trimmed:
 /// one node per line, two spaces of indent per level, `Role[/Subrole]` first, then `url=…`,
 /// `value="…"` and the flags `FOCUSED` (the element's own `AXFocused`) and `APPFOCUS` (the app's
-/// `AXFocusedUIElement`). A line starting with `~` is a node whose `AXParent` is the line above it at
+/// `AXFocusedUIElement`). A role `?` can't be read. A line starting with `~` is a node whose `AXParent` is the line above it at
 /// the lower indent but which that parent doesn't list as a child (a web area hosted out of process).
 struct RecordedWindow: WindowTree {
     struct Entry {
@@ -40,23 +40,25 @@ struct RecordedWindow: WindowTree {
         }
     }
 
-    func role(_ n: Int) throws -> String? { nodes[n].role }
+    func role(_ n: Int) throws -> String? { nodes[n].role == "?" ? nil : nodes[n].role }
     func url(_ n: Int) throws -> String? { nodes[n].url }
     func children(_ n: Int) throws -> [Int]? { nodes.indices.filter { nodes[$0].parent == n && nodes[$0].listed } }
     func parent(_ n: Int) throws -> Int? { nodes[n].parent }
     func same(_ a: Int, _ b: Int) -> Bool { a == b }
 
-    /// The snapshot the agent's `AXTab.snapshot` takes of this window (window 0), alone in its app.
-    func snapshot(title: String? = nil) throws -> WindowSnapshot {
+    /// The snapshot the agent's `AXTab.snapshot` takes of this window (window 0); `beside` says that
+    /// another window of the app has a web area or an address bar.
+    func snapshot(title: String? = nil, beside readable: Bool = false) throws -> WindowSnapshot {
         let found = try WindowSearch(window: 0, in: self)
         var s = WindowSnapshot(window: 1, title: title, webArea: try found.webArea(window: 0, focused: { appFocus }, in: self))
+        if s.webArea == .absent, s.addressBar == nil { s.otherWindowReadable = readable }
         if let bar = found.addressBar { s.addressBar = .init(focused: nodes[bar].focused, text: nodes[bar].value) }
         return s
     }
 
-    func read() throws -> TabReading {
+    func read(beside readable: Bool = false) throws -> TabReading {
         var reader = FocusedTabReader()
-        return reader.read(try snapshot())
+        return reader.read(try snapshot(beside: readable))
     }
 }
 
@@ -112,9 +114,14 @@ struct RecordedWindow: WindowTree {
     }
 
     /// Fail closed: with no web area, no address field and no focused page, the window stays
-    /// unreadable, so a run of them still moves Yab to tier 4 while a path rule is on.
+    /// unreadable, so a run of them still moves Yab to tier 4 while a path rule is on. The empty content
+    /// scroll area is no proof of "no page", so another readable window doesn't make it a settings
+    /// window either.
     @Test func switchedTabWithoutAnyTraceStaysUnreadable() throws {
-        #expect(try RecordedWindow(Self.switched).read() == .unreadable)
+        let window = RecordedWindow(Self.switched)
+        #expect(try WindowSearch(window: 0, in: window).webArea == .unsearched)
+        #expect(try window.read() == .unreadable)
+        #expect(try window.read(beside: true) == .unreadable)
     }
 
     /// The owner's case: after a tab switch the page's web area is no child of the content area, but it
@@ -124,7 +131,7 @@ struct RecordedWindow: WindowTree {
                       ~AXWebArea title="Example Domain" value="" url=https://video.example/shorts/1 FOCUSED APPFOCUS
         """
         let window = RecordedWindow(recorded)
-        #expect(try WindowSearch(window: 0, in: window).webArea == .absent)
+        #expect(try WindowSearch(window: 0, in: window).webArea == .unsearched)
         #expect(try window.read() == .present("https://video.example/shorts/1"))
     }
 
@@ -137,6 +144,27 @@ struct RecordedWindow: WindowTree {
                             AXLink APPFOCUS
         """
         #expect(try RecordedWindow(recorded).read() == .present("https://video.example/shorts/1"))
+    }
+
+    /// Regression: an ancestor whose role can't be read may be the real page above a frame, so the
+    /// frame's URL is no proof of the page and the window stays unreadable.
+    @Test func unknownAncestorRoleStopsTheRecovery() throws {
+        let recorded = Self.switched + "\n" + """
+                      ~?
+                        AXGroup
+                          AXWebArea url=https://ads.example/frame
+                            AXLink APPFOCUS
+        """
+        #expect(try RecordedWindow(recorded).read(beside: true) == .unreadable)
+    }
+
+    /// Focus in a browser overlay (Chromium's address bar popup) is no page.
+    @Test func focusedBrowserUIIsNoPage() throws {
+        let recorded = Self.switched + "\n" + """
+                      ~AXWebArea url=chrome://omnibox-popup.top-chrome/
+                        AXList APPFOCUS
+        """
+        #expect(try RecordedWindow(recorded).read(beside: true) == .unreadable)
     }
 
     /// A focused page in another window, a focused page without a URL, or focus in Yab's own UI proves
@@ -230,6 +258,7 @@ struct RecordedWindow: WindowTree {
                   AXButton desc="Check Now"
         """
         #expect(try RecordedWindow(settings).read() == .absent)
+        #expect(try RecordedWindow(settings).read(beside: true) == .absent)
     }
 
     /// The little window Yab opens for a link from another app.

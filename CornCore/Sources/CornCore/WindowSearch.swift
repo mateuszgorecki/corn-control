@@ -28,6 +28,9 @@ public struct WindowSearch<Node> {
     /// The walk covered the whole window: it didn't stop at `budget` and every child list it needed
     /// could be read.
     public var complete = true
+    /// A scroll area outside web areas lists no children: a content host that shows something it
+    /// doesn't expose (Yab's page after a tab switch, or one still loading), so no proof of "no page".
+    public var emptyContentHost = false
 
     /// Nodes visited at most, so a huge or cyclic tree can't stall the scan.
     public static var budget: Int { 3000 }
@@ -55,6 +58,7 @@ public struct WindowSearch<Node> {
             }
             if webAreaURL != nil, addressBar != nil { break }
             guard let children = try tree.children(node) else { unread = true; continue }
+            if role == "AXScrollArea", children.isEmpty { emptyContentHost = true }
             for child in children { queue.append((child, inToolbar || role == "AXToolbar")) }
         }
         if !queue.isEmpty || unread, webAreaURL == nil || addressBar == nil { complete = false }
@@ -78,7 +82,8 @@ public struct WindowSearch<Node> {
     /// reach it: some browsers (Yab after a tab switch) host the page's web area out of process and
     /// list it as nobody's child, yet its parents still lead to the window. The page is the outermost
     /// web area between `focused` and `window` (an inner one is a frame). `nil` unless that chain ends
-    /// at `window` and the outermost web area has a URL that is no browser UI.
+    /// at `window`, every role on it can be read (an unknown one may be the real page above a frame),
+    /// and the outermost web area has a URL that is no browser UI.
     public static func focusedPageURL<Tree: WindowTree>(focused: Node, window: Node, in tree: Tree) throws -> String?
     where Tree.Node == Node {
         var node: Node? = focused
@@ -90,7 +95,8 @@ public struct WindowSearch<Node> {
                 guard let pageURL, !isBrowserUI(pageURL) else { return nil }
                 return pageURL
             }
-            if try tree.role(n) == "AXWebArea" { pageURL = try tree.url(n) }
+            guard let role = try tree.role(n) else { return nil }
+            if role == "AXWebArea" { pageURL = try tree.url(n) }
             node = try tree.parent(n)
         }
         return nil
@@ -107,10 +113,11 @@ public struct WindowSearch<Node> {
         return webArea
     }
 
-    /// What the walk says about the page content, for `WindowSnapshot.webArea`.
+    /// What the walk says about the page content, for `WindowSnapshot.webArea`. Only a whole window
+    /// without a web area or an empty content host is `absent`, the positive evidence of "no page".
     public var webArea: WindowSnapshot.WebArea {
         if let webAreaURL { return .url(webAreaURL) }
         if hasWebArea { return .withoutURL }
-        return complete ? .absent : .unsearched
+        return complete && !emptyContentHost ? .absent : .unsearched
     }
 }
