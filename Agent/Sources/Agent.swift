@@ -18,6 +18,8 @@ final class Agent {
         /// The tier last logged, so changes are logged once.
         var logged: Tier?
         var scanning = false
+        /// A tier-2 scan runs while tier 1 still waits (`BrowserTiers.backup`).
+        var backupScanning = false
         var lastFullScan: Date = .distantPast
         /// Index into `pages` of the first block page this browser accepted.
         var firstPage = 0
@@ -167,10 +169,7 @@ final class Agent {
     /// was answered and applied, or it falls to tier 4. From then on its reports keep the daemon's backstop off.
     private func markEnforcedOnce(_ policy: EffectivePolicy) {
         guard !firstEnforcement.done else { return }
-        let states = browsers.values.map { b -> FirstEnforcement.Browser in
-            if b.settled { return .settled }
-            return b.tiers.active(accessibilityTrusted: trusted) == .close ? .closing : .pending
-        }
+        let states = browsers.values.map { FirstEnforcement.browser(settled: $0.settled, tiers: $0.tiers, accessibilityTrusted: trusted) }
         guard firstEnforcement.tick(hasWebRules: policy.hasWebRules, browsers: states) else { return }
         AgentLog.say("enforced once (\(states.count) browsers settled): reports count as liveness from now on")
         feed.markEnforced()
@@ -312,15 +311,23 @@ final class Agent {
 
     // MARK: Tiers 1 and 2
 
-    /// Starts a scan of every idle browser whose active tier is `tier`.
+    /// Starts a scan of every idle browser whose active tier is `tier`, and on tier 2 also of every browser whose
+    /// tier 1 still waits (an unanswered Automation prompt must not leave its tabs unenforced).
     private func scanTabs(_ policy: EffectivePolicy, tier only: Tier) {
         guard policy.hasWebRules else { return }
         let now = feed.now()
         // Each browser has its own queues: a stalled one only holds up its own next scan.
-        for (pid, b) in browsers where !b.scanning {
+        for (pid, b) in browsers {
+            if only == .accessibility, !b.backupScanning, b.tiers.backup(accessibilityTrusted: trusted) == .accessibility {
+                browsers[pid]?.backupScanning = true
+                b.ax.scan(policy: policy, pages: pages, firstPage: b.firstPage, now: { [feed] in feed.now() }) { [weak self] result in
+                    self?.finished(pid: pid, tier: .accessibility, backup: true, result)
+                }
+            }
+            guard !b.scanning else { continue }
             let tier = b.tiers.active(accessibilityTrusted: trusted)
             guard tier == only else { continue }
-            let done: @MainActor @Sendable (ScanResult) -> Void = { [weak self] result in self?.finished(pid: pid, tier: tier, result) }
+            let done: @MainActor @Sendable (ScanResult) -> Void = { [weak self] result in self?.finished(pid: pid, tier: tier, backup: false, result) }
             switch tier {
             case .appleEvents:
                 guard let session = b.session else { continue }
@@ -394,11 +401,15 @@ final class Agent {
         }
     }
 
-    private func finished(pid: pid_t, tier: Tier, _ result: ScanResult) {
+    /// A scan of `tier` came back; `backup`: a tier-2 scan while tier 1 still waits (`BrowserTiers.backup`).
+    private func finished(pid: pid_t, tier: Tier, backup: Bool, _ result: ScanResult) {
         guard var b = browsers[pid] else { return }
-        b.scanning = false
+        if backup { b.backupScanning = false } else { b.scanning = false }
         // Only an answer enforced anything; a failed scan moves the browser on to another tier or to tier 4.
-        if result.outcome == .answered { b.settled = true }
+        if !b.settled, FirstEnforcement.settles(result.outcome, frontRead: result.frontRead, backup: backup) {
+            b.settled = true
+            if backup { AgentLog.say("\(b.name) enforced through tier 2 while tier 1 waits (Automation prompt or first Apple Event)") }
+        }
         b.front.record(read: result.frontRead, url: result.frontURL, at: feed.now())
         if let answer = result.frontAnswer, answer != b.frontAnswer {
             AgentLog.say("\(b.name) tier 1 front tab URL: \(answer)\(result.frontRead ? "" : " (unread)")")
