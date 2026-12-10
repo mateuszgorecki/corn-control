@@ -14,6 +14,15 @@ struct StatisticsView: View {
     @State private var problem: String?
     /// The daemon keeps no statistics (it predates them).
     @State private var missing = false
+    /// The version of the daemon that gave `problem`: after the daemon switches to an update, its predecessor's
+    /// problem is not shown while the new one is asked.
+    @State private var problemFrom: ComponentVersion?
+
+    /// What a load depends on: the period, and the daemon (a switch to an update loads again at once).
+    private struct LoadKey: Equatable {
+        var period: Period
+        var daemon: ComponentVersion?
+    }
 
     enum Period: Int, CaseIterable {
         case today = 1
@@ -53,7 +62,7 @@ struct StatisticsView: View {
                     .padding()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .accessibilityIdentifier("stats.updating")
-            } else if let problem {
+            } else if let problem, problemFrom == model.status?.daemonVersion {
                 Label(problem, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.secondary)
                     .padding()
@@ -65,7 +74,7 @@ struct StatisticsView: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: period) {
+        .task(id: LoadKey(period: period, daemon: model.status?.daemonVersion)) {
             while !Task.isCancelled {
                 await load()
                 try? await Task.sleep(for: .seconds(5))
@@ -74,6 +83,8 @@ struct StatisticsView: View {
     }
 
     private func load() async {
+        let daemon = model.status?.daemonVersion
+        defer { problemFrom = daemon }
         switch await model.send(.stats(days: period.rawValue), quiet: true) {
         case let .stats(r):
             report = r

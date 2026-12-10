@@ -191,21 +191,93 @@ public enum UpdateHandoff {
 /// The agent's way out for an update: after each report sent for it (asynchronously, so enforcement and
 /// metering go on), what to do next.
 public enum AgentUpdateExit: Equatable, Sendable {
-    /// The report was recorded and nothing counted since is unreported: exit now loses nothing.
+    /// Exit now: the report was recorded and nothing counted since is unreported, or the daemon refuses this
+    /// process for good (`lockedOut`), so nothing more can be reported and the new agent will.
     case exit
     /// The report was recorded but use was counted while it was on its way: report again at once.
     case reportAgain
-    /// The report didn't reach the daemon (or use keeps coming): keep enforcing, try at the next check.
+    /// The report didn't reach the daemon (or use keeps coming): keep enforcing, try again in `retryInterval`.
     case wait
 
-    /// How many reports in a row one check sends before it waits for the next check.
+    /// How many reports in a row one try sends before it waits.
     public static let attempts = 3
+    /// How long the agent waits before it tries again on its own (a restarting daemon answers within it).
+    public static let retryInterval: TimeInterval = 3
 
-    /// The step after report number `attempt` of this check (from 1), which the daemon `recorded` or not, with
-    /// `unreported` telling whether counted use is still unrecorded.
-    public static func next(recorded: Bool, unreported: Bool, attempt: Int) -> AgentUpdateExit {
-        guard recorded else { return .wait }
+    /// The step after report number `attempt` of this try (from 1), which the daemon `recorded` or not, with
+    /// `unreported` telling whether counted use is still unrecorded. `lockedOut` is true when this process's code
+    /// no longer matches its file on disk: the daemon checks every connection against our code signature, which
+    /// reads the file, so it refuses every request of this process from now on.
+    public static func next(recorded: Bool, unreported: Bool, attempt: Int, lockedOut: Bool = false) -> AgentUpdateExit {
+        guard recorded else { return lockedOut ? .exit : .wait }
         if !unreported { return .exit }
         return attempt < attempts ? .reportAgain : .wait
+    }
+}
+
+/// Runs the agent's update exit: sends the counted use (`flush`), decides with `AgentUpdateExit`, and tries again
+/// every `AgentUpdateExit.retryInterval` seconds on its own until the exit goes through, so a report refused or
+/// lost while the daemon restarts doesn't leave the agent waiting for the next check of its executable.
+@MainActor public final class AgentUpdateExiter {
+    /// Sends a report and calls back on the main actor with whether the daemon recorded it.
+    public typealias Flush = (@escaping @MainActor @Sendable (Bool) -> Void) -> Void
+
+    private let flush: Flush
+    private let unreported: () -> Bool
+    private let lockedOut: () -> Bool
+    private let schedule: (TimeInterval, @escaping @MainActor () -> Void) -> Void
+    private let exit: (String) -> Void
+    private let log: (String) -> Void
+    private var flushing = false
+    private var retryPending = false
+    private var waitLogged = false
+
+    /// `unreported` and `lockedOut` are read on the main actor right after each report; `schedule` runs a retry
+    /// later on the main actor; `exit` ends the process with the reason as its last log line.
+    public init(flush: @escaping Flush, unreported: @escaping () -> Bool, lockedOut: @escaping () -> Bool,
+                schedule: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> Void,
+                exit: @escaping (String) -> Void, log: @escaping (String) -> Void) {
+        self.flush = flush
+        self.unreported = unreported
+        self.lockedOut = lockedOut
+        self.schedule = schedule
+        self.exit = exit
+        self.log = log
+    }
+
+    /// An update replaced the executable (called again at every later check): starts a try unless one runs or
+    /// is scheduled.
+    public func start() {
+        guard !flushing, !retryPending else { return }
+        attempt(1)
+    }
+
+    private func attempt(_ n: Int) {
+        flushing = true
+        flush { [self] recorded in
+            flushing = false
+            let locked = !recorded && lockedOut()
+            switch AgentUpdateExit.next(recorded: recorded, unreported: unreported(), attempt: n, lockedOut: locked) {
+            case .exit:
+                exit(locked
+                    ? "a new agent is on disk and the daemon refuses this one (its code no longer matches the file): "
+                        + "exiting so launchd starts the new one"
+                    : "a new agent is on disk: exiting so launchd starts it")
+            case .reportAgain:
+                // Use counted while the report was on its way: report that too.
+                attempt(n + 1)
+            case .wait:
+                if !waitLogged {
+                    log("a new agent is on disk; staying until the use counted so far is reported "
+                        + "(trying again every \(Int(AgentUpdateExit.retryInterval)) s)")
+                }
+                waitLogged = true
+                retryPending = true
+                schedule(AgentUpdateExit.retryInterval) { [self] in
+                    retryPending = false
+                    start()
+                }
+            }
+        }
     }
 }

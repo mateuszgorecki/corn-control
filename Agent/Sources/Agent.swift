@@ -116,37 +116,25 @@ final class Agent {
         AgentLog.say("agent started, Accessibility \(trusted ? "allowed" : "not allowed"), block pages \(pages.map(\.base.absoluteString).joined(separator: ", "))")
     }
 
-    /// Whether a pending update exit was already logged as waiting for its usage report.
-    private var updateWaitLogged = false
-    /// A report for the update exit is on its way.
-    private var updateFlushing = false
+    /// Runs the update exit once an update replaced the executable (see `exitForUpdate`).
+    private lazy var updateExit = AgentUpdateExiter(
+        flush: { [feed] done in feed.flush(done) },
+        unreported: { [feed] in feed.hasUnreported() },
+        lockedOut: { OwnCode.changedOnDisk() },
+        schedule: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated(work) } },
+        exit: { reason in
+            AgentLog.say(reason)
+            exit(0)
+        },
+        log: AgentLog.say)
 
     /// An update replaced the agent's executable: reports the counted use, then exits so launchd's KeepAlive
     /// starts the new binary. The report goes out on the feed's queue, so enforcement and metering go on
-    /// meanwhile; the agent exits only once a report was recorded and nothing counted since is unreported
-    /// (checked on the main queue, where the meter ticks, right before the exit). Otherwise it reports again,
-    /// or, when the daemon can't be reached, keeps enforcing and tries at the next check.
-    func exitForUpdate(attempt: Int = 1) {
-        guard !updateFlushing else { return }
-        updateFlushing = true
-        feed.flush { [weak self] recorded in
-            guard let self else { return }
-            updateFlushing = false
-            switch AgentUpdateExit.next(recorded: recorded, unreported: feed.hasUnreported(), attempt: attempt) {
-            case .exit:
-                AgentLog.say("a new agent is on disk: exiting so launchd starts it")
-                exit(0)
-            case .reportAgain:
-                // Use counted while the report was on its way: report that too.
-                exitForUpdate(attempt: attempt + 1)
-                return
-            case .wait:
-                break
-            }
-            if !updateWaitLogged { AgentLog.say("a new agent is on disk; staying until the use counted so far is reported") }
-            updateWaitLogged = true
-        }
-    }
+    /// meanwhile; the agent exits once a report was recorded and nothing counted since is unreported (checked on
+    /// the main queue, where the meter ticks, right before the exit), or at once when the daemon refuses this
+    /// process for good (its code no longer matches the file on disk). Otherwise it keeps enforcing and tries
+    /// again every few seconds on its own (`AgentUpdateExiter`).
+    func exitForUpdate() { updateExit.start() }
 
     private func tick() {
         let now = feed.now()

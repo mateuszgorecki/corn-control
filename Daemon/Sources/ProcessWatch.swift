@@ -76,11 +76,18 @@ final class ProcessWatch: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var bundleIDs = BundleIDReader()
     private var engines = BrowserEngineReader()
+    /// Ends our agent while it runs from a file an update replaced (production only: see `StaleAgents`).
+    private var staleAgents: StaleAgents?
+    /// How long the agent has gone without a report.
+    private let agentQuietFor: () -> TimeInterval
 
     /// `inputs` gives the policy and the browsers to close at each pass.
     init(queue: DispatchQueue, backstop: ProcessBackstop, interval: TimeInterval = 2, now: @escaping () -> Date,
-         stopped: @escaping (StopEvent) -> Void = { _ in },
+         stopped: @escaping (StopEvent) -> Void = { _ in }, staleAgents: StaleAgents? = nil,
+         agentQuietFor: @escaping () -> TimeInterval = { 0 },
          inputs: @escaping () -> (policy: EffectivePolicy, browsers: BrowserBackstop?)) {
+        self.staleAgents = staleAgents
+        self.agentQuietFor = agentQuietFor
         self.queue = queue
         self.stopped = stopped
         self.now = now
@@ -101,7 +108,9 @@ final class ProcessWatch: @unchecked Sendable {
     private func check() {
         let (policy, browsers) = inputs()
         // Nothing to list while no blocking block has app rules and browsers are left alone.
-        let processes = ProcessBackstop.needsProcesses(policy: policy, browsers: browsers) ? ProcessList.all() : []
+        var processes = ProcessBackstop.needsProcesses(policy: policy, browsers: browsers) ? ProcessList.all() : []
+        // Before the browsers: an agent ended here is started again by launchd and reports within seconds.
+        endStaleAgents(&processes)
         let actions = backstop.step(processes: processes, policy: policy, browsers: browsers,
                                     bundleID: { bundleIDs.bundleID(of: $0) }, engine: { engines.engine(of: $0) }, at: now())
         for action in actions {
@@ -123,6 +132,44 @@ final class ProcessWatch: @unchecked Sendable {
                 send(SIGKILL, to: p.pid, "force-killing \(Self.name(p.path)) (pid \(p.pid)): still running, blocked by \(block)")
             }
         }
+    }
+
+    /// Ends the agent while it runs from a file an update replaced and can't reach the daemon. `processes` is
+    /// listed here when the pass didn't list them. On `queue`.
+    private func endStaleAgents(_ processes: inout [ProcessEntry]) {
+        guard var stale = staleAgents else { return }
+        let quiet = agentQuietFor()
+        if quiet >= StaleAgents.quiet && processes.isEmpty { processes = ProcessList.all() }
+        let actions = stale.step(processes: processes, quietFor: quiet, at: now(), replaced: Self.replacedSinceStart,
+                                 codeChanged: Self.codeChanged)
+        staleAgents = stale
+        for action in actions {
+            let p = action.process
+            guard ProcessList.entry(p.pid)?.generation == p.generation else { continue }
+            switch action {
+            case .terminate:
+                send(SIGTERM, to: p.pid, "the agent (pid \(p.pid)) runs from a file an update replaced, so the daemon "
+                    + "refuses its reports: ending it so launchd starts the new one")
+            case .kill:
+                send(SIGKILL, to: p.pid, "force-killing the agent (pid \(p.pid)) that runs from a replaced file")
+            }
+        }
+    }
+
+    /// Whether the file at the process's path changed (its inode: a new file moved over it) after the process started.
+    static func replacedSinceStart(_ p: ProcessEntry) -> Bool {
+        var st = stat()
+        guard stat(p.path, &st) == 0 else { return false }
+        let changed = UInt64(max(0, st.st_ctimespec.tv_sec)) * 1_000_000 + UInt64(max(0, st.st_ctimespec.tv_nsec)) / 1000
+        return changed > p.started
+    }
+
+    /// Whether the running code of the process no longer matches its file on disk.
+    static func codeChanged(_ p: ProcessEntry) -> Bool {
+        var code: SecCode?
+        let attributes = [kSecGuestAttributePid: NSNumber(value: p.pid)] as CFDictionary
+        guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess, let code else { return false }
+        return SecCodeCheckValidity(code, [], nil) == errSecCSStaticCodeChanged
     }
 
     private func send(_ signal: Int32, to pid: Int32, _ message: String) {

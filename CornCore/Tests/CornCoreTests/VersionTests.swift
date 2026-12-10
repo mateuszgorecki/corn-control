@@ -34,7 +34,8 @@ import Testing
         #expect(UpdateSkew(app: v022, status: status(daemon: v023, agent: v023)) == nil)
         // An app that doesn't know its own version can't tell.
         #expect(UpdateSkew(app: nil, status: status(daemon: nil)) == nil)
-        // An agent that reports no version is unknown, not behind.
+        // An agent that hasn't reported to this daemon is unknown, not behind (one that reported without a version
+        // is: `UpdateSilenceTests`).
         #expect(UpdateSkew(app: v023, status: status(daemon: v023, agent: nil)) == nil)
     }
 

@@ -33,6 +33,8 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     var update: BinaryWatcher?
     /// The version the agent sent with its last usage report.
     private var agentVersion: ComponentVersion?
+    /// Whether an agent reported since this daemon started.
+    private var agentReported = false
     private let version = ComponentVersion.current
 
     /// `presets` adds the built-in filters to a store that has no filters (the production daemon); a refused
@@ -65,6 +67,9 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         self.presets = presets
         super.init()
         if controller.state.isTombstone { say("uninstalled: setting nothing up (`cornctl uninstall --cancel` sets it up again)") }
+        // A restart is not silence: the agent gets the whole limit from this start (and is told apart in the log).
+        say("daemon just started: waiting for the agent until "
+            + start.date.addingTimeInterval(Metering.silenceLimit).formatted(date: .omitted, time: .standard))
         addPresets(at: start.date)
     }
 
@@ -149,9 +154,12 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
                 throw error
             }
         }
-        if case let .reportUsage(r) = request, case .snapshot = answer, let agent = r.agent {
-            if agent != agentVersion { say("the agent runs \(agent.summary)") }
-            agentVersion = agent
+        if case let .reportUsage(r) = request, case .snapshot = answer {
+            if r.agent != agentVersion || !agentReported {
+                say("the agent runs " + (r.agent?.summary ?? "a version from before versions"))
+            }
+            agentVersion = r.agent
+            agentReported = true
         }
         if case .reportUsage = request {
             if reportsMissing { say("usage reports from the agent resumed") }
@@ -165,6 +173,7 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
             report.commandLink = commandLink?.state
             report.daemonVersion = version
             report.agentVersion = agentVersion
+            report.agentReported = agentReported
             report.updateWait = update?.replaced == true ? updateExitPutOff : nil
             if case .waiting(nil) = report.uninstall { report.uninstall = .waiting(until: resolver?.cooldownEnds) }
             return .status(report)
@@ -274,6 +283,12 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         controller.engine.clock = clock
     }
 
+    /// How long the agent has gone without a recorded report (since this daemon's start when none came). Call on `queue`.
+    func agentQuietFor() -> TimeInterval {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return controller.lastUsageReport.map { now().timeIntervalSince($0) } ?? .infinity
+    }
+
     /// What the process backstop enforces now: the policy with its own ledger (allowances suspended while
     /// the agent is silent) and the browsers it closes while the agent is silent. Call on `queue`.
     func backstopInputs() -> (policy: EffectivePolicy, browsers: BrowserBackstop?) {
@@ -337,6 +352,8 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     /// `noticed` is how long ago the new executable was first noticed.
     func exitForUpdate(noticed: TimeInterval) {
         dispatchPrecondition(condition: .onQueue(queue))
+        // The switch is timed up to the exit itself: the handoff (resolver drain, saves) counts too.
+        let called = DispatchTime.now().uptimeNanoseconds
         refreshClock()
         // The exit's time is read after the drain, which can take long (a guard pass downloading the resolver):
         // the new daemon measures its restart, and keeps the metering watermark, from it.
@@ -348,8 +365,9 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         ])
         switch outcome {
         case .exit:
+            let switched = noticed + Double(DispatchTime.now().uptimeNanoseconds - called) / 1e9
             say("a new corn-controld is on disk: exiting so launchd starts it (blocking stays in force; "
-                + "\(String(format: "%.1f", noticed)) s after it was noticed)")
+                + "\(String(format: "%.1f", switched)) s after it was noticed)")
             exit(0)
         case let .stay(why):
             if why != updateExitPutOff { say("a new corn-controld is on disk, staying for now: \(why)") }
@@ -390,7 +408,9 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     private func report(reason: String? = nil) {
         let status = controller.status(at: now())
         if status.usageReportsMissing && !reportsMissing {
-            say("no usage reports from the agent for \(Int(Metering.silenceLimit)) s: allowances count as used up")
+            say("the agent is silent for \(Int(Metering.silenceLimit)) s"
+                + (agentReported ? "" : " (none of its reports reached this daemon since it started)")
+                + ": allowances count as used up")
         }
         reportsMissing = status.usageReportsMissing
         let now = Dictionary(status.blocks.map { ($0.id, $0.activity.kind) }, uniquingKeysWith: { a, _ in a })

@@ -74,16 +74,11 @@ public struct ProtectedProcesses: Hashable, Sendable {
     /// product in the checkout's `.build/xcode` the `swift build` products of `cornctl` in `CornCore/.build`.
     public static func ownPaths(daemon: String) -> Set<String> {
         let dir = (daemon as NSString).deletingLastPathComponent
-        let app: String
+        let app = appPath(daemon: daemon)
         var dev: [String] = []
-        if dir.hasSuffix(".app/Contents/MacOS") {
-            app = ((dir as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
-        } else {
-            app = dir + "/CornControl.app"
-            if let products = dir.range(of: "/.build/xcode/Build/Products/") {
-                let checkout = String(dir[..<products.lowerBound])
-                dev = ["debug", "release"].map { checkout + "/CornCore/.build/\($0)/cornctl" }
-            }
+        if !dir.hasSuffix(".app/Contents/MacOS"), let products = dir.range(of: "/.build/xcode/Build/Products/") {
+            let checkout = String(dir[..<products.lowerBound])
+            dev = ["debug", "release"].map { checkout + "/CornCore/.build/\($0)/cornctl" }
         }
         return Set(dev).union([
             daemon,
@@ -91,8 +86,19 @@ public struct ProtectedProcesses: Hashable, Sendable {
             app + "/Contents/MacOS/corn-controld",
             app + "/Contents/MacOS/cornctl",
             app + "/Contents/Helpers/cornctl",
-            app + "/Contents/Library/LoginItems/CornControlAgent.app/Contents/MacOS/CornControlAgent",
+            app + "/" + agentExecutable,
         ])
+    }
+
+    /// The agent's executable inside the app bundle.
+    static let agentExecutable = "Contents/Library/LoginItems/CornControlAgent.app/Contents/MacOS/CornControlAgent"
+
+    /// The app around the daemon at `daemon` (inside `CornControl.app/Contents/MacOS`), or in a dev build the
+    /// `CornControl.app` next to it.
+    static func appPath(daemon: String) -> String {
+        let dir = (daemon as NSString).deletingLastPathComponent
+        guard dir.hasSuffix(".app/Contents/MacOS") else { return dir + "/CornControl.app" }
+        return ((dir as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
     }
 
     /// The user ID `nobody` (-2).
@@ -156,6 +162,25 @@ public struct BrowserBackstop: Hashable, Sendable {
         self.reportedIDs = reportedIDs
         self.notBrowsers = Set(notBrowsers.map { $0.lowercased() })
     }
+
+    /// Whether the backstop may close `path`, an executable inside the browser bundle at `bundle`: the browser
+    /// itself and its helper apps, never an app extension, XPC service or plug-in inside it, and of a browser the
+    /// system ships (under `/System`, e.g. Safari on the cryptex volume) only its main executable, never the
+    /// system's extensions bundled with it.
+    public static func closes(_ path: String, inBrowser bundle: String) -> Bool {
+        guard path.hasPrefix(bundle + "/") else { return false }
+        let inside = path.dropFirst(bundle.count + 1).split(separator: "/", omittingEmptySubsequences: true)
+        if bundle.hasPrefix("/System/") {
+            return inside.count == 3 && inside[0] == "Contents" && inside[1] == "MacOS"
+        }
+        return !inside.dropLast().contains { part in
+            let name = part.lowercased()
+            return excludedBundles.contains { name.hasSuffix($0) }
+        }
+    }
+
+    /// Bundles inside a browser that are not the browser: app extensions, XPC services, plug-ins.
+    static let excludedBundles = [".appex", ".xpc", ".plugin", ".bundle"]
 
     /// Whether a bundle with `bundleID` that embeds `engine` is a browser.
     public func isBrowser(bundleID: String?, engine: BrowserEngine?) -> Bool {
@@ -226,6 +251,8 @@ public struct ProcessBackstop: Sendable {
         if let browsers, !p.bundlePaths.isEmpty {
             for identity in identities {
                 if browsers.isBrowser(bundleID: identity.bundleID, engine: engine(identity.path)) {
+                    // An extension or a system part inside a browser is not the browser.
+                    guard BrowserBackstop.closes(p.path, inBrowser: identity.path) else { return nil }
                     return signedByUs(p) ? nil : browsers.block
                 }
             }
