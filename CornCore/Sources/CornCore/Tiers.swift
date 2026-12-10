@@ -122,6 +122,12 @@ public struct BrowserTiers: Hashable, Sendable {
         }
     }
 
+    /// Tier 1 starts over as untried (Automation was allowed after it failed). Only for a browser whose
+    /// dictionary offers tier 1: the caller knows, the tracker doesn't.
+    public mutating func retryAppleEvents() {
+        appleEvents = TierTracker(tier: .appleEvents)
+    }
+
     public mutating func record(_ outcome: TierTracker.Outcome, for tier: Tier) {
         switch tier {
         case .appleEvents: appleEvents.record(outcome)

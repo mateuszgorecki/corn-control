@@ -74,6 +74,7 @@ struct MainView: View {
     @State private var section = Section.blocks
     @State private var uninstalling = false
     @State private var editingNotBrowsers = false
+    @State private var showingPermissions = false
 
     enum Section: String, CaseIterable {
         case blocks = "Blocks"
@@ -116,6 +117,11 @@ struct MainView: View {
                 .accessibilityIdentifier("main.section")
             }
             ToolbarItem(placement: .primaryAction) {
+                Button("Permissions…") { showingPermissions = true }
+                    .help("Automation for each running browser")
+                    .accessibilityIdentifier("main.permissions")
+            }
+            ToolbarItem(placement: .primaryAction) {
                 Button("Not Browsers…") { editingNotBrowsers = true }
                     .help("Apps that are never treated as browsers")
                     .accessibilityIdentifier("main.notBrowsers")
@@ -128,6 +134,7 @@ struct MainView: View {
         }
         .sheet(isPresented: $uninstalling) { UninstallSheet(model: model, services: services) }
         .sheet(isPresented: $editingNotBrowsers) { NotBrowsersSheet(model: model) }
+        .sheet(isPresented: $showingPermissions) { PermissionsSheet(model: model, dev: !services.managed) }
     }
 }
 

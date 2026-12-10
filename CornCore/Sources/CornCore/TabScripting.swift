@@ -53,6 +53,17 @@ public enum ScriptingDictionary {
 
     /// The tab access style alone.
     public static func tabAccess(sdef: Data) -> TabAccess? { tabDictionary(sdef: sdef)?.access }
+
+    /// Tier-1 capability of the app bundle at `app`, from the dictionary its `OSAScriptingDefinition` names.
+    public static func tabDictionary(ofApp app: URL) -> TabDictionary? {
+        guard let bundle = Bundle(url: app),
+              let name = bundle.object(forInfoDictionaryKey: "OSAScriptingDefinition") as? String,
+              let sdef = bundle.url(forResource: (name as NSString).deletingPathExtension,
+                                    withExtension: (name as NSString).pathExtension.isEmpty ? "sdef" : (name as NSString).pathExtension),
+              let data = try? Data(contentsOf: sdef)
+        else { return nil }
+        return tabDictionary(sdef: data)
+    }
 }
 
 /// Collects property codes per class (names lowercased), merging `class-extension` elements into the
