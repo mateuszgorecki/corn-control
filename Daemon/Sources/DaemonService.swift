@@ -42,11 +42,17 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         let beat = Heartbeat.started(at: start.date, saved: store.loadHeartbeat())
         if let gap = beat.outages.last, gap.to == start.date { say(gap.summary) }
         // Statistics never decide anything: an unreadable file is logged and the daemon starts them afresh.
+        // After an uninstall none are kept (a removal that failed then is tried again here).
+        let state = try store.load()
         var stats = BlockStats()
-        do { stats = try store.loadStats() } catch {
-            log.error("can't read the statistics, starting them afresh: \(String(describing: error), privacy: .public)")
+        if state.isTombstone {
+            Self.removeStats(store)
+        } else {
+            do { stats = try store.loadStats() } catch {
+                log.error("can't read the statistics, starting them afresh: \(String(describing: error), privacy: .public)")
+            }
         }
-        controller = DaemonController(state: try store.load(), engine: LockEngine(clock: .system(), observed: start.observed),
+        controller = DaemonController(state: state, engine: LockEngine(clock: .system(), observed: start.observed),
                                       lastUsageReport: start.date, heartbeat: beat, stats: stats)
         do { try store.saveHeartbeat(beat) } catch {
             log.error("can't save the heartbeat: \(String(describing: error), privacy: .public)")
@@ -178,7 +184,8 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     }
 
     private func finishUninstall() {
-        if let why = controller.finishUninstall(at: now(), persist: { [store] in try store.save($0) }) {
+        if let why = controller.finishUninstall(at: now(), removeStats: { [store] in try store.removeStats() },
+                                                persist: { [store] in try store.save($0) }) {
             say(why)
             resolver?.sync()
         } else {
@@ -269,6 +276,13 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     func recordStop(_ event: StopEvent) {
         dispatchPrecondition(condition: .onQueue(queue))
         if controller.recordStop(event) { saveStats() }
+    }
+
+    /// Removes `stats.json`; a failure is logged (a start from the tombstone tries again).
+    private static func removeStats(_ store: Store) {
+        do { try store.removeStats() } catch {
+            log.error("can't remove the statistics: \(String(describing: error), privacy: .public)")
+        }
     }
 
     /// Writes the statistics if they changed; a failure is logged and tried again at the next change, and

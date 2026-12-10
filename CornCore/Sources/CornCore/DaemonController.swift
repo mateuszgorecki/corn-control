@@ -23,7 +23,7 @@ public struct DaemonController: Sendable {
     /// The statistics (`stats.json`), kept apart from the state: they never decide anything.
     public private(set) var stats: BlockStats
     /// The statistics changed since `statsSaved()`.
-    public private(set) var statsUnsaved = false
+    public internal(set) var statsUnsaved = false
 
     /// `heartbeat` is the one `Heartbeat.started` made at this start: it gives the outages, the agent's
     /// last report and its browsers.
@@ -106,7 +106,7 @@ public struct DaemonController: Sendable {
     /// Counts a stop the daemon itself performed (the process backstop); returns whether it was counted.
     @discardableResult
     public mutating func recordStop(_ event: StopEvent) -> Bool {
-        guard stats.record(event, clock: clock) else { return false }
+        guard !state.isTombstone, stats.record(event, clock: clock) else { return false }
         statsUnsaved = true
         return true
     }
@@ -121,6 +121,12 @@ public struct DaemonController: Sendable {
 
     /// The statistics as they are now were written to disk.
     public mutating func statsSaved() { statsUnsaved = false }
+
+    /// Forgets the statistics (an uninstall has removed `stats.json`); nothing is left to save.
+    mutating func dropStats() {
+        stats = BlockStats()
+        statsUnsaved = false
+    }
 
     /// Drops ledger entries past `Metering.retention`; returns whether any were dropped.
     @discardableResult

@@ -67,7 +67,7 @@ struct CornControlApp: App {
     }
 }
 
-/// The window: services waiting for approval, the daemon's reachability, and blocks or filters.
+/// The window: services waiting for approval, the daemon's reachability, and blocks, filters or statistics.
 struct MainView: View {
     let model: DaemonModel
     let services: ServicesModel
@@ -78,6 +78,7 @@ struct MainView: View {
     enum Section: String, CaseIterable {
         case blocks = "Blocks"
         case filters = "Filters"
+        case statistics = "Statistics"
     }
 
     var body: some View {
@@ -102,6 +103,7 @@ struct MainView: View {
             switch section {
             case .blocks: BlockListView(model: model)
             case .filters: FilterListView(model: model)
+            case .statistics: StatisticsView(model: model)
             }
         }
         .toolbar {

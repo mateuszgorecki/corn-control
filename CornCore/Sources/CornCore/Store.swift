@@ -116,6 +116,12 @@ public struct Store: Sendable {
         try replace(statsURL, with: encoder.encode(stats))
     }
 
+    /// Removes the statistics; nothing to do when there are none.
+    public func removeStats() throws {
+        guard FileManager.default.fileExists(atPath: statsURL.path) else { return }
+        try FileManager.default.removeItem(at: statsURL)
+    }
+
     /// Writes `data` to a temporary file (mode 600), flushes it and renames it over `url`.
     /// Creates the directory (mode 700) if needed.
     func replace(_ url: URL, with data: Data) throws {

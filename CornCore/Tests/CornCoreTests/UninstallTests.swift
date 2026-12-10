@@ -163,6 +163,49 @@ import Testing
         #expect(c.state.configuration.blocks.count == 1)
     }
 
+    @Test func finishingRemovesTheStatisticsFirstAndWaitsWhileTheyCantBeRemoved() {
+        struct Busy: Error {}
+        let open = Block(name: "Open")
+        var c = DaemonController(state: DaemonState(configuration: Configuration(blocks: [open])),
+                                 engine: LockEngine(clock: warsaw), lastUsageReport: t0)
+        let counted = c.recordStop(StopEvent(at: t0, block: open.id, kind: .app, target: "com.example.game"))
+        #expect(counted)
+        c.statsSaved()
+        guard case .done = uninstall(&c) else { Issue.record("uninstall"); return }
+
+        // stats.json can't be removed: nothing is saved, the uninstall still waits (and is tried again).
+        var saved: [DaemonState] = []
+        let busy = c.finishUninstall(at: t0, removeStats: { throw Busy() }) { saved.append($0) }
+        #expect(busy?.hasPrefix("uninstalling waits: the statistics can't be removed") == true)
+        #expect(saved.isEmpty && c.state.uninstall == .requested(at: t0))
+        #expect(c.status(at: t0).uninstall == .waiting(until: nil))
+        #expect(c.stats.recent.count == 1)
+
+        // Removed, but the tombstone can't be saved: still waiting, the statistics are written again.
+        var removed = 0
+        #expect(c.finishUninstall(at: t0, removeStats: { removed += 1 }) { _ in throw Busy() } != nil)
+        #expect(removed == 1 && c.state.uninstall == .requested(at: t0))
+        #expect(c.stats.recent.count == 1 && c.statsUnsaved)
+
+        // Removed and saved: done, with nothing left to save.
+        #expect(c.finishUninstall(at: t0, removeStats: { removed += 1 }) { saved.append($0) } == nil)
+        #expect(removed == 2 && saved == [DaemonState(uninstall: .done(at: t0))])
+        #expect(c.stats == BlockStats() && !c.statsUnsaved)
+        // The tombstone counts nothing more.
+        let late = c.recordStop(StopEvent(at: t0 + 60, block: open.id, kind: .app, target: "com.example.game"))
+        #expect(!late)
+        #expect(c.stats == BlockStats() && !c.statsUnsaved)
+    }
+
+    @Test func aRefusedFinishKeepsTheStatistics() {
+        let locked = Block(name: "Evening", mode: .scheduled, web: ["video.example"], segments: [evening], lock: .delay(minutes: 60))
+        var c = controller([locked])
+        guard case .done = c.handle(.requestUninstall, at: t0 - 2 * 3600) else { Issue.record("uninstall"); return }
+        var removed = false
+        #expect(c.finishUninstall(at: t0, removeStats: { removed = true }) { _ in } != nil)
+        #expect(!removed)
+    }
+
     @Test func theTombstoneStopsReinstallation() throws {
         var c = controller([Block(name: "Open")], filters: Filter.presets)
         guard case .done = uninstall(&c) else { Issue.record("uninstall"); return }

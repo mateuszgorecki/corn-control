@@ -395,6 +395,41 @@ final class CornControlUITests: XCTestCase {
         XCTAssertTrue(wait { !challenge.exists })
     }
 
+    /// The script made the daemon's backstop close Calculator once under the "Apps" block (since switched
+    /// off). The Statistics view shows that stop for every period: the block's numbers, its top app, both
+    /// charts and the recent stop; blocks without stops say so.
+    func testStatisticsShowTheStopTheDaemonCounted() throws {
+        press(app.radioGroups["main.section"].radioButtons["Statistics"])
+        let period = app.radioGroups["stats.period"]
+        XCTAssertTrue(period.waitForExistence(timeout: 5))
+        let apps = app.staticTexts["stats.block.Apps"]
+        for name in ["7 days", "Today", "30 days"] {
+            press(period.radioButtons[name])
+            XCTAssertTrue(wait { (apps.value as? String) == "1 stop · 0 sites · 1 app" }, "\(name): \(apps.value ?? "")")
+            XCTAssertEqual(app.staticTexts["stats.apps.Apps"].value as? String, "Top apps: Calculator 1")
+            XCTAssertFalse(app.staticTexts["stats.sites.Apps"].exists)
+            let recent = app.descendants(matching: .any)["stats.recent.0"]
+            XCTAssertTrue(recent.waitForExistence(timeout: 5))
+            let row = recent.label
+            XCTAssertTrue(row.hasSuffix("  Apps  Calculator"), "\(name): \(row)")
+            XCTAssertFalse(app.descendants(matching: .any)["stats.recent.1"].exists)
+            XCTAssertTrue(app.descendants(matching: .any)["stats.dailyChart"].exists)
+            // One legend entry per block with stops, by its own label.
+            XCTAssertTrue(app.descendants(matching: .any)["stats.legend.Apps"].exists, name)
+            XCTAssertEqual(app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'stats.legend.'")).count, 1, name)
+            XCTAssertTrue(app.descendants(matching: .any)["stats.hourChart"].exists)
+            XCTAssertFalse(app.staticTexts["stats.empty"].exists)
+        }
+        // Blocks made by the other tests have no stops.
+        for block in app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH 'stats.block.'")).allElementsBoundByIndex
+        where block.identifier != "stats.block.Apps" {
+            XCTAssertEqual(block.value as? String, "0 stops · 0 sites · 0 apps", block.identifier)
+        }
+        press(period.radioButtons["7 days"])
+        XCTAssertTrue(wait { (apps.value as? String) == "1 stop · 0 sites · 1 app" })
+        shot("statistics", of: app.windows["corn-control"])
+    }
+
     /// Scrolls the open sheet's form until `element` is inside it, then clicks it.
     func press(_ element: XCUIElement) {
         reveal(element)
