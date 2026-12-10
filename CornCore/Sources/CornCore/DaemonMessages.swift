@@ -89,6 +89,9 @@ public struct StatusReport: Codable, Hashable, Sendable {
     public var daemonVersion: ComponentVersion?
     /// The version the agent sent with its last usage report; `nil` while none did.
     public var agentVersion: ComponentVersion?
+    /// Whether an agent reported to this daemon since it started (with a version or without one, as an agent
+    /// from before versions does); `nil` from a daemon that doesn't say.
+    public var agentReported: Bool?
     /// Why the daemon stays though a new executable is on disk; `nil` when it isn't waiting for that.
     public var updateWait: String?
 
@@ -96,7 +99,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
                 resolver: ResolverStatus? = nil, clock: ClockTamper? = nil, agentSilentSince: Date? = nil,
                 browsersClosed: Bool = false, outages: [DaemonOutage] = [], uninstall: UninstallStatus? = nil,
                 commandLink: CommandLink.State? = nil, daemonVersion: ComponentVersion? = nil,
-                agentVersion: ComponentVersion? = nil, updateWait: String? = nil) {
+                agentVersion: ComponentVersion? = nil, agentReported: Bool? = nil, updateWait: String? = nil) {
         self.at = at
         self.blocks = blocks
         self.usageReportsMissing = usageReportsMissing
@@ -110,12 +113,13 @@ public struct StatusReport: Codable, Hashable, Sendable {
         self.commandLink = commandLink
         self.daemonVersion = daemonVersion
         self.agentVersion = agentVersion
+        self.agentReported = agentReported
         self.updateWait = updateWait
     }
 
     enum CodingKeys: String, CodingKey {
         case at, blocks, usageReportsMissing, filters, resolver, clock, agentSilentSince, browsersClosed, outages, uninstall,
-             commandLink, daemonVersion, agentVersion, updateWait
+             commandLink, daemonVersion, agentVersion, agentReported, updateWait
     }
 
     /// A daemon that doesn't report the agent's silence or outages sends none.
@@ -134,6 +138,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
         commandLink = try c.decodeIfPresent(CommandLink.State.self, forKey: .commandLink)
         daemonVersion = try c.decodeIfPresent(ComponentVersion.self, forKey: .daemonVersion)
         agentVersion = try c.decodeIfPresent(ComponentVersion.self, forKey: .agentVersion)
+        agentReported = try c.decodeIfPresent(Bool.self, forKey: .agentReported)
         updateWait = try c.decodeIfPresent(String.self, forKey: .updateWait)
     }
 

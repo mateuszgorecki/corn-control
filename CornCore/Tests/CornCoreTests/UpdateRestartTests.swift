@@ -234,7 +234,8 @@ import Testing
         #expect(AgentUpdateExit.next(recorded: true, unreported: false, attempt: 1) == .exit)
         #expect(AgentUpdateExit.next(recorded: true, unreported: true, attempt: 1) == .reportAgain)
         #expect(AgentUpdateExit.next(recorded: true, unreported: true, attempt: AgentUpdateExit.attempts) == .wait)
-        // A report that didn't reach the daemon never exits, whatever else is true.
+        // A report that didn't reach the daemon never exits, unless the daemon refuses this agent for good
+        // (`UpdateSilenceTests`).
         #expect(AgentUpdateExit.next(recorded: false, unreported: false, attempt: 1) == .wait)
         #expect(AgentUpdateExit.next(recorded: false, unreported: true, attempt: 1) == .wait)
     }
