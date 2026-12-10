@@ -176,6 +176,14 @@ final class DaemonModel {
         }
     }
 
+    /// Locks `target` again: ends its unlock (always allowed, it tightens).
+    func lockAgain(_ target: LockTarget) async -> DaemonReply {
+        switch target {
+        case let .block(id): await send(.lock(block: id.uuidString))
+        case let .filter(id): await send(.lockFilter(filter: id.uuidString))
+        }
+    }
+
     /// Starts an unlock of `target`, or answers its challenge with `text`.
     func unlock(_ target: LockTarget, text: String?) async -> DaemonReply {
         switch target {

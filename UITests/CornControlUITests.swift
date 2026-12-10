@@ -188,9 +188,9 @@ final class CornControlUITests: XCTestCase {
         input.typeText(text)
         shot("unlock-text", of: app.sheets.firstMatch)
         press(app.buttons["unlock.submit"])
-        XCTAssertTrue(wait { (answer.value as? String ?? "").hasPrefix("Typing unlocked until") }, "\(answer.value ?? "")")
+        XCTAssertTrue(wait { (answer.value as? String) == "Typing unlocked until you lock it again" }, "\(answer.value ?? "")")
         press(app.buttons["unlock.close"])
-        XCTAssertTrue(wait { self.cornctl().contains("Typing: blocking · unlocked until") }, cornctl())
+        XCTAssertTrue(wait { self.cornctl().contains("Typing: blocking · unlocked · lock again any time") }, cornctl())
 
         shot("list", of: app.windows["corn-control"])
 
@@ -213,6 +213,70 @@ final class CornControlUITests: XCTestCase {
         XCTAssertTrue(appMenu.menuItems["Check for Updates…"].waitForExistence(timeout: 5))
         shot("app-menu", of: nil)
         app.typeKey(.escape, modifierFlags: [])
+    }
+
+    /// An unlock has no end (D181): the list and the editor show the block unlocked with `Lock again`,
+    /// which locks it with its random-text lock as before.
+    func testAnUnlockedBlockStaysUnlockedUntilLockedAgain() throws {
+        press(app.buttons["list.new"])
+        type("Again", into: app.textFields["editor.name"])
+        type("again.example", into: app.textViews["sites.input"])
+        press(app.buttons["sites.add"])
+        press(app.buttons["lock.kind.Random text"])
+        replace(app.textFields["lock.length"], with: "4")
+        press(app.buttons["editor.save"])
+        let unlock = app.buttons["block.unlock.Again"], lockAgain = app.buttons["block.lockAgain.Again"]
+        let lock = element("block.lock.Again")
+        XCTAssertTrue(unlock.waitForExistence(timeout: 5))
+        XCTAssertTrue(wait { (lock.value as? String) == "locked" }, "\(lock.value ?? "")")
+        XCTAssertFalse(lockAgain.exists)
+
+        // Unlocked: no time left, `Lock again` in place of `Unlock…`.
+        try unlockByTyping(unlock, answer: "Again unlocked until you lock it again")
+        XCTAssertTrue(wait { (lock.value as? String) == "unlocked · lock again any time" }, "\(lock.value ?? "")")
+        XCTAssertTrue(lockAgain.waitForExistence(timeout: 5))
+        XCTAssertFalse(unlock.exists)
+        XCTAssertTrue(wait { self.cornctl().contains("Again: blocking · unlocked · lock again any time") }, cornctl())
+        shot("list-unlocked", of: app.windows["corn-control"])
+
+        // The editor says so and locks again: it turns stricter-only at once.
+        press(app.buttons["block.edit.Again"])
+        XCTAssertTrue(app.staticTexts["editor.unlocked"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["editor.locked"].exists)
+        shot("editor-unlocked", of: app.sheets.firstMatch)
+        press(app.buttons["editor.lockAgain"])
+        XCTAssertTrue(app.staticTexts["editor.locked"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["editor.unlocked"].exists)
+        assertDisabled(app.buttons["editor.delete"])
+        press(app.buttons["editor.cancel"])
+        XCTAssertTrue(wait { (lock.value as? String) == "locked" }, "\(lock.value ?? "")")
+        XCTAssertTrue(unlock.waitForExistence(timeout: 5))
+        XCTAssertFalse(lockAgain.exists)
+        XCTAssertTrue(wait { self.cornctl().contains("Again: blocking · locked") }, cornctl())
+
+        // The same lock holds again (a new text); `Lock again` in the list locks it once more.
+        try unlockByTyping(unlock, answer: "Again unlocked until you lock it again")
+        XCTAssertTrue(lockAgain.waitForExistence(timeout: 5))
+        press(lockAgain)
+        XCTAssertTrue(wait { (self.element("list.message").value as? String) == "Again locked again" })
+        XCTAssertTrue(wait { (lock.value as? String) == "locked" }, "\(lock.value ?? "")")
+        XCTAssertTrue(unlock.waitForExistence(timeout: 5))
+        XCTAssertTrue(wait { self.cornctl().contains("Again: blocking · locked") }, cornctl())
+    }
+
+    /// Opens the unlock sheet with `button`, types its random-text challenge and closes the sheet.
+    func unlockByTyping(_ button: XCUIElement, answer expected: String) throws {
+        press(button)
+        let challenge = app.staticTexts["unlock.challenge"]
+        XCTAssertTrue(challenge.waitForExistence(timeout: 5))
+        let text = try XCTUnwrap(challenge.value as? String)
+        let input = app.textFields["unlock.input"]
+        input.click()
+        input.typeText(text)
+        press(app.buttons["unlock.submit"])
+        let answer = app.staticTexts["unlock.answer"]
+        XCTAssertTrue(wait { (answer.value as? String) == expected }, "\(answer.value ?? "")")
+        press(app.buttons["unlock.close"])
     }
 
     /// A multi-day segment ending at midnight and a URL-wide rule survive an edit of a locked block; a

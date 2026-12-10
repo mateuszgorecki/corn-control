@@ -19,9 +19,12 @@ import Testing
 
     @Test func lockStatusesThatNeedAnUnlock() {
         let locked: [BlockStatus.LockStatus] = [.locked, .waiting(until: .now), .challenge, .permanent]
-        let open: [BlockStatus.LockStatus] = [.none, .unlocked(until: .now), .unlocked(until: nil)]
+        let open: [BlockStatus.LockStatus] = [.none, .unlocked(until: .now), .unlocked(until: nil),
+                                              .unlocked(until: nil, untilLockedAgain: true)]
         #expect(locked.allSatisfy { $0.isLocked })
         #expect(!open.contains { $0.isLocked })
+        // Only an unlock with no end offers `Lock again`.
+        #expect((locked + open).filter(\.canLockAgain) == [.unlocked(until: nil, untilLockedAgain: true)])
     }
 
     @Test func listsAndSwitchOnlyGrowStricter() {

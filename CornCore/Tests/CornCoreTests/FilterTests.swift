@@ -356,7 +356,7 @@ import Testing
 
     func controller(_ filters: [Filter]) -> DaemonController {
         DaemonController(state: DaemonState(configuration: Configuration(filters: filters)),
-                         engine: LockEngine(clock: warsaw, unlockedDuration: 15 * 60), lastUsageReport: t0)
+                         engine: LockEngine(clock: warsaw), lastUsageReport: t0)
     }
 
     @Test func lockedFilterThroughRequests() {
