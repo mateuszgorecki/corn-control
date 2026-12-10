@@ -25,8 +25,8 @@ public struct WindowSearch<Node> {
     public var hasWebArea = false
     /// The first text field or combo box inside a toolbar, else the first one anywhere outside web areas.
     public var addressBar: Node?
-    /// The walk covered the whole window: it didn't stop at `budget` and every child list it needed
-    /// could be read.
+    /// The walk covered the whole window: it didn't stop at `budget` and every role and child list it
+    /// needed could be read.
     public var complete = true
     /// A scroll area outside web areas lists no children: a content host that shows something it
     /// doesn't expose (Yab's page after a tab switch, or one still loading), so no proof of "no page".
@@ -43,8 +43,10 @@ public struct WindowSearch<Node> {
         while !queue.isEmpty, visited < Self.budget {
             let (node, inToolbar) = queue.removeFirst()
             visited += 1
-            let role = try tree.role(node) ?? ""
-            switch role {
+            // A role that can't be read may be a web area or the page's host: no proof of "nothing here".
+            let role = try tree.role(node)
+            if role == nil { unread = true }
+            switch role ?? "" {
             case "AXWebArea":
                 hasWebArea = true
                 if webAreaURL == nil, let u = try tree.url(node), !Self.isBrowserUI(u) { webAreaURL = u }
@@ -78,13 +80,16 @@ public struct WindowSearch<Node> {
     /// Parent steps `focusedPageURL` takes at most.
     public static var ancestorBudget: Int { 200 }
 
-    /// `AXURL` of the page that holds the app's focused element, when the walk from the window can't
-    /// reach it: some browsers (Yab after a tab switch) host the page's web area out of process and
-    /// list it as nobody's child, yet its parents still lead to the window. The page is the outermost
-    /// web area between `focused` and `window` (an inner one is a frame). `nil` unless that chain ends
-    /// at `window`, every role on it can be read (an unknown one may be the real page above a frame),
-    /// and the outermost web area has a URL that is no browser UI.
-    public static func focusedPageURL<Tree: WindowTree>(focused: Node, window: Node, in tree: Tree) throws -> String?
+    /// What the app's focused element says about the page, when the walk from the window can't reach
+    /// it: some browsers (Yab after a tab switch) host the page's web area out of process and list it as
+    /// nobody's child, yet its parents still lead to the window. The page is the outermost web area
+    /// between `focused` and `window` (an inner one is a frame).
+    /// - `.url`: the chain ends at `window`, every role on it can be read, and the outermost web area
+    ///   has a URL that is no browser UI.
+    /// - `.unsearched`: a role on the chain can't be read; it may be the real page above a frame, so
+    ///   the window may hold a page nobody can name.
+    /// - `nil`: no evidence about this window (focus elsewhere, no URL, browser UI, or the chain broke).
+    public static func focusedPage<Tree: WindowTree>(focused: Node, window: Node, in tree: Tree) throws -> WindowSnapshot.WebArea?
     where Tree.Node == Node {
         var node: Node? = focused
         // The URL of the outermost web area so far; replaced by every web area further up.
@@ -93,24 +98,24 @@ public struct WindowSearch<Node> {
             guard let n = node else { return nil }
             if tree.same(n, window) {
                 guard let pageURL, !isBrowserUI(pageURL) else { return nil }
-                return pageURL
+                return .url(pageURL)
             }
-            guard let role = try tree.role(n) else { return nil }
+            guard let role = try tree.role(n) else { return .unsearched }
             if role == "AXWebArea" { pageURL = try tree.url(n) }
             node = try tree.parent(n)
         }
         return nil
     }
 
-    /// `webArea`, or the page of the app's focused element (`focusedPageURL`) when the walk found no
-    /// page URL. `focused` is asked only then.
+    /// `webArea`, or what the app's focused element says (`focusedPage`) when the walk found no page
+    /// URL: its page URL, or uncertainty that keeps the window from reading as `absent`. `focused` is
+    /// asked only then.
     public func webArea<Tree: WindowTree>(window: Node, focused: () throws -> Node?, in tree: Tree) throws -> WindowSnapshot.WebArea
     where Tree.Node == Node {
-        if webAreaURL == nil, let node = try focused(),
-           let url = try Self.focusedPageURL(focused: node, window: window, in: tree) {
-            return .url(url)
-        }
-        return webArea
+        guard webAreaURL == nil, let node = try focused(),
+              let page = try Self.focusedPage(focused: node, window: window, in: tree) else { return webArea }
+        if case .url = page { return page }
+        return webArea == .absent ? page : webArea
     }
 
     /// What the walk says about the page content, for `WindowSnapshot.webArea`. Only a whole window

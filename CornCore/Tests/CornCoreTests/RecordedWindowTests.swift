@@ -158,6 +158,40 @@ struct RecordedWindow: WindowTree {
         #expect(try RecordedWindow(recorded).read(beside: true) == .unreadable)
     }
 
+    /// Regression: a role the walk can't read may hide the page, so the window is no settings window
+    /// beside a readable one; before, the unknown role read as "nothing here", the recovery's give-up
+    /// read as `absent`, and the scan answered instead of counting toward tier 4.
+    @Test func unknownRoleInTheWalkIsNoProofOfAnEmptyWindow() throws {
+        let recorded = """
+        AXWindow/AXStandardWindow
+          ?
+            ~AXWebArea url=https://allowed.example/frame
+              AXLink APPFOCUS
+        """
+        let window = RecordedWindow(recorded)
+        let found = try WindowSearch(window: 0, in: window)
+        #expect(!found.complete && found.webArea == .unsearched)
+        #expect(try window.read(beside: true) == .unreadable)
+        let leaf = RecordedWindow("AXWindow/AXStandardWindow\n  ?")
+        #expect(try WindowSearch(window: 0, in: leaf).webArea == .unsearched)
+        #expect(try leaf.read(beside: true) == .unreadable)
+    }
+
+    /// Regression: the walk reads the whole window, but the focused element's chain to it passes a role
+    /// that can't be read; that uncertainty is kept instead of the walk's `absent`.
+    @Test func unknownRoleOnTheFocusedChainKeepsTheWindowUnreadable() throws {
+        let recorded = """
+        AXWindow/AXStandardWindow
+          AXGroup
+            ~?
+              AXWebArea url=https://allowed.example/frame
+                AXLink APPFOCUS
+        """
+        let window = RecordedWindow(recorded)
+        #expect(try WindowSearch(window: 0, in: window).webArea == .absent)
+        #expect(try window.read(beside: true) == .unreadable)
+    }
+
     /// Focus in a browser overlay (Chromium's address bar popup) is no page.
     @Test func focusedBrowserUIIsNoPage() throws {
         let recorded = Self.switched + "\n" + """
