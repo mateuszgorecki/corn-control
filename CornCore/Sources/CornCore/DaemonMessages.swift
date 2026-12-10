@@ -160,11 +160,11 @@ public struct BlockStatus: Codable, Hashable, Sendable {
     public var name: String
     public var activity: Activity
     public var lock: LockStatus
-    /// When the activity next changes by the schedule and what follows; `nil` when nothing changes, or from a
-    /// daemon that doesn't say.
-    public var next: ScheduleChange?
+    /// When the activity next changes and what follows; `nil` from a daemon that doesn't say (unknown, not
+    /// endless).
+    public var next: UpcomingChange?
 
-    public init(id: UUID, name: String, activity: Activity, lock: LockStatus, next: ScheduleChange? = nil) {
+    public init(id: UUID, name: String, activity: Activity, lock: LockStatus, next: UpcomingChange? = nil) {
         self.id = id
         self.name = name
         self.activity = activity

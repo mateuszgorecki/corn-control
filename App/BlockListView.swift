@@ -75,17 +75,13 @@ struct BlockRow: View {
                 Text(summary).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            // Redrawn every minute between polls, so the countdowns tick.
-            TimelineView(.everyMinute) { context in
-                let now = model.daemonTime(at: context.date)
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(status.map { Self.activityText($0, now: now) } ?? "")
-                        .multilineTextAlignment(.trailing)
-                        .accessibilityIdentifier("block.activity.\(block.name)")
-                    Text(status.map { Self.lockText($0.lock, now: now) } ?? "")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .accessibilityIdentifier("block.lock.\(block.name)")
-                }
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(status.map { Self.activityText($0, now: model.now) } ?? "")
+                    .multilineTextAlignment(.trailing)
+                    .accessibilityIdentifier("block.activity.\(block.name)")
+                Text(status.map { Self.lockText($0.lock, now: model.now) } ?? "")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("block.lock.\(block.name)")
             }
             Button("Edit…", action: edit).accessibilityIdentifier("block.edit.\(block.name)")
             if block.lock != .none || block.lockWindow != nil {

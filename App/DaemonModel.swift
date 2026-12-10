@@ -12,8 +12,11 @@ final class DaemonModel {
     let client: DaemonClient
     var configuration = Configuration()
     var status: StatusReport?
-    /// How far the daemon's trusted time was ahead of this Mac's clock at the last status.
-    private var daemonOffset: TimeInterval = 0
+    /// The daemon's time at the last status, tied to the monotonic clock.
+    private var anchor: DaemonTimeAnchor?
+    /// The daemon's time now, carried on from the last status by the monotonic clock; refreshed on every poll
+    /// (also while the menu bar item is open), so countdowns tick.
+    private(set) var now = Date()
     /// Why the daemon can't be reached, `nil` while it answers.
     var unreachable: String?
     /// The daemon's answer to the last change made from the block list (refusals included).
@@ -43,8 +46,9 @@ final class DaemonModel {
         Task { await poll() }
     }
 
-    /// The daemon's time at local time `date`, so countdowns tick on between status polls.
-    func daemonTime(at date: Date = .now) -> Date { date.addingTimeInterval(daemonOffset) }
+    /// The daemon's time now: the last status's time plus the monotonic time since (a change of this Mac's
+    /// wall clock doesn't move it); this Mac's clock before any status came in.
+    private func daemonTime() -> Date { anchor?.now(monotonic: DaemonTimeAnchor.monotonicNow()) ?? Date() }
 
     var activeBlocks: [BlockStatus] { status?.blocks.filter(\.isActive) ?? [] }
 
@@ -65,6 +69,7 @@ final class DaemonModel {
     private func poll() async {
         while true {
             await refresh()
+            now = daemonTime()
             try? await Task.sleep(for: .seconds(2))
         }
     }
@@ -73,7 +78,7 @@ final class DaemonModel {
     func refresh() async {
         if case let .status(report) = await send(.status, quiet: true) {
             status = report
-            daemonOffset = report.at.timeIntervalSinceNow
+            anchor = DaemonTimeAnchor(at: report.at, monotonic: DaemonTimeAnchor.monotonicNow())
         }
         if case let .snapshot(state) = await send(.snapshot, quiet: true) { configuration = state.configuration }
         if case .done? = status?.uninstall { onUninstalled?() }

@@ -117,11 +117,9 @@ struct FilterRow: View {
             VStack(alignment: .trailing, spacing: 2) {
                 Text(filter.enabled ? "on" : "off")
                     .accessibilityIdentifier("filter.state.\(filter.name)")
-                TimelineView(.everyMinute) { context in
-                    Text(status.map { BlockRow.lockText($0.lock, now: model.daemonTime(at: context.date)) } ?? "")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .accessibilityIdentifier("filter.lock.\(filter.name)")
-                }
+                Text(status.map { BlockRow.lockText($0.lock, now: model.now) } ?? "")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("filter.lock.\(filter.name)")
             }
             Button("Edit…", action: edit).accessibilityIdentifier("filter.edit.\(filter.name)")
             if !filter.alwaysLocked && (filter.lock != .none || filter.lockWindow != nil) {

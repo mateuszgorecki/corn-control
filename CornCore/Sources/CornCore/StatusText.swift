@@ -3,29 +3,33 @@ import Foundation
 /// Short English texts for a block's state and lock, with the time of the next change and a countdown to it.
 /// `now` is the time to count from (the daemon's trusted time, carried on between status polls).
 public enum StatusText {
-    /// What the block does now and what happens next, one entry per line.
+    /// What the block does now and what happens next, one entry per line. A status without `next` (an older
+    /// daemon) gets the plain state, never "no end".
     public static func activity(_ s: BlockStatus, now: Date, calendar: Calendar) -> [String] {
         func at(_ d: Date) -> String { clock(d, now: now, calendar: calendar) }
-        let next = s.next
+        func left(_ d: Date) -> String { duration(d.timeIntervalSince(now)) }
+        var change: ScheduleChange? { if case let .change(c)? = s.next { c } else { nil } }
         switch s.activity {
         case .disabled:
             return ["off"]
         case .inactive:
-            guard let next else { return ["not active now"] }
-            var line = "starts at \(at(next.at)) · in \(duration(next.at.timeIntervalSince(now)))"
-            if case let .allowance(minutes) = next.then { line += " · \(minutes) min allowance" }
+            guard let c = change else { return ["not active now"] }
+            var line = "starts at \(at(c.at)) · in \(left(c.at))"
+            if case let .allowance(minutes) = c.then { line += " · \(minutes) min allowance" }
             return [line]
         case .blocking:
-            guard let next else { return ["blocking (no end)"] }
-            var lines = ["blocking until \(at(next.at)) · \(duration(next.at.timeIntervalSince(now))) left"]
-            if case let .allowance(minutes) = next.then { lines.append("from \(at(next.at)): \(minutes) min allowance") }
+            guard let c = change else { return [s.next == .never ? "blocking (no end)" : "blocking"] }
+            var lines = ["blocking until \(at(c.at)) · \(left(c.at)) left"]
+            if case let .allowance(minutes) = c.then { lines.append("from \(at(c.at)): \(minutes) min allowance") }
             return lines
         case let .metering(remaining):
-            return ["\(duration(remaining)) left" + (next.map { " · until \(at($0.at))" } ?? "")]
+            return ["\(duration(remaining)) left" + (change.map { " · until \(at($0.at))" } ?? "")]
         case .allowanceUsedUp:
-            guard let next else { return ["allowance used up"] }
-            let word = if case .allowance = next.then { "back at" } else { "until" }
-            return ["allowance used up · \(word) \(at(next.at)) (in \(duration(next.at.timeIntervalSince(now))))"]
+            guard let c = change else { return ["allowance used up"] }
+            if case let .allowance(minutes) = c.then {
+                return ["allowance used up · back at \(at(c.at)) (in \(left(c.at))) · \(minutes) min allowance"]
+            }
+            return ["allowance used up · until \(at(c.at)) (in \(left(c.at)))"]
         }
     }
 
@@ -62,4 +66,24 @@ public enum StatusText {
         if hours > 0 { return minutes > 0 ? "\(hours) h \(minutes) min" : "\(hours) h" }
         return "\(minutes) min"
     }
+}
+
+/// The daemon's time carried on between status polls by a monotonic clock, so a change of this Mac's wall
+/// clock doesn't move the countdowns.
+public struct DaemonTimeAnchor: Sendable {
+    /// The daemon's time in the last status.
+    public var at: Date
+    /// The monotonic reading (`monotonicNow`) when that status came in.
+    public var monotonic: TimeInterval
+
+    public init(at: Date, monotonic: TimeInterval) {
+        self.at = at
+        self.monotonic = monotonic
+    }
+
+    /// The daemon's time at monotonic reading `reading`.
+    public func now(monotonic reading: TimeInterval) -> Date { at.addingTimeInterval(max(0, reading - monotonic)) }
+
+    /// Seconds on a clock that only moves forward, also across sleep.
+    public static func monotonicNow() -> TimeInterval { TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1e9 }
 }
