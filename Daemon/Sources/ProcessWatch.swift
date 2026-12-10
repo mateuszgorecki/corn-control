@@ -173,12 +173,15 @@ final class ProcessWatch: @unchecked Sendable {
             else { continue }
             switch action {
             case let .terminate(p, block):
+                // What the stop is counted as, read while the process still runs: one that quits at once can't be
+                // read afterwards (a deleted bundle's code identity goes with it).
+                let blocking = backstop.block(for: p, policy: policy, browsers: browsers, bundleID: { bundleIDs.bundleID(of: $0) },
+                                              engine: { engines.engine(of: $0) }, codeIdentity: KernelCodeIdentity.read)
+                let bundleID = p.identities(bundleID: { bundleIDs.bundleID(of: $0) }).lazy.compactMap(\.bundleID).first
+                    ?? KernelCodeIdentity.read(p)?.identifier
                 send(SIGTERM, to: p.pid, "closing \(Self.name(p.path)) (pid \(p.pid), \(p.path)): blocked by \(block)")
                 // One attempt per process: the SIGKILL that may follow is the same one.
-                if let blocking = backstop.block(for: p, policy: policy, browsers: browsers, bundleID: { bundleIDs.bundleID(of: $0) },
-                                                 engine: { engines.engine(of: $0) }, codeIdentity: KernelCodeIdentity.read) {
-                    let bundleID = p.identities(bundleID: { bundleIDs.bundleID(of: $0) }).lazy.compactMap(\.bundleID).first
-                        ?? KernelCodeIdentity.read(p)?.identifier
+                if let blocking {
                     stopped(.app(bundleID: bundleID, path: p.bundlePaths.first ?? p.path, block: blocking.id, at: now()))
                 }
             case let .kill(p, block):

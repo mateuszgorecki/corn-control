@@ -28,6 +28,8 @@ final class Agent {
         /// The Automation consent to this process when last checked; `nil` before the check that precedes
         /// the first tier-1 event.
         var consent: AutomationConsent?
+        /// A scan of it was answered and its result applied (`FirstEnforcement`).
+        var settled = false
         /// The key its Automation prompt counts under (once per agent run).
         var consentKey: String { bundleID ?? name }
     }
@@ -68,6 +70,8 @@ final class Agent {
     private var automation = AutomationRequests()
     /// When browsers whose tier 1 failed have their Automation consent checked again (it may be allowed since).
     private var nextConsentCheck = Date.distantPast
+    /// Whether the agent has enforced once; its reports keep the daemon's backstop off from then on.
+    private var firstEnforcement = FirstEnforcement()
 
     /// Tier 1: front tab about once a second, every tab every `fullScanInterval` seconds.
     /// Tier 2: the focused window every `tier2Interval` seconds (no background tabs), so a blocked page
@@ -156,7 +160,19 @@ final class Agent {
         postNotices(policy)
         enforceProcesses(policy)
         scanTabs(policy, tier: .appleEvents)
-        // From now on the agent's reports keep the daemon's backstop off.
+        markEnforcedOnce(policy)
+    }
+
+    /// Tells the feed once the agent has really enforced (`FirstEnforcement`): a scan of every tracked browser
+    /// was answered and applied, or it falls to tier 4. From then on its reports keep the daemon's backstop off.
+    private func markEnforcedOnce(_ policy: EffectivePolicy) {
+        guard !firstEnforcement.done else { return }
+        let states = browsers.values.map { b -> FirstEnforcement.Browser in
+            if b.settled { return .settled }
+            return b.tiers.active(accessibilityTrusted: trusted) == .close ? .closing : .pending
+        }
+        guard firstEnforcement.tick(hasWebRules: policy.hasWebRules, browsers: states) else { return }
+        AgentLog.say("enforced once (\(states.count) browsers settled): reports count as liveness from now on")
         feed.markEnforced()
     }
 
@@ -381,6 +397,8 @@ final class Agent {
     private func finished(pid: pid_t, tier: Tier, _ result: ScanResult) {
         guard var b = browsers[pid] else { return }
         b.scanning = false
+        // Only an answer enforced anything; a failed scan moves the browser on to another tier or to tier 4.
+        if result.outcome == .answered { b.settled = true }
         b.front.record(read: result.frontRead, url: result.frontURL, at: feed.now())
         if let answer = result.frontAnswer, answer != b.frontAnswer {
             AgentLog.say("\(b.name) tier 1 front tab URL: \(answer)\(result.frontRead ? "" : " (unread)")")

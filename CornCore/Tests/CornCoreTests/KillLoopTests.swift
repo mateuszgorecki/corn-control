@@ -100,6 +100,48 @@ import Testing
         #expect(!c.usageReportsMissing(at: t0 + 230 + Metering.silenceLimit))
     }
 
+    @Test func agentsKilledWhileTheirFirstBrowserRequestIsPendingTripTheBackstopAtTheLimit() {
+        var c = controller()
+        report(&c, at: t0, browsers: ["com.example.web"], enforcing: true)
+        var backstop = ProcessBackstop(protected: ours)
+        let browser = [ProcessEntry(pid: 10, uid: user, path: web)]
+        // Each new agent runs its ticks and its regular reports, but its first request to the browser waits (an
+        // Automation prompt nobody answers, an Apple Event that takes its full minute): nothing was enforced, so
+        // its reports say so, and it is killed before the request comes back.
+        for generation in 0..<5 {
+            let start = t0 + 2 + Double(generation) * 15
+            var first = FirstEnforcement()
+            for tick in 1...12 {
+                let enforced = first.tick(hasWebRules: true, browsers: [.pending])
+                #expect(!enforced)
+                if tick % 5 == 0 { report(&c, at: start + Double(tick), browsers: ["com.example.web"], enforcing: first.done) }
+            }
+            report(&c, at: start + 13, browsers: ["com.example.web"], final: true, enforcing: first.done)
+        }
+        #expect(c.lastUsageReport == t0)
+        #expect(closed(c, &backstop, browser, at: t0 + Metering.silenceLimit).isEmpty)
+        #expect(closed(c, &backstop, browser, at: t0 + Metering.silenceLimit + 1) == [10])
+    }
+
+    @Test func theAgentHasEnforcedOnlyOnceEveryBrowserIsSettledOrFallsToTier4() {
+        var first = FirstEnforcement()
+        // A scan scheduled or waiting is not enforcement.
+        let waiting = first.tick(hasWebRules: true, browsers: [.settled, .pending])
+        #expect(!waiting && !first.done)
+        // Answered, or no tier reads it (closed while a path rule is active).
+        let settled = first.tick(hasWebRules: true, browsers: [.settled, .closing])
+        #expect(settled && first.done)
+        // Once done, a browser started later doesn't take it back.
+        let again = first.tick(hasWebRules: true, browsers: [.pending])
+        #expect(!again && first.done)
+        // Without web rules no tab needs reading: the first full tick is enough, browsers or not.
+        var plain = FirstEnforcement()
+        let withoutWebRules = plain.tick(hasWebRules: false, browsers: [.pending])
+        var none = FirstEnforcement()
+        let withoutBrowsers = none.tick(hasWebRules: true, browsers: [])
+        #expect(withoutWebRules && withoutBrowsers)
+    }
+
     @Test func theNewFieldsAreOptionalOnTheWire() throws {
         let old = try DaemonWire.decode(UsageReport.self, from: Data(#"{"seconds": [], "at": 0}"#.utf8))
         #expect(old.final == nil && old.enforcing == nil && old.showsLiveness)
@@ -138,15 +180,24 @@ import Testing
         #expect(await flush(final: true))
         feed.setBrowsers(["com.example.web"])
         feed.markEnforced()
-        // A regular report (the update exit's flush too) after the first tick.
-        #expect(await flush(final: false))
-        #expect(await flush(final: true))
+        // A regular report (the update exit's flush too) after the first tick, from a fresh feed.
+        let running = PolicyFeed(client: daemon, log: { _ in })
+        running.setBrowsers(["com.example.web"])
+        running.markEnforced()
+        func flushRunning(final: Bool) async -> Bool {
+            await withCheckedContinuation { done in running.flush(final: final) { done.resume(returning: $0) } }
+        }
+        #expect(await flushRunning(final: false))
+        // SIGTERM latches at once: a report sent after it (a periodic one, or one already queued) is final too.
+        running.flush(final: true) { _ in }
+        #expect(await flushRunning(final: false))
         let r = daemon.reports
-        #expect(r.count == 3)
-        guard r.count == 3 else { return }
+        #expect(r.count == 4)
+        guard r.count == 4 else { return }
         #expect(r[0].final == true && r[0].enforcing == false && r[0].browsers == nil)
         #expect(r[1].final == nil && r[1].enforcing == true && r[1].browsers == ["com.example.web"] && r[1].showsLiveness)
         #expect(r[2].final == true && r[2].enforcing == true && !r[2].showsLiveness)
+        #expect(r[3].final == true && !r[3].showsLiveness)
     }
 
     // MARK: Deleted bundles
@@ -182,6 +233,21 @@ import Testing
         #expect(closed(c, &backstop, [deleted], at: silent + 3, codeIdentity: identities) == [20])
     }
 
+    @Test func aBrowserMovedIntoAnotherAppsBundleIsFoundByItsCodeIdentity() {
+        let c = silentController()
+        var backstop = ProcessBackstop(protected: ours)
+        let silent = t0 + Metering.silenceLimit + 1
+        // Inside an app that is not a browser and has a readable bundle ID: the wrapper's plist doesn't overrule
+        // the code that runs.
+        let wrapper = "/Users/someone/Wrapper.app"
+        let wrapped = ProcessEntry(pid: 50, uid: user, started: 1, path: wrapper + "/Contents/Resources/Web/Contents/MacOS/Web")
+        let ids = [wrapper: "com.example.notes"]
+        let actions = backstop.step(processes: [wrapped], policy: c.policy(at: silent), browsers: c.browserBackstop(at: silent),
+                                    bundleID: { ids[$0] }, codeIdentity: { $0.pid == 50 ? CodeIdentity(identifier: "com.example.web") : nil },
+                                    at: silent)
+        #expect(actions == [.terminate(wrapped, block: "Shorts")])
+    }
+
     @Test func aDeletedSystemProcessOrNonBrowserIsNeverClosed() {
         let c = silentController(notBrowsers: ["com.example.marked"])
         var backstop = ProcessBackstop(protected: ours)
@@ -201,8 +267,8 @@ import Testing
             (gone(36, 501), CodeIdentity(identifier: "com.apple.Terminal")),
             (gone(37, 501), CodeIdentity(identifier: "com.example.marked")),
             (gone(38, 501), nil),
-            // A readable bundle ID has the last word over the code identity.
-            (ProcessEntry(pid: 39, uid: 501, path: notes), CodeIdentity(identifier: "com.example.web")),
+            // An ordinary app, signed as itself.
+            (ProcessEntry(pid: 39, uid: 501, path: notes), CodeIdentity(identifier: "com.example.notes")),
             // The daemon itself.
             (ProcessEntry(pid: 400, uid: 501, started: 1, path: StaleAgents.unlinkedPath(name: "corn-controld")),
              CodeIdentity(identifier: "com.example.web")),

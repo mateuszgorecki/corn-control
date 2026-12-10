@@ -260,10 +260,11 @@ public struct ProcessBackstop: Sendable {
 
     /// The blocking block that catches the process, unless it is protected. With `browsers` in force, a
     /// process inside a browser bundle is caught by its block; `engine` reads the engine a bundle embeds.
-    /// A process whose bundle can't be read any more (deleted, moved out of a `.app`, its `Info.plist` gone)
-    /// is caught when its code identity (`codeIdentity`, from the kernel) is exactly a browser's bundle ID:
-    /// the browser's main process only (its helpers and extensions have identifiers of their own and the
-    /// helpers end with it), never a platform binary.
+    /// A browser the bundles around it don't give away (deleted, moved out of a `.app` or into another app's
+    /// bundle, its `Info.plist` gone) is caught when the code identity of the running executable
+    /// (`codeIdentity`, from the kernel) is exactly a browser's bundle ID: what an enclosing bundle's
+    /// `Info.plist` says can't overrule the code that runs. Only the browser's main process (its helpers and
+    /// extensions have identifiers of their own, and the helpers end with it), never a platform binary.
     public func block(for p: ProcessEntry, policy: EffectivePolicy, browsers: BrowserBackstop? = nil,
                       bundleID: (String) -> String?, engine: (String) -> BrowserEngine? = { _ in nil },
                       codeIdentity: (ProcessEntry) -> CodeIdentity? = { _ in nil }) -> Block? {
@@ -286,9 +287,7 @@ public struct ProcessBackstop: Sendable {
                 }
             }
         }
-        // A readable bundle ID has the last word; only a process with none is asked for its code identity.
-        guard identities.allSatisfy({ $0.bundleID == nil }), let code = codeIdentity(p), !code.platform,
-              browsers.isBrowser(bundleID: code.identifier, engine: nil)
+        guard let code = codeIdentity(p), !code.platform, browsers.isBrowser(bundleID: code.identifier, engine: nil)
         else { return nil }
         return signedByUs(p) ? nil : browsers.block
     }
