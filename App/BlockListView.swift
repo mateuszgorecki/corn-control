@@ -76,9 +76,10 @@ struct BlockRow: View {
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 2) {
-                Text(status.map { Self.activityText($0.activity) } ?? "")
+                Text(status.map { Self.activityText($0, now: model.now) } ?? "")
+                    .multilineTextAlignment(.trailing)
                     .accessibilityIdentifier("block.activity.\(block.name)")
-                Text(status.map { Self.lockText($0.lock) } ?? "")
+                Text(status.map { Self.lockText($0.lock, now: model.now) } ?? "")
                     .font(.caption).foregroundStyle(.secondary)
                     .accessibilityIdentifier("block.lock.\(block.name)")
             }
@@ -99,25 +100,12 @@ struct BlockRow: View {
         return parts.joined(separator: " · ")
     }
 
-    static func activityText(_ a: BlockStatus.Activity) -> String {
-        switch a {
-        case .disabled: "off"
-        case .inactive: "not active now"
-        case .blocking: "active now: blocking"
-        case let .metering(remaining): "active now: \(Int((remaining / 60).rounded(.up))) min left"
-        case .allowanceUsedUp: "active now: allowance used up"
-        }
+    /// What the block does now and what happens next, one line each.
+    static func activityText(_ s: BlockStatus, now: Date, separator: String = "\n") -> String {
+        StatusText.activity(s, now: now, calendar: .current).joined(separator: separator)
     }
 
-    static func lockText(_ l: BlockStatus.LockStatus) -> String {
-        switch l {
-        case .none: "no lock"
-        case .locked: "locked"
-        case let .unlocked(until):
-            until.map { "unlocked until \($0.formatted(date: .omitted, time: .shortened))" } ?? "unlockable now (lock window)"
-        case let .waiting(until): "unlocks at \(until.formatted(date: .omitted, time: .shortened))"
-        case .challenge: "unlock challenge pending"
-        case .permanent: "always locked"
-        }
+    static func lockText(_ l: BlockStatus.LockStatus, now: Date) -> String {
+        StatusText.lock(l, now: now, calendar: .current)
     }
 }

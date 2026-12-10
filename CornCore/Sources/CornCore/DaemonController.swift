@@ -121,6 +121,7 @@ public struct DaemonController: Sendable {
 
     public func status(at now: Date) -> StatusReport {
         let clock = clock
+        let suspended = usageReportsMissing(at: now)
         let active = Dictionary(policy(at: now).active.map { ($0.block.id, $0) }, uniquingKeysWith: { a, _ in a })
         let blocks = state.configuration.blocks.map { b in
             let activity: BlockStatus.Activity
@@ -134,7 +135,8 @@ public struct DaemonController: Sendable {
             } else {
                 activity = .inactive
             }
-            return BlockStatus(id: b.id, name: b.name, activity: activity, lock: lockStatus(b, at: now))
+            let next = b.nextChange(at: now, usage: state.usage, allowancesSuspended: suspended, clock: clock)
+            return BlockStatus(id: b.id, name: b.name, activity: activity, lock: lockStatus(b, at: now), next: next)
         }
         let filters = state.configuration.filters.map {
             FilterStatus(id: $0.id, name: $0.name, enabled: $0.enabled, lock: lockStatus($0, at: now))

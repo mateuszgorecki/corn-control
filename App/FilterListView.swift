@@ -117,7 +117,7 @@ struct FilterRow: View {
             VStack(alignment: .trailing, spacing: 2) {
                 Text(filter.enabled ? "on" : "off")
                     .accessibilityIdentifier("filter.state.\(filter.name)")
-                Text(status.map { BlockRow.lockText($0.lock) } ?? "")
+                Text(status.map { BlockRow.lockText($0.lock, now: model.now) } ?? "")
                     .font(.caption).foregroundStyle(.secondary)
                     .accessibilityIdentifier("filter.lock.\(filter.name)")
             }
