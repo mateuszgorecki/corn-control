@@ -23,7 +23,7 @@ public struct DaemonController: Sendable {
     /// The statistics (`stats.json`), kept apart from the state: they never decide anything.
     public private(set) var stats: BlockStats
     /// The statistics changed since `statsSaved()`.
-    public private(set) var statsUnsaved = false
+    public internal(set) var statsUnsaved = false
 
     /// `heartbeat` is the one `Heartbeat.started` made at this start: it gives the outages, the agent's
     /// last report and its browsers.
@@ -122,8 +122,8 @@ public struct DaemonController: Sendable {
     /// The statistics as they are now were written to disk.
     public mutating func statsSaved() { statsUnsaved = false }
 
-    /// Forgets the statistics (an uninstall removes `stats.json`); nothing is left to save.
-    public mutating func dropStats() {
+    /// Forgets the statistics (an uninstall has removed `stats.json`); nothing is left to save.
+    mutating func dropStats() {
         stats = BlockStats()
         statsUnsaved = false
     }

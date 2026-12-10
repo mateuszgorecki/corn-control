@@ -360,6 +360,9 @@ final class CornControlUITests: XCTestCase {
             XCTAssertTrue(row.hasSuffix("  Apps  Calculator"), "\(name): \(row)")
             XCTAssertFalse(app.descendants(matching: .any)["stats.recent.1"].exists)
             XCTAssertTrue(app.descendants(matching: .any)["stats.dailyChart"].exists)
+            // One legend entry per block with stops, by its own label.
+            XCTAssertTrue(app.descendants(matching: .any)["stats.legend.Apps"].exists, name)
+            XCTAssertEqual(app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'stats.legend.'")).count, 1, name)
             XCTAssertTrue(app.descendants(matching: .any)["stats.hourChart"].exists)
             XCTAssertFalse(app.staticTexts["stats.empty"].exists)
         }

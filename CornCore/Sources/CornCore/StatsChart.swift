@@ -12,15 +12,37 @@ public enum StatsChart {
         public var stops: Int
     }
 
-    /// A legend label per block, in the report's order: its name, numbered when two blocks share one, so
-    /// each block keeps its own color.
+    /// A legend label per block, in the report's order: its name, numbered when it is taken (by another
+    /// block's name or an earlier label), so every label is unique. Charts key their series by `block`.
     public static func labels(_ r: StatsReport) -> [(block: UUID, label: String)] {
-        var used: [String: Int] = [:]
+        let names = Set(r.blocks.map(\.name))
+        var used: Set<String> = []
         return r.blocks.map { b in
-            let n = (used[b.name] ?? 0) + 1
-            used[b.name] = n
-            return (b.block, n == 1 ? b.name : "\(b.name) (\(n))")
+            var label = b.name
+            var n = 1
+            // A name seen before, or a numbered label another block is called by, takes the next free number.
+            while used.contains(label) || (n > 1 && names.contains(label)) {
+                n += 1
+                label = "\(b.name) (\(n))"
+            }
+            used.insert(label)
+            return (b.block, label)
         }
+    }
+
+    /// The color of a block's series, by its place among all blocks (so it keeps it across periods):
+    /// one of `paletteCount` fixed colors, past them a generated hue (golden-ratio steps, two brightness
+    /// levels), so every block keeps a series of its own.
+    public enum SeriesColor: Hashable, Sendable {
+        case palette(Int)
+        case generated(hue: Double, brightness: Double)
+    }
+
+    public static func color(at index: Int, paletteCount: Int) -> SeriesColor {
+        if index < paletteCount { return .palette(index) }
+        let k = index - paletteCount
+        let hue = (0.13 + Double(k) * 0.618_033_988_75).truncatingRemainder(dividingBy: 1)
+        return .generated(hue: hue, brightness: k % 2 == 0 ? 0.62 : 0.85)
     }
 
     /// Stops per block and day, oldest day first, blocks in the report's order; days and blocks without

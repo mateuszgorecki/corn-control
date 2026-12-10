@@ -139,10 +139,13 @@ extension DaemonController {
     }
 
     /// Ends an uninstall whose filters are gone: refused if a locked block became active meanwhile (the
-    /// uninstall is then dropped and the reason returned), else the state becomes the tombstone and the
-    /// statistics are dropped (the caller removes `stats.json`). Saved through `persist`, rolled back if that
-    /// throws. Returns the reason it didn't finish, `nil` when it did.
-    public mutating func finishUninstall(at now: Date, persist: (DaemonState) throws -> Void) -> String? {
+    /// uninstall is then dropped and the reason returned), else the statistics are removed through
+    /// `removeStats` and the state becomes the tombstone. A removal that throws keeps the uninstall waiting
+    /// (the daemon tries again at its next pass), so it is never reported done with statistics left behind.
+    /// Saved through `persist`, rolled back if that throws. Returns the reason it didn't finish, `nil` when
+    /// it did.
+    public mutating func finishUninstall(at now: Date, removeStats: () throws -> Void = {},
+                                         persist: (DaemonState) throws -> Void) -> String? {
         guard case .requested = state.uninstall else { return "no uninstall is waiting" }
         tick(at: now)
         let before = state
@@ -150,12 +153,17 @@ extension DaemonController {
         if refusal != nil {
             state.uninstall = nil
         } else {
+            do { try removeStats() } catch {
+                return "uninstalling waits: the statistics can't be removed (\(error)); trying again"
+            }
             state = DaemonState(uninstall: .done(at: now))
         }
         do {
             try persist(state)
         } catch {
             state = before
+            // The statistics may be gone from disk already; written again at the next save.
+            if refusal == nil { statsUnsaved = true }
             return "the daemon could not save the change: \(error)"
         }
         if state.isTombstone { dropStats() }

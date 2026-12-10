@@ -184,11 +184,11 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     }
 
     private func finishUninstall() {
-        if let why = controller.finishUninstall(at: now(), persist: { [store] in try store.save($0) }) {
+        if let why = controller.finishUninstall(at: now(), removeStats: { [store] in try store.removeStats() },
+                                                persist: { [store] in try store.save($0) }) {
             say(why)
             resolver?.sync()
         } else {
-            Self.removeStats(store)
             say("uninstalled: the services can be unregistered")
         }
         syncCommandLink()

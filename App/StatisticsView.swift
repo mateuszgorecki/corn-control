@@ -84,9 +84,9 @@ struct StatisticsView: View {
 private struct StatisticsContent: View {
     let report: StatsReport
 
-    /// Series colors in a fixed order by block; blocks past them share "Other blocks" (gray).
-    static let palette: [Color] = [.blue, .orange, .purple, .green, .pink, .indigo]
-    static let other = "Other blocks"
+    /// Series colors in a fixed order by block; blocks past them get generated hues (`StatsChart.color`).
+    static let palette: [Color] = [.blue, .orange, .purple, .green, .pink, .indigo, .teal, .yellow, .red, .mint,
+                                   .cyan, .brown]
     /// The hour-of-day axis: 24 categories, so every hour has its slot.
     static let hours = (0..<24).map { String(format: "%02d:00", $0) }
 
@@ -112,32 +112,48 @@ private struct StatisticsContent: View {
 
     // MARK: Charts
 
-    /// The legend: the blocks with stops, each in the color of its place among all blocks (so it keeps it
-    /// across periods); blocks past the palette share "Other blocks" (gray).
-    func scale(_ labels: [(block: UUID, label: String)]) -> (domain: [String], range: [Color]) {
+    /// One series per block with stops, keyed by its ID, in the color of its place among all blocks (so
+    /// it keeps it across periods), named by its unique label in the legend.
+    func series(_ labels: [(block: UUID, label: String)]) -> [(id: String, label: String, color: Color)] {
         let stopped = Set(report.blocks.filter { $0.stops > 0 }.map(\.block))
-        var domain: [String] = [], range: [Color] = []
-        for (i, l) in labels.enumerated() where stopped.contains(l.block) {
-            let name = i < Self.palette.count ? l.label : Self.other
-            guard !domain.contains(name) else { continue }
-            domain.append(name)
-            range.append(i < Self.palette.count ? Self.palette[i] : .gray)
+        return labels.enumerated().filter { stopped.contains($0.element.block) }.map { i, l in
+            (l.block.uuidString, l.label, Self.color(at: i))
         }
-        return (domain, range)
     }
 
-    func series(_ label: String, in domain: [String]) -> String { domain.contains(label) ? label : Self.other }
+    static func color(at index: Int) -> Color {
+        switch StatsChart.color(at: index, paletteCount: palette.count) {
+        case let .palette(i): palette[i]
+        case let .generated(hue, brightness): Color(hue: hue, saturation: 0.7, brightness: brightness)
+        }
+    }
+
+    /// The legend of the series, wrapping onto more lines when it needs to.
+    func legend(_ series: [(id: String, label: String, color: Color)]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), alignment: .leading)], alignment: .leading, spacing: 4) {
+            ForEach(series, id: \.id) { s in
+                HStack(spacing: 4) {
+                    Circle().fill(s.color).frame(width: 8, height: 8)
+                    Text(s.label).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("stats.legend.\(s.label)")
+            }
+        }
+    }
 
     @ViewBuilder
     func charts(_ labels: [(block: UUID, label: String)]) -> some View {
-        let (domain, range) = scale(labels)
+        let blocks = series(labels)
+        let domain = blocks.map(\.id), range = blocks.map(\.color)
         let daily = StatsChart.daily(report, calendar: .current)
         let span = StatsChart.span(report, calendar: .current)
         VStack(alignment: .leading, spacing: 6) {
             Text("Stopped attempts per day").font(.headline)
+            legend(blocks)
             Chart(daily, id: \.self) { p in
                 BarMark(x: .value("Day", p.day ?? span.lowerBound, unit: .day), y: .value("Stops", p.stops))
-                    .foregroundStyle(by: .value("Block", series(p.label, in: domain)))
+                    .foregroundStyle(by: .value("Block", p.block.uuidString))
                     .cornerRadius(2)
             }
             .chartForegroundStyleScale(domain: domain, range: range)
@@ -149,7 +165,7 @@ private struct StatisticsContent: View {
                 }
             }
             .chartYAxis { AxisMarks(values: .automatic(desiredCount: 4)) }
-            .chartLegend(position: .top, alignment: .leading)
+            .chartLegend(.hidden)
             .frame(height: 170)
             .accessibilityIdentifier("stats.dailyChart")
         }
@@ -157,7 +173,7 @@ private struct StatisticsContent: View {
             Text("By hour of the day").font(.headline)
             Chart(StatsChart.hourly(report), id: \.self) { p in
                 BarMark(x: .value("Hour", Self.hours[p.hour ?? 0]), y: .value("Stops", p.stops))
-                    .foregroundStyle(by: .value("Block", series(p.label, in: domain)))
+                    .foregroundStyle(by: .value("Block", p.block.uuidString))
                     .cornerRadius(2)
             }
             .chartForegroundStyleScale(domain: domain, range: range)

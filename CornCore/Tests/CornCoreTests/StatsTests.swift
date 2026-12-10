@@ -216,6 +216,44 @@ import Testing
         #expect(StatsChart.day("2026-13", calendar: cal) == nil)
     }
 
+    @Test func labelsStayUniqueEvenAgainstANumberedName() {
+        let ids = (0..<4).map { _ in UUID() }
+        let config = Configuration(blocks: [Block(id: ids[0], name: "Focus"), Block(id: ids[1], name: "Focus"),
+                                            Block(id: ids[2], name: "Focus (2)"), Block(id: ids[3], name: "Focus")])
+        let r = BlockStats().report(days: 7, at: t0, configuration: config, clock: warsaw)
+        let labels = StatsChart.labels(r)
+        #expect(labels.map(\.label) == ["Focus", "Focus (3)", "Focus (2)", "Focus (4)"])
+        #expect(labels.map(\.block) == ids)
+    }
+
+    @Test func everyBlockKeepsASeriesAndAColorOfItsOwn() {
+        // Eight blocks, all with stops: eight series by ID, none folded together.
+        let ids = (0..<8).map { _ in UUID() }
+        var s = BlockStats()
+        for (i, id) in ids.enumerated() {
+            s.record(StopEvent(at: t0 + Double(i), block: id, kind: .site, target: "s\(i).example"), clock: warsaw)
+        }
+        let config = Configuration(blocks: ids.enumerated().map { Block(id: $1, name: "Block \($0)") })
+        let r = s.report(days: 1, at: t0 + 60, configuration: config, clock: warsaw)
+        #expect(Set(StatsChart.daily(r, calendar: warsaw.calendar).map(\.block)) == Set(ids))
+        #expect(Set(StatsChart.hourly(r).map(\.block)) == Set(ids))
+        // Colors: the palette first, then generated hues, all different, far apart and stable by place.
+        let colors = (0..<40).map { StatsChart.color(at: $0, paletteCount: 6) }
+        #expect(Array(colors.prefix(6)) == (0..<6).map { StatsChart.SeriesColor.palette($0) })
+        #expect(Set(colors).count == 40)
+        let generated = colors.dropFirst(6).compactMap { c -> (Double, Double)? in
+            if case let .generated(h, b) = c { return (h, b) } else { return nil }
+        }
+        #expect(generated.count == 34)
+        for (i, a) in generated.enumerated() {
+            for b in generated[(i + 1)...] where a.1 == b.1 {
+                let d = abs(a.0 - b.0)
+                #expect(min(d, 1 - d) > 0.01, "hues \(a.0) and \(b.0) at one brightness are too close")
+            }
+        }
+        #expect(StatsChart.color(at: 7, paletteCount: 6) == colors[7])
+    }
+
     @Test func theTextNamesCountsTopSitesAndRecentStops() {
         var s = BlockStats()
         let config = Configuration(blocks: [Block(id: video, name: "Video", web: ["video.example"])])
