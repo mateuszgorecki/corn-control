@@ -30,9 +30,11 @@ public final class PolicyFeed: @unchecked Sendable {
     private var browsers: [String] = []
 
     /// `log` gets a line for each change worth logging (reachability, failing reports, a new policy).
+    /// `version` is the agent's, sent with every report.
     public init(client: any DaemonConnection, log: @escaping @Sendable (String) -> Void, interval: TimeInterval = 2,
-                reportInterval: TimeInterval = 5) {
+                reportInterval: TimeInterval = 5, version: ComponentVersion? = nil) {
         self.client = client
+        self.version = version
         self.log = log
         self.interval = interval
         self.reportInterval = reportInterval
@@ -40,6 +42,7 @@ public final class PolicyFeed: @unchecked Sendable {
 
     private let interval: TimeInterval
     private let reportInterval: TimeInterval
+    private let version: ComponentVersion?
 
     /// Starts fetching the daemon's state and sending reports. Call once.
     public func start() {
@@ -150,7 +153,7 @@ public final class PolicyFeed: @unchecked Sendable {
         let (seconds, stops, browsers) = lock.withLock { (account.takeReport(), account.stopsInFlight, browsers) }
         do {
             let reply = try client.send(.reportUsage(UsageReport(seconds: seconds, at: now(), browsers: browsers,
-                                                                 stops: stops.isEmpty ? nil : stops)))
+                                                                 stops: stops.isEmpty ? nil : stops, agent: version)))
             if case let .failed(why) = reply {
                 // Not recorded: read the daemon's time again before the next try.
                 lock.withLock { anchorDoubted = true }

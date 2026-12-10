@@ -58,13 +58,14 @@ final class AgentDelegate: NSObject, NSApplicationDelegate {
             }
             self.server = server
             let lead = UserDefaults.standard.integer(forKey: "NoticeLeadMinutes")
-            let agent = Agent(feed: PolicyFeed(client: DaemonClient(endpoint: endpoint, timeout: 5), log: AgentLog.say), pages: pages, noticeFile: noticeFile,
+            let agent = Agent(feed: PolicyFeed(client: DaemonClient(endpoint: endpoint, timeout: 5), log: AgentLog.say,
+                                                     version: ComponentVersion.current), pages: pages, noticeFile: noticeFile,
                               noticeLeadMinutes: (1...120).contains(lead) ? lead : NoticeTiming.defaultLeadMinutes,
                               forceTier2: forceTier2, assumeActive: assumeActive)
             agent.start()
             self.agent = agent
             if endpoint == .production {
-                let update = BinaryWatcher(queue: .main) { MainActor.assumeIsolated { AgentMain.delegate.exitForUpdate() } }
+                let update = BinaryWatcher(queue: .main) { _ in MainActor.assumeIsolated { AgentMain.delegate.exitForUpdate() } }
                 if update.watching { update.start() } else { AgentLog.say("can't read my own executable: updates take effect at the next start") }
                 self.update = update
             }

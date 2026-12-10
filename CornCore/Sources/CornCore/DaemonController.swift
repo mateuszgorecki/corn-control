@@ -332,6 +332,9 @@ public struct DaemonController: Sendable {
             return removeNotBrowser(id, at: now)
         case let .stats(days):
             return .stats(stats.report(days: days, at: now, configuration: state.configuration, clock: clock))
+        case .checkForUpdate:
+            // The daemon's executable watch runs it (it reads the file system); the state alone can't.
+            return .failed("this daemon doesn't watch its executable")
         }
     }
 
