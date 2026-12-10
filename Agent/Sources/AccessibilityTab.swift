@@ -114,8 +114,9 @@ final class AXTab: ClosableTab {
             return WindowSnapshot(window: nil, windowCount: (try AX.value(app, kAXWindowsAttribute) as? [AXUIElement])?.count)
         }
         let found = try AXWindowSearch(window: window)
+        let webArea = try found.webArea(window: window, focused: { try AX.element(app, kAXFocusedUIElementAttribute) }, in: AXTree())
         var s = WindowSnapshot(window: Int(bitPattern: CFHash(window)), title: try AX.string(window, kAXTitleAttribute),
-                               webArea: found.webArea)
+                               webArea: webArea)
         if let bar = found.addressBar {
             s.addressBar = .init(focused: try AX.bool(bar, kAXFocusedAttribute), text: try AX.string(bar, kAXValueAttribute))
         }
@@ -186,6 +187,8 @@ struct AXTree: WindowTree {
     func role(_ node: AXUIElement) throws -> String? { try AX.string(node, kAXRoleAttribute) }
     func url(_ node: AXUIElement) throws -> String? { try AX.url(node, kAXURLAttribute) }
     func children(_ node: AXUIElement) throws -> [AXUIElement]? { try AX.children(node) }
+    func parent(_ node: AXUIElement) throws -> AXUIElement? { try AX.element(node, kAXParentAttribute) }
+    func same(_ a: AXUIElement, _ b: AXUIElement) -> Bool { CFEqual(a, b) }
 }
 
 typealias AXWindowSearch = WindowSearch<AXUIElement>

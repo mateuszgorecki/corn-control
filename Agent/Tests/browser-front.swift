@@ -16,6 +16,9 @@
 //                                        focused window has one tab more and prints the count before
 //   browser-front BUNDLE dump [DEPTH]    prints the focused window's Accessibility tree (roles, titles,
 //                                        values, URLs), for finding out how a browser lays it out
+//   browser-front BUNDLE windows [DEPTH] prints every window's tree, web areas not entered, the app's
+//                                        focused element and its parents: the format the recorded
+//                                        trees of CornCore's RecordedWindowTests are trimmed from
 import AppKit
 import ApplicationServices
 
@@ -107,18 +110,41 @@ func closeFront(_ app: AXUIElement, pid: pid_t, before: String) -> Bool {
     return closed()
 }
 
-func dump(_ e: AXUIElement, depth: Int, max: Int) {
+/// One node per line, two spaces of indent per level. `appFocus` (the app's focused element) is marked
+/// APPFOCUS; `intoWebAreas` false stops at web areas (the format `RecordedWindowTests` reads).
+func dump(_ e: AXUIElement, depth: Int, max: Int, appFocus: AXUIElement? = nil, intoWebAreas: Bool = true, prefix: String = "") {
     let role = value(e, kAXRoleAttribute) as? String ?? "?"
-    var line = String(repeating: "  ", count: depth) + role
+    var line = String(repeating: "  ", count: depth) + prefix + role
     if let s = value(e, kAXSubroleAttribute) as? String { line += "/\(s)" }
     if let t = value(e, kAXTitleAttribute) as? String, !t.isEmpty { line += " title=\(t.prefix(60).debugDescription)" }
     if let d = value(e, kAXDescriptionAttribute) as? String, !d.isEmpty { line += " desc=\(d.prefix(60).debugDescription)" }
     if let v = value(e, kAXValueAttribute) { line += " value=\(String(describing: v).prefix(80).debugDescription)" }
     if let u = urlString(value(e, kAXURLAttribute)) { line += " url=\(u)" }
     if let f = value(e, kAXFocusedAttribute) as? NSNumber, f.boolValue { line += " FOCUSED" }
+    if let appFocus, CFEqual(appFocus, e) { line += " APPFOCUS" }
     print(line)
-    guard depth < max, role != "AXWebArea" || depth < 3 else { return }
-    for c in children(e) { dump(c, depth: depth + 1, max: max) }
+    guard depth < max, role != "AXWebArea" || (intoWebAreas && depth < 3) else { return }
+    for c in children(e) { dump(c, depth: depth + 1, max: max, appFocus: appFocus, intoWebAreas: intoWebAreas) }
+}
+
+/// Every window of the app, the focused one first. When the app's focused element is no listed child
+/// (Yab hosts a page out of process and, after a tab switch, lists its web area under nobody), its
+/// parent chain follows, the element itself marked `~` like in `RecordedWindowTests`.
+func dumpWindows(_ app: AXUIElement, max: Int) {
+    let focusedWindow = value(app, kAXFocusedWindowAttribute).map { $0 as! AXUIElement }
+    let focus = value(app, kAXFocusedUIElementAttribute).map { $0 as! AXUIElement }
+    var windows = (value(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+    if let focusedWindow, let i = windows.firstIndex(where: { CFEqual($0, focusedWindow) }) { windows.insert(windows.remove(at: i), at: 0) }
+    for w in windows {
+        print("--- window\(focusedWindow.map { CFEqual($0, w) } == true ? " (focused)" : "")")
+        dump(w, depth: 0, max: max, appFocus: focus, intoWebAreas: false)
+    }
+    guard let focus else { print("--- app focus: none"); return }
+    var chain: [AXUIElement] = []
+    var e: AXUIElement? = focus
+    while let x = e, chain.count < 200 { chain.append(x); e = value(x, kAXParentAttribute).map { $0 as! AXUIElement } }
+    print("--- app focus, then its parents")
+    for (i, x) in chain.enumerated() { dump(x, depth: i, max: i, prefix: i == 0 ? "~" : "") }
 }
 
 guard AXIsProcessTrusted() else {
@@ -127,7 +153,7 @@ guard AXIsProcessTrusted() else {
 }
 let args = CommandLine.arguments
 guard args.count > 2 else {
-    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | close-front | close-marked TEXT | new-tab | dump [DEPTH]\n".utf8))
+    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | close-front | close-marked TEXT | new-tab | dump [DEPTH] | windows [DEPTH]\n".utf8))
     exit(64)
 }
 guard let browser = NSRunningApplication.runningApplications(withBundleIdentifier: args[1]).first else { exit(1) }
@@ -184,7 +210,9 @@ case "new-tab":
 case "dump":
     guard let w = value(app, kAXFocusedWindowAttribute) else { print("no focused window"); exit(1) }
     dump(w as! AXUIElement, depth: 0, max: args.count > 3 ? Int(args[3]) ?? 12 : 12)
+case "windows":
+    dumpWindows(app, max: args.count > 3 ? Int(args[3]) ?? 40 : 40)
 default:
-    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | close-front | close-marked TEXT | new-tab | dump [DEPTH]\n".utf8))
+    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | close-front | close-marked TEXT | new-tab | dump [DEPTH] | windows [DEPTH]\n".utf8))
     exit(64)
 }
