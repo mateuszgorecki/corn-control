@@ -8,7 +8,8 @@ public struct WindowSnapshot: Hashable, Sendable {
         case absent
         /// A web area that doesn't expose `AXURL`.
         case withoutURL
-        /// The search stopped before it covered the window, so a web area may be there.
+        /// The search stopped before it covered the window, or found a content host that exposes
+        /// nothing, so a page may be there.
         case unsearched
         case url(String)
     }
