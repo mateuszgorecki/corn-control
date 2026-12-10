@@ -141,6 +141,12 @@ func status(_ client: DaemonClient) throws {
         }
     }
     if let u = report.uninstall, u != .available { print(u.summary) }
+    if let d = report.daemonVersion {
+        print("version: corn-controld \(d.summary)" + (report.agentVersion.map { " · agent \($0.summary)" } ?? ""))
+    }
+    if let why = report.updateWait { print("a new corn-controld is on disk, staying for now: \(why)") }
+    // The app's line while the daemon or the agent runs an older build than this cornctl (the one in the bundle).
+    if let skew = UpdateSkew(app: ComponentVersion.current, status: report) { print(skew.line(since: Date(), now: Date())) }
 }
 
 /// Asks the daemon to uninstall (or, with `--cancel`, to stop or undo it) and says where it stands.

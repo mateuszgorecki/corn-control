@@ -29,6 +29,11 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     var commandLink: CommandLinkKeeper?
     /// The only time the daemon decides with.
     let time: TrustedTime
+    /// Watches the executable for an update (when the daemon watches it at all); the app's request reads it now.
+    var update: BinaryWatcher?
+    /// The version the agent sent with its last usage report.
+    private var agentVersion: ComponentVersion?
+    private let version = ComponentVersion.current
 
     /// `presets` adds the built-in filters to a store that has no filters (the production daemon); a refused
     /// import is logged and the daemon runs without them.
@@ -130,12 +135,23 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     private func apply(_ request: DaemonRequest) -> DaemonReply {
         refreshClock()
         if case .migrateFromScript = request { return migrateFromScript() }
+        if case .checkForUpdate = request {
+            // Only a reading of the file, after this reply: the exit still needs its two readings and the handoff.
+            guard let update else { return .done("not watching my executable (dev mode)") }
+            say("asked to check my executable for an update")
+            update.checkNow()
+            return .done("checking my executable for an update")
+        }
         var rng = SystemRandomNumberGenerator()
         let (answer, changed) = controller.handle(request, at: now(), rng: &rng) { state in
             do { try store.save(state) } catch {
                 log.error("save failed: \(String(describing: error), privacy: .public)")
                 throw error
             }
+        }
+        if case let .reportUsage(r) = request, case .snapshot = answer, let agent = r.agent {
+            if agent != agentVersion { say("the agent runs \(agent.summary)") }
+            agentVersion = agent
         }
         if case .reportUsage = request {
             if reportsMissing { say("usage reports from the agent resumed") }
@@ -147,6 +163,9 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
             report.resolver = resolver?.status()
             report.clock = time.tamper
             report.commandLink = commandLink?.state
+            report.daemonVersion = version
+            report.agentVersion = agentVersion
+            report.updateWait = update?.replaced == true ? updateExitPutOff : nil
             if case .waiting(nil) = report.uninstall { report.uninstall = .waiting(until: resolver?.cooldownEnds) }
             return .status(report)
         }
@@ -315,7 +334,8 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
     /// KeepAlive starts the new binary, which reads all of it. Nothing is torn down: pf, the resolver's
     /// settings and the file flags stay as they are, so blocking has no gap. A save that fails keeps this
     /// daemon running; the next check tries again. Call on `queue`.
-    func exitForUpdate() {
+    /// `noticed` is how long ago the new executable was first noticed.
+    func exitForUpdate(noticed: TimeInterval) {
         dispatchPrecondition(condition: .onQueue(queue))
         refreshClock()
         // The exit's time is read after the drain, which can take long (a guard pass downloading the resolver):
@@ -328,7 +348,8 @@ final class DaemonService: NSObject, CornDaemonXPC, NSXPCListenerDelegate, @unch
         ])
         switch outcome {
         case .exit:
-            say("a new corn-controld is on disk: exiting so launchd starts it (blocking stays in force)")
+            say("a new corn-controld is on disk: exiting so launchd starts it (blocking stays in force; "
+                + "\(String(format: "%.1f", noticed)) s after it was noticed)")
             exit(0)
         case let .stay(why):
             if why != updateExitPutOff { say("a new corn-controld is on disk, staying for now: \(why)") }
