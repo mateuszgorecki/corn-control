@@ -2,12 +2,14 @@
 # UI test of CornControl.app against a dev daemon (XCUITest, needs a GUI session with Xcode's automation
 # mode allowed): creates, edits and unlocks blocks, switches filters and adds an allowlist entry in the
 # app, and checks the result with cornctl. The daemon starts with three synthetic filters whose lists
-# come from a local fixture server (127.0.0.1, no internet).
+# come from a local fixture server (127.0.0.1, no internet), and one real stop: the "Apps" block is
+# switched on, Calculator launched and closed by the daemon's process backstop, then the block is
+# switched off again; the Statistics view shows that stop.
 # The sandboxed test runner can't reach the daemon, so this script writes `cornctl status`, `list` and
 # `filters` into a feed file every second and the test reads it.
 # Takes about 2.5 min (a 1-minute delay unlock). Leaves screenshots of the list, the editor (top, bottom,
 # a refused save), the unlock sheets (delay, text, a long hidden challenge), the menu, the app menu, the filters, the
-# filter editor and a filter's unlock sheet in OUT (default: a temp dir, printed at the end), next to the
+# filter editor, a filter's unlock sheet and the statistics in OUT (default: a temp dir, printed at the end), next to the
 # xcresult.
 #
 #   UITests/ui-test.sh [OUT]
@@ -22,12 +24,14 @@ store="$work/store"
 pid=""
 feeder=""
 server=""
+calculator=""
 
 cleanup() {
   if [[ -n "$feeder" ]]; then kill "$feeder" 2>/dev/null || true; wait "$feeder" 2>/dev/null || true; fi
   if [[ -n "$server" ]]; then kill -TERM "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; fi
   if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   pkill -f "$products/CornControl.app/Contents/MacOS/CornControl" 2>/dev/null || true
+  if [[ -n "$calculator" ]]; then pkill -x Calculator 2>/dev/null || true; fi
   if [[ "$out" != "$work/"* ]]; then rm -rf "$work"; fi
 }
 trap cleanup EXIT
@@ -62,7 +66,14 @@ done
 cat >"$work/filters.json" <<EOF
 {
   "version": 1,
-  "blocks": [],
+  "blocks": [
+    {
+      "id": "0E6C1D8A-0000-4000-8000-0000000000A1", "name": "Apps", "enabled": false, "mode": "continuous",
+      "web": [], "exceptions": [],
+      "apps": [{ "bundle": { "id": "com.apple.calculator", "path": "/System/Applications/Calculator.app" } }],
+      "segments": [], "continuousBreak": { "none": {} }, "lock": { "none": {} }
+    }
+  ],
   "filters": [
     {
       "id": "C0C00000-0000-4000-8000-000000000004", "name": "Protection", "enabled": true,
@@ -89,6 +100,25 @@ for _ in $(seq 50); do "$cornctl" --dev "$store" status >/dev/null 2>&1 && break
 "$cornctl" --dev "$store" status >/dev/null || fail "dev daemon did not answer"
 "$cornctl" --dev "$store" import --from "$work/filters.json" || fail "the fixture filters were not imported"
 
+# One real stop for the statistics: the daemon's backstop closes Calculator while "Apps" is on. Another
+# dev daemon (a second UI test, whose Focus block holds Calculator) could close it first.
+pgrep -x Calculator >/dev/null && fail "Calculator is running; quit it first (the statistics need a fresh launch)"
+# shellcheck disable=SC2009  # pgrep can't drop the processes of our own store by their arguments
+others="$(ps -axo pid=,command= | grep "[c]orn-controld --dev" | grep -vF "$store" | awk '{print $1}' | xargs || true)"
+[[ -z "$others" ]] || fail "another dev corn-controld runs (pid $others); its backstop could close Calculator first"
+"$cornctl" --dev "$store" enable Apps >/dev/null || fail "the Apps block was not switched on"
+calculator=1
+open -a Calculator
+closed=""
+for _ in $(seq 100); do
+  if "$cornctl" --dev "$store" stats --days 1 | grep -q "^Apps: 1 stop (0 sites, 1 app)"; then closed=1; break; fi
+  sleep 0.1
+done
+[[ -n "$closed" ]] || fail "the daemon counted no stop of Calculator: $("$cornctl" --dev "$store" stats --days 1)"
+"$cornctl" --dev "$store" disable Apps >/dev/null || fail "the Apps block was not switched off"
+for _ in $(seq 50); do pgrep -x Calculator >/dev/null || break; sleep 0.1; done
+pgrep -x Calculator >/dev/null && fail "Calculator still runs"
+
 feed="$work/cornctl.txt"
 while :; do
   { "$cornctl" --dev "$store" status; "$cornctl" --dev "$store" list; "$cornctl" --dev "$store" filters; } >"$feed.tmp" 2>&1 || true
@@ -107,7 +137,7 @@ TEST_RUNNER_CORN_DEV_DIR="$store" TEST_RUNNER_CORNCTL_FEED="$feed" \
 # Screenshots: the test's named attachments, out of the result bundle.
 xcrun xcresulttool export attachments --path "$out/ui-test.xcresult" --output-path "$work/attachments" >/dev/null
 for name in list editor editor-schedule-lock editor-refused unlock-delay unlock-text unlock-long unlock-hidden menu \
-  app-menu filters filter-editor filter-unlock; do
+  app-menu filters filter-editor filter-unlock statistics; do
   file="$(jq -r --arg n "$name" '.[].attachments[] | select(.suggestedHumanReadableName | startswith($n + "_")) | .exportedFileName' \
     "$work/attachments/manifest.json" | head -1)"
   [[ -n "$file" ]] || fail "screenshot $name missing"
@@ -120,5 +150,7 @@ out_filters="$("$cornctl" --dev "$store" filters)"; echo "$out_filters"
 grep -q "Ads & trackers: off" <<<"$out_filters" || fail "Ads & trackers should be off"
 grep -q "allowlist: partner.example" <<<"$out_filters" || fail "Ads & trackers should allow partner.example"
 grep -q "Custom: on" <<<"$out_filters" || fail "Custom should still be on"
+out_stats="$("$cornctl" --dev "$store" stats)"; echo "$out_stats"
+grep -q "^Apps: 1 stop (0 sites, 1 app)" <<<"$out_stats" || fail "Apps should keep its one stop"
 ls "$out"/*.png
 echo "ui-test: ok (screenshots in $out)"

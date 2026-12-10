@@ -66,8 +66,9 @@ Later: lock the screen, log out or shut down for a set time or on a schedule, op
 ## Statistics and notifications
 
 - Notifications (MVP): block start and end, a warning N minutes ahead (default 5), a warning when N minutes of allowance are left, allowance used up; each posted once, also across agent restarts.
-- Block statistics: the daemon counts every stopped attempt per block (a blocked page left or its tab closed, an app closed, by the agent or the daemon's backstop; repeated hits of the same tab (or app) within 10 s of the attempt are one attempt, and a stop sent again is counted once) and the minutes of allowance used. Kept in `stats.json` next to the state as daily aggregates (sites vs apps, per hour, per domain or app) plus the last 500 stops, for 90 days; only domains, never full URLs. A failing stats write never changes blocking. `cornctl stats [--days N] [--json]` prints them.
-- Later: a Statistics view in the app with charts; time per site and app.
+- Block statistics: the daemon counts every stopped attempt per block (a blocked page left or its tab closed, an app closed, by the agent or the daemon's backstop; repeated hits of the same tab (or app) within 10 s of the attempt are one attempt, and a stop sent again is counted once) and the minutes of allowance used. Kept in `stats.json` next to the state as daily aggregates (sites vs apps, per hour, per domain or app) plus the last 500 stops, for 90 days; only domains, never full URLs. A failing stats write never changes blocking. `cornctl stats [--days N] [--json]` prints them. An uninstall removes `stats.json`.
+- The app's Statistics view shows the same for Today, 7 or 30 days: per block the stops (sites vs apps), the minutes of allowance used and the top sites and apps; stops per day stacked by block, stops by hour of the day, and the recent stops, newest first.
+- Later: time per site and app.
 
 ## Interfaces
 

@@ -163,6 +163,25 @@ import Testing
         #expect(c.state.configuration.blocks.count == 1)
     }
 
+    @Test func finishingDropsTheStatisticsButAFailedSaveKeepsThem() {
+        struct Full: Error {}
+        let open = Block(name: "Open")
+        var c = DaemonController(state: DaemonState(configuration: Configuration(blocks: [open])),
+                                 engine: LockEngine(clock: warsaw), lastUsageReport: t0)
+        let counted = c.recordStop(StopEvent(at: t0, block: open.id, kind: .app, target: "com.example.game"))
+        #expect(counted)
+        c.statsSaved()
+        guard case .done = uninstall(&c) else { Issue.record("uninstall"); return }
+        #expect(c.finishUninstall(at: t0) { _ in throw Full() } != nil)
+        #expect(c.stats.recent.count == 1)
+        #expect(c.finishUninstall(at: t0) { _ in } == nil)
+        #expect(c.stats == BlockStats() && !c.statsUnsaved)
+        // The tombstone counts nothing more (the daemon has removed stats.json).
+        let late = c.recordStop(StopEvent(at: t0 + 60, block: open.id, kind: .app, target: "com.example.game"))
+        #expect(!late)
+        #expect(c.stats == BlockStats() && !c.statsUnsaved)
+    }
+
     @Test func theTombstoneStopsReinstallation() throws {
         var c = controller([Block(name: "Open")], filters: Filter.presets)
         guard case .done = uninstall(&c) else { Issue.record("uninstall"); return }

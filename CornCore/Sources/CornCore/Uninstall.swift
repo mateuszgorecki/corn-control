@@ -139,8 +139,9 @@ extension DaemonController {
     }
 
     /// Ends an uninstall whose filters are gone: refused if a locked block became active meanwhile (the
-    /// uninstall is then dropped and the reason returned), else the state becomes the tombstone. Saved
-    /// through `persist`, rolled back if that throws. Returns the reason it didn't finish, `nil` when it did.
+    /// uninstall is then dropped and the reason returned), else the state becomes the tombstone and the
+    /// statistics are dropped (the caller removes `stats.json`). Saved through `persist`, rolled back if that
+    /// throws. Returns the reason it didn't finish, `nil` when it did.
     public mutating func finishUninstall(at now: Date, persist: (DaemonState) throws -> Void) -> String? {
         guard case .requested = state.uninstall else { return "no uninstall is waiting" }
         tick(at: now)
@@ -157,6 +158,7 @@ extension DaemonController {
             state = before
             return "the daemon could not save the change: \(error)"
         }
+        if state.isTombstone { dropStats() }
         return refusal.map { "uninstalling stopped: \($0)" }
     }
 }

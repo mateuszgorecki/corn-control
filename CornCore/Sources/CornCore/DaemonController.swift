@@ -106,7 +106,7 @@ public struct DaemonController: Sendable {
     /// Counts a stop the daemon itself performed (the process backstop); returns whether it was counted.
     @discardableResult
     public mutating func recordStop(_ event: StopEvent) -> Bool {
-        guard stats.record(event, clock: clock) else { return false }
+        guard !state.isTombstone, stats.record(event, clock: clock) else { return false }
         statsUnsaved = true
         return true
     }
@@ -121,6 +121,12 @@ public struct DaemonController: Sendable {
 
     /// The statistics as they are now were written to disk.
     public mutating func statsSaved() { statsUnsaved = false }
+
+    /// Forgets the statistics (an uninstall removes `stats.json`); nothing is left to save.
+    public mutating func dropStats() {
+        stats = BlockStats()
+        statsUnsaved = false
+    }
 
     /// Drops ledger entries past `Metering.retention`; returns whether any were dropped.
     @discardableResult

@@ -185,6 +185,37 @@ import Testing
         #expect(today.blocks[0].hours[18] == 2)
     }
 
+    @Test func theChartsStackBlocksPerDayAndHourInTheReportsOrder() {
+        var s = BlockStats()
+        let twin = UUID()
+        let config = Configuration(blocks: [Block(id: video, name: "Video"), Block(id: games, name: "Games"),
+                                            Block(id: twin, name: "Video")])
+        s.record(site("video.example", at: local(2026, 11, 26, 10, 0)), clock: warsaw)
+        s.record(app("com.example.game", at: t0), clock: warsaw)
+        s.record(site("video.example", at: t0 + 60), clock: warsaw)
+        s.record(site("clips.example", at: t0 + 120), clock: warsaw)
+        s.record(StopEvent(at: t0 + 180, block: twin, kind: .site, target: "video.example"), clock: warsaw)
+        s.addAllowance(300, block: games, at: local(2026, 11, 30, 9, 0), clock: warsaw)  // a day with no stops
+        let r = s.report(days: 7, at: t0 + 600, configuration: config, clock: warsaw)
+        let cal = warsaw.calendar
+
+        // Two blocks named alike keep apart in the legend.
+        #expect(StatsChart.labels(r).map(\.label) == ["Video", "Games", "Video (2)"])
+        let daily = StatsChart.daily(r, calendar: cal)
+        #expect(daily.map(\.label) == ["Video", "Video", "Games", "Video (2)"])
+        #expect(daily.map(\.stops) == [1, 2, 1, 1])
+        #expect(daily.map(\.day) == [local(2026, 11, 26, 0, 0), local(2026, 12, 1, 0, 0), local(2026, 12, 1, 0, 0),
+                                     local(2026, 12, 1, 0, 0)])
+        let hourly = StatsChart.hourly(r)
+        #expect(hourly.map(\.hour) == [10, 18, 18, 18])
+        #expect(hourly.map(\.label) == ["Video", "Video", "Games", "Video (2)"])
+        #expect(hourly.map(\.stops) == [1, 2, 1, 1])
+        #expect(StatsChart.span(r, calendar: cal) == local(2026, 11, 25, 0, 0)...local(2026, 12, 2, 0, 0))
+        #expect(StatsChart.span(s.report(days: 1, at: t0, configuration: config, clock: warsaw), calendar: cal)
+            == local(2026, 12, 1, 0, 0)...local(2026, 12, 2, 0, 0))
+        #expect(StatsChart.day("2026-13", calendar: cal) == nil)
+    }
+
     @Test func theTextNamesCountsTopSitesAndRecentStops() {
         var s = BlockStats()
         let config = Configuration(blocks: [Block(id: video, name: "Video", web: ["video.example"])])
@@ -369,5 +400,8 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("state.json").path))
         let text = try String(contentsOf: dir.appendingPathComponent("stats.json"), encoding: .utf8)
         #expect(!text.contains("http"))
+        try store.removeStats()
+        #expect(try store.loadStats() == BlockStats())
+        try store.removeStats()  // none left: nothing to do
     }
 }
