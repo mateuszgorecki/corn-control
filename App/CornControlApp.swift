@@ -74,6 +74,7 @@ struct MainView: View {
     @State private var section = Section.blocks
     @State private var uninstalling = false
     @State private var editingNotBrowsers = false
+    @State private var showingPermissions = false
 
     enum Section: String, CaseIterable {
         case blocks = "Blocks"
@@ -92,6 +93,13 @@ struct MainView: View {
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityIdentifier("uninstall.banner")
+            }
+            if let line = model.updateLine {
+                Label(line, systemImage: "arrow.triangle.2.circlepath")
+                    .foregroundStyle(.secondary)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("update.finishing")
             }
             if let why = model.unreachable {
                 Label("corn-controld isn't running or can't be reached: \(why)", systemImage: "exclamationmark.triangle")
@@ -116,6 +124,11 @@ struct MainView: View {
                 .accessibilityIdentifier("main.section")
             }
             ToolbarItem(placement: .primaryAction) {
+                Button("Permissions…") { showingPermissions = true }
+                    .help("Automation for each running browser")
+                    .accessibilityIdentifier("main.permissions")
+            }
+            ToolbarItem(placement: .primaryAction) {
                 Button("Not Browsers…") { editingNotBrowsers = true }
                     .help("Apps that are never treated as browsers")
                     .accessibilityIdentifier("main.notBrowsers")
@@ -128,6 +141,7 @@ struct MainView: View {
         }
         .sheet(isPresented: $uninstalling) { UninstallSheet(model: model, services: services) }
         .sheet(isPresented: $editingNotBrowsers) { NotBrowsersSheet(model: model) }
+        .sheet(isPresented: $showingPermissions) { PermissionsSheet(model: model, dev: !services.managed) }
     }
 }
 
@@ -165,12 +179,13 @@ struct MenuBarContent: View {
         } else {
             Text("Active now:")
             ForEach(model.activeBlocks, id: \.id) { b in
-                Text("\(b.name): \(BlockRow.activityText(b, now: model.now, separator: " · "))")
+                Text("\(b.name): \(BlockRow.activityText(b, now: model.now, updating: model.skew != nil, separator: " · "))")
             }
             if model.status?.usageReportsMissing == true && model.activeBlocks.contains(where: { $0.activity == .allowanceUsedUp }) {
                 Text("The agent isn't reporting use: allowances count as used up")
             }
         }
+        if let line = model.updateLine { Text(line) }
         ForEach(model.status?.silenceLines ?? [], id: \.self) { line in
             Text(line.prefix(1).uppercased() + line.dropFirst())
         }

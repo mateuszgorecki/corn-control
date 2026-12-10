@@ -77,6 +77,12 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: CornControl
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+    # macOS attributes the agent's Apple Events to this app (launchd starts the agent for it through
+    # SMAppService): without the entitlement and the usage string here they are refused with no prompt.
+    entitlements:
+      path: App/CornControl.entitlements
+      properties:
+        com.apple.security.automation.apple-events: true
     # Sparkle's settings, merged into the generated Info.plist (xcodegen writes App/Info.plist; not committed).
     # Checks once a day; installing always waits for the user.
     info:
@@ -90,6 +96,7 @@ targets:
         SUScheduledCheckInterval: 86400
         SUAutomaticallyUpdate: false
         SUAllowsAutomaticUpdates: false
+        NSAppleEventsUsageDescription: "CornControl reads the address of the current browser tab to enforce your blocks, and replaces it with a block page when it matches."
 
   CornControlAgent:
     type: application

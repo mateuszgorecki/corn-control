@@ -54,37 +54,110 @@ public struct BinaryWatch: Sendable {
     }
 }
 
-/// Reads this process's executable every `BinaryWatch.interval` seconds on `queue` and calls `onReplaced`
-/// once an update has replaced it (and again at every later check while the process keeps running, so a
-/// caller that can't exit yet retries).
+/// Watches this process's executable and calls `onReplaced` once an update has replaced it (and again at every
+/// later check while the process keeps running, so a caller that can't exit yet retries). A file-system event on
+/// the executable's folder, or on the path to it (a whole bundle moved), reads the file at once, and a
+/// different file is read again `settle` seconds later; a poll every `BinaryWatch.interval` seconds stays as
+/// the fallback. Events only ever start a check: the exit still needs two equal readings of a different file,
+/// and a watcher that can't get events polls as before.
 public final class BinaryWatcher: @unchecked Sendable {
+    /// How long after a reading of a different file the second one is taken (the replacement settles).
+    public static let settle: TimeInterval = 1
+
     private let queue: DispatchQueue
     private let path: String?
     private var watch: BinaryWatch
-    private let onReplaced: @Sendable () -> Void
+    private let onReplaced: @Sendable (TimeInterval) -> Void
     private var timer: DispatchSourceTimer?
+    private var stream: FSEventStreamRef?
+    /// When (monotonic, ns) a different file was first read; `nil` while the running one is on disk.
+    private var noticed: UInt64?
+    private var followUp = false
 
-    /// `path` is the executable to watch, by default this process's own (read now, at the start).
+    /// `path` is the executable to watch, by default this process's own (read now, at the start). `onReplaced`
+    /// runs on `queue` with the seconds since the replacement was first noticed.
     public init(queue: DispatchQueue, path: String? = Bundle.main.executablePath,
-                onReplaced: @escaping @Sendable () -> Void) {
+                onReplaced: @escaping @Sendable (TimeInterval) -> Void) {
         self.queue = queue
         self.path = path
         self.onReplaced = onReplaced
         watch = BinaryWatch(running: path.flatMap(ExecutableStamp.read))
     }
 
+    deinit {
+        timer?.cancel()
+        if let stream {
+            FSEventStreamStop(stream)
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+        }
+    }
+
     /// Whether the file this process started from could be read; without it nothing is ever watched.
     public var watching: Bool { watch.running != nil }
 
+    /// Whether file-system events reach the watcher (otherwise it only polls).
+    public var hasEvents: Bool { stream != nil }
+
+    /// Whether a different file is on disk (read at the last check). Call on `queue`.
+    public var replaced: Bool { watch.replacement != nil }
+
+    /// Starts the poll and the file-system events. Call once.
     public func start() {
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + BinaryWatch.interval, repeating: BinaryWatch.interval, leeway: .seconds(1))
-        t.setEventHandler { [weak self] in
-            guard let self else { return }
-            if self.watch.check(self.path.flatMap(ExecutableStamp.read)) { self.onReplaced() }
-        }
+        t.setEventHandler { [weak self] in self?.check() }
         t.resume()
         timer = t
+        startEvents()
+    }
+
+    /// Reads the executable now (a file event, the app's request), on `queue`.
+    public func checkNow() { queue.async { [weak self] in self?.check() } }
+
+    private func check() {
+        let replace = watch.check(path.flatMap(ExecutableStamp.read))
+        guard watch.replacement != nil else {
+            noticed = nil
+            return
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if noticed == nil { noticed = now }
+        if replace {
+            onReplaced(Double(now - (noticed ?? now)) / 1e9)
+        } else if !followUp {
+            // The second reading, once the replacement had time to settle.
+            followUp = true
+            queue.asyncAfter(deadline: .now() + Self.settle) { [weak self] in
+                guard let self else { return }
+                followUp = false
+                check()
+            }
+        }
+    }
+
+    /// Events on the executable's folder (symlinks resolved, as FSEvents reports real paths) and on the path to it.
+    private func startEvents() {
+        guard let path, let real = realpath((path as NSString).deletingLastPathComponent, nil) else { return }
+        let folder = String(cString: real)
+        free(real)
+        var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil,
+                                           release: nil, copyDescription: nil)
+        let callback: FSEventStreamCallback = { _, info, _, _, _, _ in
+            guard let info else { return }
+            Unmanaged<BinaryWatcher>.fromOpaque(info).takeUnretainedValue().checkNow()
+        }
+        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagWatchRoot | kFSEventStreamCreateFlagFileEvents
+            | kFSEventStreamCreateFlagNoDefer)
+        guard let stream = FSEventStreamCreate(nil, callback, &context, [folder] as CFArray,
+                                               FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.2, flags) else { return }
+        FSEventStreamSetDispatchQueue(stream, queue)
+        guard FSEventStreamStart(stream) else {
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+            return
+        }
+        self.stream = stream
     }
 }
 

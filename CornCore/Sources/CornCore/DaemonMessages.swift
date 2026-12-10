@@ -43,6 +43,10 @@ public enum DaemonRequest: Codable, Hashable, Sendable {
     case removeNotBrowser(String)
     /// The statistics of the last `days` days (1 is today alone); a daemon that keeps none answers `failed`.
     case stats(days: Int)
+    /// Asks the daemon to read its executable now, as an update's file event would (the app sends it when the
+    /// daemon is older than itself). It exits only through its usual update check; a daemon from before this
+    /// request answers `failed`.
+    case checkForUpdate
 }
 
 /// The daemon's answer.
@@ -81,11 +85,18 @@ public struct StatusReport: Codable, Hashable, Sendable {
     /// What is at `/usr/local/bin/cornctl`, as the daemon (which can read its link record) sees it; `nil` from a
     /// daemon that keeps no link (dev mode, outside an app bundle) or doesn't say.
     public var commandLink: CommandLink.State?
+    /// The daemon's version; `nil` from a daemon that doesn't say.
+    public var daemonVersion: ComponentVersion?
+    /// The version the agent sent with its last usage report; `nil` while none did.
+    public var agentVersion: ComponentVersion?
+    /// Why the daemon stays though a new executable is on disk; `nil` when it isn't waiting for that.
+    public var updateWait: String?
 
     public init(at: Date, blocks: [BlockStatus], usageReportsMissing: Bool = false, filters: [FilterStatus] = [],
                 resolver: ResolverStatus? = nil, clock: ClockTamper? = nil, agentSilentSince: Date? = nil,
                 browsersClosed: Bool = false, outages: [DaemonOutage] = [], uninstall: UninstallStatus? = nil,
-                commandLink: CommandLink.State? = nil) {
+                commandLink: CommandLink.State? = nil, daemonVersion: ComponentVersion? = nil,
+                agentVersion: ComponentVersion? = nil, updateWait: String? = nil) {
         self.at = at
         self.blocks = blocks
         self.usageReportsMissing = usageReportsMissing
@@ -97,11 +108,14 @@ public struct StatusReport: Codable, Hashable, Sendable {
         self.outages = outages
         self.uninstall = uninstall
         self.commandLink = commandLink
+        self.daemonVersion = daemonVersion
+        self.agentVersion = agentVersion
+        self.updateWait = updateWait
     }
 
     enum CodingKeys: String, CodingKey {
         case at, blocks, usageReportsMissing, filters, resolver, clock, agentSilentSince, browsersClosed, outages, uninstall,
-             commandLink
+             commandLink, daemonVersion, agentVersion, updateWait
     }
 
     /// A daemon that doesn't report the agent's silence or outages sends none.
@@ -118,6 +132,9 @@ public struct StatusReport: Codable, Hashable, Sendable {
         outages = try c.decodeIfPresent([DaemonOutage].self, forKey: .outages) ?? []
         uninstall = try c.decodeIfPresent(UninstallStatus.self, forKey: .uninstall)
         commandLink = try c.decodeIfPresent(CommandLink.State.self, forKey: .commandLink)
+        daemonVersion = try c.decodeIfPresent(ComponentVersion.self, forKey: .daemonVersion)
+        agentVersion = try c.decodeIfPresent(ComponentVersion.self, forKey: .agentVersion)
+        updateWait = try c.decodeIfPresent(String.self, forKey: .updateWait)
     }
 
     /// The lines about the agent's silence and the daemon's outages, for `cornctl status` and the app.

@@ -78,7 +78,7 @@ struct BlockRow: View {
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 2) {
-                Text(status.map { Self.activityText($0, now: model.now) } ?? "")
+                Text(status.map { Self.activityText($0, now: model.now, updating: model.skew != nil) } ?? "")
                     .multilineTextAlignment(.trailing)
                     .accessibilityIdentifier("block.activity.\(block.name)")
                 Text(status.map { Self.lockText($0.lock, now: model.now) } ?? "")
@@ -105,9 +105,12 @@ struct BlockRow: View {
         return parts.joined(separator: " · ")
     }
 
-    /// What the block does now and what happens next, one line each.
-    static func activityText(_ s: BlockStatus, now: Date, separator: String = "\n") -> String {
-        StatusText.activity(s, now: now, calendar: .current).joined(separator: separator)
+    /// What the block does now and what happens next, one line each. While an update is `updating` the daemon,
+    /// a status without the next change (a daemon from before it) says so instead.
+    static func activityText(_ s: BlockStatus, now: Date, updating: Bool = false, separator: String = "\n") -> String {
+        var lines = StatusText.activity(s, now: now, calendar: .current)
+        if updating, s.next == nil, s.activity != .disabled { lines.append("next change: finishing the update…") }
+        return lines.joined(separator: separator)
     }
 
     static func lockText(_ l: BlockStatus.LockStatus, now: Date) -> String {

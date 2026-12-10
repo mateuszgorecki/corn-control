@@ -311,7 +311,7 @@ sleep 5
 cp "$daemon" "$bin.new"
 mv -f "$bin.new" "$bin"
 swapped=$SECONDS
-echo "   replaced $bin; waiting for the daemon to notice (two checks 15 s apart)…"
+echo "   replaced $bin; waiting for the daemon to notice (a file event, or the 15 s poll)…"
 gone=""
 new=""
 for _ in $(seq 450); do

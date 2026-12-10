@@ -25,6 +25,16 @@ final class DaemonModel {
     var filterMessage: Message?
     /// Called after each refresh while the daemon says it is uninstalled (the app unregisters the services).
     var onUninstalled: (@MainActor () -> Void)?
+    /// This app's version, which the daemon's and the agent's are compared with.
+    let appVersion = ComponentVersion.current
+    /// The daemon or the agent still runs an older build than this app (an update they haven't switched to).
+    private(set) var skew: UpdateSkew?
+    /// When the app first saw the current skew (this Mac's clock, like the 2-minute patience it measures).
+    private var skewSince: Date?
+    /// The one calm line about the update in progress, `nil` while nothing is behind; refreshed at every poll.
+    private(set) var updateLine: String?
+    /// Whether the daemon was asked to check its executable (once per launch).
+    private var nudged = false
 
     struct Message: Equatable {
         var text: String
@@ -79,9 +89,29 @@ final class DaemonModel {
         if case let .status(report) = await send(.status, quiet: true) {
             status = report
             anchor = DaemonTimeAnchor(at: report.at, monotonic: DaemonTimeAnchor.monotonicNow())
+            noteSkew(report)
         }
         if case let .snapshot(state) = await send(.snapshot, quiet: true) { configuration = state.configuration }
         if case .done? = status?.uninstall { onUninstalled?() }
+    }
+
+    /// Tracks whether the daemon or the agent is behind this app; the first time the daemon is, asks it to check
+    /// its executable now (only a check: a daemon before that request refuses it, and nothing else follows).
+    private func noteSkew(_ report: StatusReport) {
+        let now = Date()
+        skew = UpdateSkew(app: appVersion, status: report)
+        guard let skew else {
+            skewSince = nil
+            updateLine = nil
+            return
+        }
+        let since = skewSince ?? now
+        skewSince = since
+        updateLine = skew.line(since: since, now: now)
+        if !nudged, skew.lags.contains(where: { $0.part == "daemon" }) {
+            nudged = true
+            Task { await send(.checkForUpdate, quiet: true) }
+        }
     }
 
     /// Sends one request off the main thread. A connection failure comes back as `.failed` and marks the

@@ -74,9 +74,15 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
     } else {
         say("test switch: process backstop off")
     }
-    let update = BinaryWatcher(queue: service.queue) { service.exitForUpdate() }
+    let update = BinaryWatcher(queue: service.queue) { service.exitForUpdate(noticed: $0) }
     if watchBinary {
-        if update.watching { update.start() } else { say("can't read my own executable: updates take effect at the next start") }
+        if update.watching {
+            update.start()
+            service.update = update
+            if !update.hasEvents { say("no file-system events for my executable: checking it every \(Int(BinaryWatch.interval)) s") }
+        } else {
+            say("can't read my own executable: updates take effect at the next start")
+        }
     }
     if cooldown != ResolverCooldown.standard { say("test switch: loosening filter changes wait \(Int(cooldown)) s") }
     say("corn-controld serving \(endpoint.serviceName), store \(store.directory.path)")
