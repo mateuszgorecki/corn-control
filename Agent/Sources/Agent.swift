@@ -25,6 +25,11 @@ final class Agent {
         var front = FrontTabRecord()
         /// The kind of answer tier 1's URL getter last gave, logged when it changes.
         var frontAnswer: String?
+        /// The Automation consent to this process when last checked; `nil` before the check that precedes
+        /// the first tier-1 event.
+        var consent: AutomationConsent?
+        /// The key its Automation prompt counts under (once per agent run).
+        var consentKey: String { bundleID ?? name }
     }
 
     private let feed: PolicyFeed
@@ -59,6 +64,10 @@ final class Agent {
     private var permission: UNAuthorizationStatus?
     private var nextPermissionCheck = Date.distantPast
     private let permissionInterval: TimeInterval = 5
+    /// Which browsers' Automation prompt this run caused (each prompts once).
+    private var automation = AutomationRequests()
+    /// When browsers whose tier 1 failed have their Automation consent checked again (it may be allowed since).
+    private var nextConsentCheck = Date.distantPast
 
     /// Tier 1: front tab about once a second, every tab every `fullScanInterval` seconds.
     /// Tier 2: the focused window every `tier2Interval` seconds (no background tabs), so a blocked page
@@ -143,6 +152,7 @@ final class Agent {
         useNotBrowsers(policy)
         meter(policy, at: now)
         checkPermission(at: now)
+        recheckConsent(at: now)
         postNotices(policy)
         enforceProcesses(policy)
         scanTabs(policy, tier: .appleEvents)
@@ -296,6 +306,12 @@ final class Agent {
             switch tier {
             case .appleEvents:
                 guard let session = b.session else { continue }
+                if b.consent == nil {
+                    // Before the first event: macOS prompts for an event only while nobody asked yet.
+                    browsers[pid]?.scanning = true
+                    session.checkConsent { [weak self] consent in self?.consentChecked(pid: pid, consent) }
+                    continue
+                }
                 let all = now.timeIntervalSince(b.lastFullScan) >= fullScanInterval
                 browsers[pid]?.scanning = true
                 if all { browsers[pid]?.lastFullScan = now }
@@ -307,6 +323,56 @@ final class Agent {
             case .close:
                 continue
             }
+        }
+    }
+
+    /// The consent check before a browser's first tier-1 event: lets that event ask (once per browser), or
+    /// leaves tier 1 for this process when macOS wouldn't prompt.
+    private func consentChecked(pid: pid_t, _ consent: AutomationConsent) {
+        guard var b = browsers[pid] else { return }
+        b.scanning = false
+        b.consent = consent
+        let before = b.tiers.active(accessibilityTrusted: trusted)
+        switch automation.firstContact(b.consentKey, consent: consent) {
+        case .send:
+            let asking = consent == .notAsked ? ", asking now (the prompt names \(AutomationSettings.entryName))" : ""
+            AgentLog.say("\(b.name) Automation: \(consent.label)\(asking)")
+        case let .skip(why):
+            AgentLog.say("\(b.name) Automation: \(consent.label), tier 1 not tried (\(why); "
+                + "System Settings → Privacy & Security → Automation → \(AutomationSettings.entryName))")
+            b.tiers.record(.denied, for: .appleEvents)
+        }
+        logTier(&b)
+        browsers[pid] = b
+        if b.tiers.active(accessibilityTrusted: trusted) != before { enforceProcesses() }
+    }
+
+    /// Every `permissionInterval` seconds, checks the Automation consent of browsers whose tier 1 failed after
+    /// a consent check; one allowed since gets tier 1 again (as if the browser had just started).
+    private func recheckConsent(at now: Date) {
+        guard now >= nextConsentCheck else { return }
+        nextConsentCheck = now.addingTimeInterval(permissionInterval)
+        for (pid, b) in browsers where !b.scanning && b.consent != nil && b.tiers.appleEvents.state.isUnavailable {
+            guard let session = b.session else { continue }
+            browsers[pid]?.scanning = true
+            session.checkConsent { [weak self] consent in self?.consentRechecked(pid: pid, consent) }
+        }
+    }
+
+    private func consentRechecked(pid: pid_t, _ consent: AutomationConsent) {
+        guard var b = browsers[pid] else { return }
+        b.scanning = false
+        let retry = AutomationRequests.retry(last: b.consent, now: consent)
+        if consent != b.consent { AgentLog.say("\(b.name) Automation: \(consent.label) now") }
+        b.consent = consent
+        if retry {
+            let before = b.tiers.active(accessibilityTrusted: trusted)
+            b.tiers.retryAppleEvents()
+            logTier(&b)
+            browsers[pid] = b
+            if b.tiers.active(accessibilityTrusted: trusted) != before { enforceProcesses() }
+        } else {
+            browsers[pid] = b
         }
     }
 

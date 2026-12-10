@@ -16,7 +16,7 @@ final class BrowserFinder {
         refreshHandlers()
         let path = url.standardizedFileURL.path
         let (v, facts) = catalog.verdict(path: path, bundleID: bundleID, contents: { BrowserClassifier.contents(ofBundle: path) },
-                                         tabs: { Self.tabDictionary(of: url) })
+                                         tabs: { ScriptingDictionary.tabDictionary(ofApp: url) })
         if let facts, v.isBrowser {
             let engine = BrowserClassifier.engine(contents: facts.contents).map { ", engine \($0.rawValue)" } ?? ""
             AgentLog.say("browser: \(bundleID ?? path)\(engine), tier 1: \(v.tabs?.access.rawValue ?? "none")")
@@ -51,16 +51,5 @@ final class BrowserFinder {
                                           http: paths(ws.urlsForApplications(toOpen: URL(string: "http://example.com/")!)),
                                           html: paths(ws.urlsForApplications(toOpen: UTType.html)))
         catalog.update(handlers: new) { Bundle(path: $0)?.bundleIdentifier }
-    }
-
-    /// Tier-1 capability from the dictionary named by `OSAScriptingDefinition` in the app's Info.plist.
-    static func tabDictionary(of app: URL) -> TabDictionary? {
-        guard let bundle = Bundle(url: app),
-              let name = bundle.object(forInfoDictionaryKey: "OSAScriptingDefinition") as? String,
-              let sdef = bundle.url(forResource: (name as NSString).deletingPathExtension,
-                                    withExtension: (name as NSString).pathExtension.isEmpty ? "sdef" : (name as NSString).pathExtension),
-              let data = try? Data(contentsOf: sdef)
-        else { return nil }
-        return ScriptingDictionary.tabDictionary(sdef: data)
     }
 }

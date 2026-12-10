@@ -31,7 +31,7 @@ struct Machine {
 
 @Suite struct TrustedClockTests {
     let t0 = local(2026, 12, 1, 16, 0)  // Tuesday
-    let engine = LockEngine(clock: warsaw, unlockedDuration: 15 * 60)
+    let engine = LockEngine(clock: warsaw)
 
     /// The largest amount trusted time may run ahead of real time after `elapsed` seconds.
     func slack(_ elapsed: TimeInterval) -> TimeInterval { TrustedClock.slewRate * elapsed + 0.001 }
@@ -141,26 +141,6 @@ struct Machine {
         #expect(clock.trusted >= t0.addingTimeInterval(30 * 60))
         m.pass(0.3)
         #expect(!refused(&clock, m, &c))
-    }
-
-    /// A clock just under the threshold behind slows trusted time, but the unlock window still ends when
-    /// its observed time runs out.
-    @Test func anUnlockWindowEndsAtTheEarlierDeadline() {
-        var m = Machine(t0)
-        var clock = TrustedClock(m.reading)
-        var c = delayed()
-        _ = c.handle(.unlock(block: "Social", text: nil), at: now(&clock, m, &c))
-        m.pass(30 * 60)
-        c.tick(at: now(&clock, m, &c))
-        #expect(!refused(&clock, m, &c))  // unlocked for 15 minutes from here
-        m.skew = -59
-        for _ in 0..<14 {
-            m.pass(60)
-            _ = now(&clock, m, &c)
-        }
-        m.pass(60.1)  // 0.1 s after the real end; slewed trusted time is still before it
-        #expect(refused(&clock, m, &c))
-        #expect(clock.trusted < t0.addingTimeInterval(45 * 60))
     }
 
     @Test func forwardJumpDuringTheResolverCooldownDoesNotEndIt() {

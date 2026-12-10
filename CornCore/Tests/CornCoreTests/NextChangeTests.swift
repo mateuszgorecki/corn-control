@@ -222,6 +222,7 @@ import Testing
         #expect(StatusText.lock(.waiting(until: local(2026, 12, 1, 15, 2)), now: now, calendar: cal) == "unlocks at 15:02 (in 12 min)")
         #expect(StatusText.lock(.unlocked(until: local(2026, 12, 1, 15, 5)), now: now, calendar: cal) == "unlocked until 15:05 (15 min left)")
         #expect(StatusText.lock(.unlocked(until: nil), now: now, calendar: cal) == "unlockable now (lock window)")
+        #expect(StatusText.lock(.unlocked(until: nil, untilLockedAgain: true), now: now, calendar: cal) == "unlocked · lock again any time")
         #expect(StatusText.lock(.locked, now: now, calendar: cal) == "locked")
     }
 

@@ -13,6 +13,12 @@ extension BlockStatus.LockStatus {
         case .locked, .waiting, .challenge, .permanent: true
         }
     }
+
+    /// Whether the app offers `Lock again`: unlocked with no end.
+    public var canLockAgain: Bool {
+        if case .unlocked(_, true?) = self { return true }
+        return false
+    }
 }
 
 /// The editor of a locked block: it offers only edits that keep the block at least as strict as the

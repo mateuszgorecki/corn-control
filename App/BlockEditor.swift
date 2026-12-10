@@ -37,6 +37,18 @@ struct BlockEditor: View {
                 .padding(12)
                 .background(.yellow.opacity(0.15))
                 Divider()
+            } else if !isNew, model.status(of: draft.id)?.lock.canLockAgain == true {
+                HStack {
+                    Image(systemName: "lock.open")
+                    Text("Unlocked — you can loosen this block until you lock it again.").accessibilityIdentifier("editor.unlocked")
+                    Spacer()
+                    Button("Lock again") { Task { await lockAgain() } }
+                        .disabled(busy)
+                        .accessibilityIdentifier("editor.lockAgain")
+                }
+                .padding(12)
+                .background(.green.opacity(0.12))
+                Divider()
             }
             Form {
                 Section {
@@ -131,6 +143,15 @@ struct BlockEditor: View {
         } else {
             dismiss()
         }
+    }
+
+    /// Ends the unlock; the editor turns stricter-only once the daemon reports the block locked.
+    private func lockAgain() async {
+        busy = true
+        defer { busy = false }
+        let reply = await model.lockAgain(.block(draft.id))
+        daemonError = reply.problem
+        refused = false
     }
 
     private func delete() async {

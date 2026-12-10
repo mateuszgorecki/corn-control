@@ -8,7 +8,7 @@ import Testing
     func controller(_ blocks: [Block]) -> DaemonController {
         DaemonController(
             state: DaemonState(configuration: Configuration(blocks: blocks)),
-            engine: LockEngine(clock: warsaw, unlockedDuration: 15 * 60),
+            engine: LockEngine(clock: warsaw),
             lastUsageReport: t0
         )
     }
@@ -29,12 +29,68 @@ import Testing
         let after = t0.addingTimeInterval(30 * 60)
         #expect(c.handle(.removeSite(block: "Social", rule: "reddit.com"), at: after) == .done("removed reddit.com from Social"))
         #expect(c.state.configuration.blocks[0].web == ["x.com"])
-        // The unlock expires and the block is locked again.
-        c.tick(at: after.addingTimeInterval(15 * 60))
+        // The unlock has no end: a day later the block is still unlocked, until it is locked again.
+        let day = after.addingTimeInterval(24 * 3600)
+        c.tick(at: day)
+        #expect(c.status(at: day).blocks[0].lock == .unlocked(until: nil, untilLockedAgain: true))
+        #expect(c.handle(.lock(block: "social"), at: day) == .done("Social locked again"))
         #expect(c.state.locks.isEmpty)
-        guard case .refused = c.handle(.setEnabled(block: "Social", enabled: false), at: after.addingTimeInterval(15 * 60)) else {
+        #expect(c.status(at: day).blocks[0].lock == .locked)
+        guard case .refused = c.handle(.setEnabled(block: "Social", enabled: false), at: day) else {
             Issue.record("disable relocked block"); return
         }
+    }
+
+    @Test func lockAgainAnswersForEveryState() {
+        let window = LockWindow(kind: .unlockableOnlyDuring, startMinute: 17 * 60, endMinute: 19 * 60)
+        var c = DaemonController(
+            state: DaemonState(configuration: Configuration(
+                blocks: [Block(name: "Social", lock: .delay(minutes: 30)), Block(name: "Free"),
+                         Block(name: "Window", lockWindow: window)],
+                filters: [Filter.protection, Filter(name: "Adult", extraDomains: ["x.example"], lock: .delay(minutes: 1))])),
+            engine: LockEngine(clock: warsaw), lastUsageReport: t0)
+        #expect(c.handle(.lock(block: "Social"), at: t0) == .done("Social is already locked"))
+        _ = c.handle(.unlock(block: "Social", text: nil), at: t0)
+        #expect(c.handle(.lock(block: "Social"), at: t0) == .done("unlock of Social cancelled; it stays locked"))
+        #expect(c.state.locks.isEmpty)
+        #expect(c.handle(.lock(block: "Free"), at: t0) == .done("Free has no lock"))
+        #expect(c.handle(.lock(block: "Nope"), at: t0) == .failed("no block named Nope"))
+        // A lock window alone allows changes now: nothing to lock again until it is unlocked.
+        #expect(c.status(at: t0).blocks[2].lock == .unlocked(until: nil))
+        #expect(c.handle(.lock(block: "Window"), at: t0) == .done("Window is not unlocked; its lock window allows changes now"))
+        #expect(c.handle(.unlock(block: "Window", text: nil), at: t0) == .done("Window is already unlocked"))
+        let late = t0.addingTimeInterval(3 * 3600)
+        #expect(c.status(at: late).blocks[2].lock == .locked)
+        #expect(c.handle(.lock(block: "Window"), at: late) == .done("Window is already locked"))
+        // Filters lock again the same way; Protection is always locked.
+        _ = c.handle(.unlockFilter(filter: "Adult", text: nil), at: t0)
+        c.tick(at: late)
+        #expect(c.status(at: late).filters[1].lock == .unlocked(until: nil, untilLockedAgain: true))
+        #expect(c.handle(.lockFilter(filter: "Adult"), at: late) == .done("Adult locked again"))
+        #expect(c.status(at: late).filters[1].lock == .locked)
+        #expect(c.handle(.lockFilter(filter: "Protection"), at: late) == .done("Protection is always locked"))
+    }
+
+    /// Lock state saved by an older daemon with a window still running reads as unlocked with no end.
+    @Test func anOldUnlockWindowStaysUnlockedUntilLockedAgain() {
+        var c = controller([Block(name: "Social", lock: .delay(minutes: 30))])
+        let id = c.state.configuration.blocks[0].id
+        c.state.locks[id] = LockState(unlockedUntil: t0.addingTimeInterval(60))
+        c.tick(at: t0)
+        #expect(c.state.locks[id] == LockState(unlocked: true))
+        let later = t0.addingTimeInterval(3600)
+        #expect(c.status(at: later).blocks[0].lock == .unlocked(until: nil, untilLockedAgain: true))
+        #expect(c.handle(.lock(block: "Social"), at: later) == .done("Social locked again"))
+    }
+
+    /// An app that knows only `unlocked(until:)` reads an unlock with no end as one without a time.
+    @Test func anOlderAppDecodesAnUnlockWithNoEnd() throws {
+        enum OldLockStatus: Codable, Equatable { case none, locked, unlocked(until: Date?) }
+        let new = try JSONEncoder().encode(BlockStatus.LockStatus.unlocked(until: nil, untilLockedAgain: true))
+        #expect(try JSONDecoder().decode(OldLockStatus.self, from: new) == .unlocked(until: nil))
+        // And the other way round: an older daemon's window still decodes.
+        let old = try JSONEncoder().encode(OldLockStatus.unlocked(until: t0))
+        #expect(try JSONDecoder().decode(BlockStatus.LockStatus.self, from: old) == .unlocked(until: t0))
     }
 
     @Test func randomTextUnlockThroughRequests() {
@@ -288,7 +344,7 @@ import Testing
     @Test func pendingDelaySurvivesRestart() throws {
         let dir = tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let engine = LockEngine(clock: warsaw, unlockedDuration: 15 * 60)
+        let engine = LockEngine(clock: warsaw)
         let t0 = local(2026, 12, 1, 18, 0)
         var c = DaemonController(state: DaemonState(configuration: Configuration(blocks: [Block(name: "S", web: ["a.example"], lock: .delay(minutes: 10))])), engine: engine)
         _ = c.handle(.unlock(block: "S", text: nil), at: t0)
@@ -309,7 +365,7 @@ import Testing
             try? fm.removeItem(at: dir)
         }
         let store = Store(directory: dir)
-        let engine = LockEngine(clock: warsaw, unlockedDuration: 15 * 60)
+        let engine = LockEngine(clock: warsaw)
         let t0 = local(2026, 12, 1, 18, 0)
         var c = DaemonController(state: DaemonState(configuration: Configuration(blocks: [Block(name: "Free", web: ["a.example"])])), engine: engine)
         try store.save(c.state)

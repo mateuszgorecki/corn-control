@@ -86,7 +86,10 @@ struct BlockRow: View {
                     .accessibilityIdentifier("block.lock.\(block.name)")
             }
             Button("Edit…", action: edit).accessibilityIdentifier("block.edit.\(block.name)")
-            if block.lock != .none || block.lockWindow != nil {
+            if status?.lock.canLockAgain == true {
+                Button("Lock again") { Task { await model.change(.lock(block: block.id.uuidString), of: .block(block.id)) } }
+                    .accessibilityIdentifier("block.lockAgain.\(block.name)")
+            } else if block.lock != .none || block.lockWindow != nil {
                 Button("Unlock…", action: unlock).accessibilityIdentifier("block.unlock.\(block.name)")
             }
         }

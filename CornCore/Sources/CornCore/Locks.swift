@@ -9,22 +9,42 @@ public struct LockState: Codable, Hashable, Sendable {
     public var unlockRequestedObserved: TimeInterval?
     /// The text the user has to type for a random-text lock.
     public var challenge: String?
-    /// The block can be loosened until this moment.
+    /// Unlocked with no end: the block can be loosened until it is locked again (owner decision D181).
+    public var unlocked: Bool
+    /// The end of an unlock window from an older daemon; `tick` turns one still running into `unlocked`.
     public var unlockedUntil: Date?
-    /// ...and only until this observed time, whichever ends first.
+    /// ...and its end in observed time, whichever ended first.
     public var unlockedUntilObserved: TimeInterval?
 
     public init(unlockRequestedAt: Date? = nil, unlockRequestedObserved: TimeInterval? = nil, challenge: String? = nil,
-                unlockedUntil: Date? = nil, unlockedUntilObserved: TimeInterval? = nil) {
+                unlocked: Bool = false, unlockedUntil: Date? = nil, unlockedUntilObserved: TimeInterval? = nil) {
         self.unlockRequestedAt = unlockRequestedAt
         self.unlockRequestedObserved = unlockRequestedObserved
         self.challenge = challenge
+        self.unlocked = unlocked
         self.unlockedUntil = unlockedUntil
         self.unlockedUntilObserved = unlockedUntilObserved
     }
 
-    /// Whether an unlock runs at `now` and observed time `observed`: both deadlines still ahead.
+    /// State saved before `unlocked` existed decodes as not unlocked (an old window still counts, see `isUnlocked`).
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            unlockRequestedAt: try c.decodeIfPresent(Date.self, forKey: .unlockRequestedAt),
+            unlockRequestedObserved: try c.decodeIfPresent(TimeInterval.self, forKey: .unlockRequestedObserved),
+            challenge: try c.decodeIfPresent(String.self, forKey: .challenge),
+            unlocked: try c.decodeIfPresent(Bool.self, forKey: .unlocked) ?? false,
+            unlockedUntil: try c.decodeIfPresent(Date.self, forKey: .unlockedUntil),
+            unlockedUntilObserved: try c.decodeIfPresent(TimeInterval.self, forKey: .unlockedUntilObserved))
+    }
+
+    /// Whether the block is unlocked at `now` and observed time `observed`: unlocked with no end, or an old
+    /// window with both deadlines still ahead.
     func isUnlocked(at now: Date, observed: TimeInterval?) -> Bool {
+        unlocked || oldWindowRuns(at: now, observed: observed)
+    }
+
+    func oldWindowRuns(at now: Date, observed: TimeInterval?) -> Bool {
         guard let until = unlockedUntil, now < until else { return false }
         guard let observed, let end = unlockedUntilObserved else { return true }
         return observed < end
@@ -77,24 +97,18 @@ extension Filter: Lockable {
 /// Lock state machine. Pure: time and randomness are passed in.
 public struct LockEngine: Sendable {
     public var clock: WeekClock
-    /// How long a block stays loosenable after a successful unlock.
-    public var unlockedDuration: TimeInterval
     /// The daemon's observed time now (`TrustedClock.observed`), set with every reading; `nil` when not
     /// tracked (then waits and unlocks count dates only).
     public var observed: TimeInterval?
 
-    public init(clock: WeekClock = WeekClock(), unlockedDuration: TimeInterval = 15 * 60, observed: TimeInterval? = nil) {
+    public init(clock: WeekClock = WeekClock(), observed: TimeInterval? = nil) {
         self.clock = clock
-        self.unlockedDuration = unlockedDuration
         self.observed = observed
     }
 
-    /// Starts an unlock window of `unlockedDuration` at `now`.
-    func unlock(_ state: inout LockState, at now: Date) {
-        state.unlockRequestedAt = nil
-        state.unlockRequestedObserved = nil
-        state.unlockedUntil = now.addingTimeInterval(unlockedDuration)
-        state.unlockedUntilObserved = observed.map { $0 + unlockedDuration }
+    /// Unlocks with no end: the block stays loosenable until `lockAgain` (owner decision D181).
+    func unlock(_ state: inout LockState) {
+        state = LockState(unlocked: true)
     }
 
     /// Whether a delay of `seconds` requested in `state` has run out, by date and by observed time.
@@ -151,7 +165,7 @@ public struct LockEngine: Sendable {
         if let w = block.lockWindow, !windowAllowsUnlock(w, at: now) { throw .lockWindow }
         switch block.lock {
         case .none:
-            unlock(&state, at: now)
+            unlock(&state)
             return .none
         case let .delay(minutes):
             let requested = state.unlockRequestedAt ?? now
@@ -179,14 +193,16 @@ public struct LockEngine: Sendable {
         if let w = block.lockWindow, !windowAllowsUnlock(w, at: now) { throw .lockWindow }
         guard text == challenge else { throw .wrongText }
         state.challenge = nil
-        unlock(&state, at: now)
+        unlock(&state)
     }
 
     /// Advances time-based locks. Call periodically; returns true when the block just became unlocked.
-    /// A delay requested before observed time was tracked starts counting observed time now.
+    /// A delay requested before observed time was tracked starts counting observed time now. An unlock window
+    /// saved by an older daemon becomes an unlock with no end while it still runs, and is dropped once over.
     @discardableResult
     public func tick(_ block: some Lockable, state: inout LockState, at now: Date) -> Bool {
-        if state.unlockedUntil != nil, !state.isUnlocked(at: now, observed: observed) {
+        if state.unlockedUntil != nil || state.unlockedUntilObserved != nil {
+            if state.oldWindowRuns(at: now, observed: observed) { state.unlocked = true }
             state.unlockedUntil = nil
             state.unlockedUntilObserved = nil
         }
@@ -194,12 +210,13 @@ public struct LockEngine: Sendable {
         if state.unlockRequestedObserved == nil, observed != nil { state.unlockRequestedObserved = observed }
         guard delayElapsed(TimeInterval(minutes * 60), state: state, at: now) else { return false }
         if let w = block.lockWindow, !windowAllowsUnlock(w, at: now) { return false }
-        unlock(&state, at: now)
+        unlock(&state)
         return true
     }
 
-    /// Ends an unlock early or cancels a pending request.
-    public func relock(_ state: inout LockState) {
+    /// Locks again: ends an unlock or cancels a pending request, so the block's configured lock holds again.
+    /// Always allowed, since it only tightens.
+    public func lockAgain(_ state: inout LockState) {
         state = LockState()
     }
 

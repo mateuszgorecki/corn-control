@@ -122,7 +122,10 @@ struct FilterRow: View {
                     .accessibilityIdentifier("filter.lock.\(filter.name)")
             }
             Button("Edit…", action: edit).accessibilityIdentifier("filter.edit.\(filter.name)")
-            if !filter.alwaysLocked && (filter.lock != .none || filter.lockWindow != nil) {
+            if status?.lock.canLockAgain == true {
+                Button("Lock again") { Task { await model.change(.lockFilter(filter: filter.id.uuidString), of: .filter(filter.id)) } }
+                    .accessibilityIdentifier("filter.lockAgain.\(filter.name)")
+            } else if !filter.alwaysLocked && (filter.lock != .none || filter.lockWindow != nil) {
                 Button("Unlock…", action: unlock).accessibilityIdentifier("filter.unlock.\(filter.name)")
             }
         }
