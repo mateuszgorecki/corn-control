@@ -99,6 +99,13 @@ public struct BrowserTiers: Hashable, Sendable {
         return .close
     }
 
+    /// The tier that reads the browser as well while tier 1 is active but still waiting (its consent check or first
+    /// Apple Event may sit on an Automation prompt): tier 2 when Accessibility is allowed and tier 2 still works.
+    public func backup(accessibilityTrusted: Bool) -> Tier? {
+        guard appleEvents.state == .pending, accessibilityTrusted, !accessibility.state.isUnavailable else { return nil }
+        return .accessibility
+    }
+
     /// The state the close planner sees: the active tier's, or `unavailable` with every reason.
     public func state(accessibilityTrusted: Bool) -> TierState {
         switch active(accessibilityTrusted: accessibilityTrusted) {
