@@ -226,14 +226,22 @@ public struct LockEngine: Sendable {
 /// Decides whether an edit makes a block at least as strict as before.
 public enum ChangeClassifier {
     public static func isTightening(from old: Block, to new: Block) -> Bool {
-        if old.enabled && !new.enabled { return false }
-        if !Set(new.web).isSuperset(of: old.web) { return false }
-        if !Set(new.exceptions).isSubset(of: old.exceptions) { return false }
-        if !Set(new.apps).isSuperset(of: old.apps) { return false }
-        if !lockAtLeastAsStrong(new.lock, old.lock) { return false }
-        if !lockWindowAtLeastAsStrict(new.lockWindow, old.lockWindow) { return false }
-        if !old.enabled { return true }  // a disabled block blocked nothing, any schedule is stricter
-        return scheduleAtLeastAsStrict(old: old, new: new)
+        loosenedParts(from: old, to: new).isEmpty
+    }
+
+    /// The parts of the block an edit loosens; empty when the edit is tightening.
+    public static func loosenedParts(from old: Block, to new: Block) -> Set<BlockPart> {
+        var parts = Set<BlockPart>()
+        if old.enabled && !new.enabled { parts.insert(.enabled) }
+        if !Set(new.web).isSuperset(of: old.web) { parts.insert(.sites) }
+        if !Set(new.exceptions).isSubset(of: old.exceptions) { parts.insert(.exceptions) }
+        if !Set(new.apps).isSuperset(of: old.apps) { parts.insert(.apps) }
+        if !lockAtLeastAsStrong(new.lock, old.lock) || !lockWindowAtLeastAsStrict(new.lockWindow, old.lockWindow) {
+            parts.insert(.lock)
+        }
+        // A disabled block blocked nothing, any schedule is stricter.
+        if old.enabled && !scheduleAtLeastAsStrict(old: old, new: new) { parts.insert(.schedule) }
+        return parts
     }
 
     /// Adding a "locked during" window is stricter; any other window change is not.
@@ -256,6 +264,10 @@ public enum ChangeClassifier {
     /// minutes, and a period that started no later (a later start, from a split segment or a shorter reset,
     /// would forget use the old period still counts).
     static func scheduleAtLeastAsStrict(old: Block, new: Block) -> Bool {
+        // An unchanged schedule compares equal minute by minute (if it lies in the week); skip the walk.
+        if old.mode == new.mode && old.segments == new.segments && old.continuousBreak == new.continuousBreak {
+            return old.mode == .continuous || old.segments.allSatisfy(\.isInWeek)
+        }
         // A schedule outside the week can't be compared: never call it stricter.
         guard let oldRules = minuteRules(old), let newRules = minuteRules(new) else { return false }
         for m in 0..<minutesPerWeek {

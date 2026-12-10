@@ -36,7 +36,7 @@ Later: ready-made categories, import and export of rule lists, search keywords.
 
 ### Locks: how hard it is to loosen a block
 
-Tightening a locked block (adding a site, extending a schedule, shortening an allowance) is always allowed. Loosening it (turning it off, removing a rule, adding an exception, deleting the block) needs an unlock. A block that is turned off blocks nothing, so deleting it, or importing a configuration without it, needs none. While a delay unlock waits, the app shows when the block unlocks and `cornctl status` from when changes are allowed.
+Tightening a locked block (adding a site, extending a schedule, shortening an allowance) is always allowed. Loosening it (turning it off, removing a rule, adding an exception, deleting the block) needs an unlock. A block that is turned off blocks nothing, so deleting it, or importing a configuration without it, needs none. While a delay unlock waits, the app shows when the block unlocks and `cornctl status` from when changes are allowed. While a block is locked, its editor offers only stricter changes: removing, switching off, deleting and adding exceptions are disabled, and a typed change that loosens it (a shorter segment, more allowance minutes, a shorter delay) is flagged before Save, with an unlock offer.
 
 - **None** (MVP).
 - **Random text** (MVP): type out N random characters or words. Pasting is disabled; the text can be hidden, and the input can be cleared on a typo.
