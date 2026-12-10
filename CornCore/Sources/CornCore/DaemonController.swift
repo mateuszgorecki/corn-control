@@ -20,12 +20,17 @@ public struct DaemonController: Sendable {
     public private(set) var outages: [DaemonOutage] = []
     /// At most this many reported browser IDs are kept.
     static let maxBrowsers = 500
+    /// The statistics (`stats.json`), kept apart from the state: they never decide anything.
+    public private(set) var stats: BlockStats
+    /// The statistics changed since `statsSaved()`.
+    public private(set) var statsUnsaved = false
 
     /// `heartbeat` is the one `Heartbeat.started` made at this start: it gives the outages, the agent's
     /// last report and its browsers.
     public init(state: DaemonState = DaemonState(), engine: LockEngine = LockEngine(), lastUsageReport: Date? = nil,
-                heartbeat: Heartbeat? = nil) {
+                heartbeat: Heartbeat? = nil, stats: BlockStats = BlockStats()) {
         self.state = state
+        self.stats = stats
         self.engine = engine
         self.lastUsageReport = lastUsageReport
         meteredUntil = lastUsageReport
@@ -98,6 +103,25 @@ public struct DaemonController: Sendable {
         return locks != before
     }
 
+    /// Counts a stop the daemon itself performed (the process backstop); returns whether it was counted.
+    @discardableResult
+    public mutating func recordStop(_ event: StopEvent) -> Bool {
+        guard stats.record(event, clock: clock) else { return false }
+        statsUnsaved = true
+        return true
+    }
+
+    /// Drops statistics past `BlockStats.retentionDays`; returns whether any were dropped.
+    @discardableResult
+    public mutating func pruneStats(at now: Date) -> Bool {
+        guard stats.prune(at: now, clock: clock) else { return false }
+        statsUnsaved = true
+        return true
+    }
+
+    /// The statistics as they are now were written to disk.
+    public mutating func statsSaved() { statsUnsaved = false }
+
     /// Drops ledger entries past `Metering.retention`; returns whether any were dropped.
     @discardableResult
     public mutating func pruneUsage(at now: Date) -> Bool {
@@ -115,7 +139,19 @@ public struct DaemonController: Sendable {
         agentHeardAt = now
         meteredUntil = now
         if let browsers = report.browsers { reportedBrowsers = Set(browsers.prefix(Self.maxBrowsers)) }
-        _ = state.usage.record(report, since: since, at: now, configuration: state.configuration, clock: clock)
+        let before = state.usage
+        if state.usage.record(report, since: since, at: now, configuration: state.configuration, clock: clock) {
+            for (period, seconds) in state.usage {
+                stats.addAllowance(seconds - (before[period] ?? 0), block: period.blockID, at: now, clock: clock)
+            }
+            statsUnsaved = true
+        }
+        // Only blocks the configuration has; a stop stamped ahead of the daemon's time counts at its time.
+        let blocks = Set(state.configuration.blocks.map(\.id))
+        for var stop in report.stops ?? [] where blocks.contains(stop.block) {
+            stop.at = min(stop.at, now)
+            if stats.record(stop, clock: clock) { statsUnsaved = true }
+        }
         return true
     }
 
@@ -171,6 +207,7 @@ public struct DaemonController: Sendable {
     ) -> (reply: DaemonReply, changed: Bool) {
         let before = state
         let metered = meteredUntil
+        let counted = (stats, statsUnsaved)
         let reply = handle(request, at: now, rng: &rng)
         guard state != before else { return (reply, false) }
         do {
@@ -178,6 +215,8 @@ public struct DaemonController: Sendable {
         } catch {
             state = before
             meteredUntil = metered
+            // The agent sends the report again: its stops and use must not count twice.
+            (stats, statsUnsaved) = counted
             return (.failed("the daemon could not save the change: \(error)"), false)
         }
         return (reply, true)
@@ -206,7 +245,7 @@ public struct DaemonController: Sendable {
         tick(at: now)
         if state.isTombstone {
             switch request {
-            case .status, .snapshot, .requestUninstall, .cancelUninstall: break
+            case .status, .snapshot, .requestUninstall, .cancelUninstall, .stats: break
             // The agent may still run until the app unregisters it: it gets the empty configuration.
             case .reportUsage: return .snapshot(redactedState)
             default: return .refused("corn-control is uninstalled; `cornctl uninstall --cancel` sets it up again")
@@ -280,6 +319,8 @@ public struct DaemonController: Sendable {
             return addNotBrowser(id, at: now)
         case let .removeNotBrowser(id):
             return removeNotBrowser(id, at: now)
+        case let .stats(days):
+            return .stats(stats.report(days: days, at: now, configuration: state.configuration, clock: clock))
         }
     }
 

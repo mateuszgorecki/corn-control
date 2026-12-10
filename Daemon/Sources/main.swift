@@ -59,7 +59,8 @@ func serve(store: Store, endpoint: DaemonEndpoint, clients: ClientCheck, onlyUID
     resolver.start()
     let check = NetworkTimeCheck(queue: service.queue, time: time) { back in service.timeConfirmed(back: back) }
     if networkTime { check.start() }
-    let watch = ProcessWatch(queue: service.queue, backstop: .current(onlyUID: onlyUID), now: time.now) {
+    let watch = ProcessWatch(queue: service.queue, backstop: .current(onlyUID: onlyUID), now: time.now,
+                             stopped: { service.recordStop($0) }) {
         service.backstopInputs()
     }
     // The heartbeat tells the next start how long the daemon was not running.

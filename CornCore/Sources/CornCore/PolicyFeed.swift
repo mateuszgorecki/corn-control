@@ -92,6 +92,11 @@ public final class PolicyFeed: @unchecked Sendable {
         lock.withLock { account.tick(elapsed: elapsed, idle: idle, app: app, url: url, tabUnreadable: tabUnreadable, policy: policy) }
     }
 
+    /// Notes a stop the agent performed; it goes to the daemon with the next report.
+    public func noteStop(_ stop: StopEvent) {
+        lock.withLock { account.noteStop(stop) }
+    }
+
     private func fetch() {
         do {
             // Before the first state, so the first policy already runs on the daemon's time.
@@ -142,9 +147,10 @@ public final class PolicyFeed: @unchecked Sendable {
             reportsFailing = true
             return false
         }
-        let (seconds, browsers) = lock.withLock { (account.takeReport(), browsers) }
+        let (seconds, stops, browsers) = lock.withLock { (account.takeReport(), account.stopsInFlight, browsers) }
         do {
-            let reply = try client.send(.reportUsage(UsageReport(seconds: seconds, at: now(), browsers: browsers)))
+            let reply = try client.send(.reportUsage(UsageReport(seconds: seconds, at: now(), browsers: browsers,
+                                                                 stops: stops.isEmpty ? nil : stops)))
             if case let .failed(why) = reply {
                 // Not recorded: read the daemon's time again before the next try.
                 lock.withLock { anchorDoubted = true }

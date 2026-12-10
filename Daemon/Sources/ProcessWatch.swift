@@ -70,6 +70,8 @@ final class ProcessWatch: @unchecked Sendable {
     private let interval: TimeInterval
     private let inputs: () -> (policy: EffectivePolicy, browsers: BrowserBackstop?)
     private let now: () -> Date
+    /// Told about each process the backstop starts closing, for the statistics.
+    private let stopped: (StopEvent) -> Void
     private var backstop: ProcessBackstop
     private var timer: DispatchSourceTimer?
     private var bundleIDs = BundleIDReader()
@@ -77,8 +79,10 @@ final class ProcessWatch: @unchecked Sendable {
 
     /// `inputs` gives the policy and the browsers to close at each pass.
     init(queue: DispatchQueue, backstop: ProcessBackstop, interval: TimeInterval = 2, now: @escaping () -> Date,
+         stopped: @escaping (StopEvent) -> Void = { _ in },
          inputs: @escaping () -> (policy: EffectivePolicy, browsers: BrowserBackstop?)) {
         self.queue = queue
+        self.stopped = stopped
         self.now = now
         self.interval = interval
         self.inputs = inputs
@@ -109,6 +113,12 @@ final class ProcessWatch: @unchecked Sendable {
             switch action {
             case let .terminate(p, block):
                 send(SIGTERM, to: p.pid, "closing \(Self.name(p.path)) (pid \(p.pid), \(p.path)): blocked by \(block)")
+                // One attempt per process: the SIGKILL that may follow is the same one.
+                if let blocking = backstop.block(for: p, policy: policy, browsers: browsers, bundleID: { bundleIDs.bundleID(of: $0) },
+                                                 engine: { engines.engine(of: $0) }) {
+                    let bundleID = p.identities(bundleID: { bundleIDs.bundleID(of: $0) }).lazy.compactMap(\.bundleID).first
+                    stopped(.app(bundleID: bundleID, path: p.bundlePaths.first ?? p.path, block: blocking.id, at: now()))
+                }
             case let .kill(p, block):
                 send(SIGKILL, to: p.pid, "force-killing \(Self.name(p.path)) (pid \(p.pid)): still running, blocked by \(block)")
             }

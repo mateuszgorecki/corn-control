@@ -2,7 +2,7 @@ import Foundation
 
 /// The daemon's files: `state.json` (configuration, lock state, ledger and uninstall as one unit; after an
 /// uninstall, the tombstone), `clock.json`
-/// (its trusted clock) and `heartbeat.json` (outages and the agent's last report) in one directory, readable by the owner only. A save replaces the whole file at
+/// (its trusted clock), `heartbeat.json` (outages and the agent's last report) and `stats.json` (block statistics) in one directory, readable by the owner only. A save replaces the whole file at
 /// once, so a failed or interrupted save leaves the previous one on disk.
 public struct Store: Sendable {
     /// Root-owned store of the production daemon.
@@ -18,6 +18,7 @@ public struct Store: Sendable {
     var temporaryURL: URL { directory.appendingPathComponent(".state.json.tmp") }
     var clockURL: URL { directory.appendingPathComponent("clock.json") }
     var heartbeatURL: URL { directory.appendingPathComponent("heartbeat.json") }
+    var statsURL: URL { directory.appendingPathComponent("stats.json") }
 
     /// One ledger line on disk (the in-memory ledger is keyed by `AllowancePeriod`).
     struct UsageEntry: Codable {
@@ -101,6 +102,18 @@ public struct Store: Sendable {
     /// Writes the heartbeat the way `save` writes the state.
     public func saveHeartbeat(_ beat: Heartbeat) throws {
         try replace(heartbeatURL, with: encoder.encode(beat))
+    }
+
+    /// Reads the statistics; empty if there are none. A file that can't be decoded is an error (the daemon
+    /// logs it and starts empty).
+    public func loadStats() throws -> BlockStats {
+        guard FileManager.default.fileExists(atPath: statsURL.path) else { return BlockStats() }
+        return try decoder.decode(BlockStats.self, from: Data(contentsOf: statsURL))
+    }
+
+    /// Writes the statistics the way `save` writes the state.
+    public func saveStats(_ stats: BlockStats) throws {
+        try replace(statsURL, with: encoder.encode(stats))
     }
 
     /// Writes `data` to a temporary file (mode 600), flushes it and renames it over `url`.

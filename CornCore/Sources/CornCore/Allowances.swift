@@ -9,11 +9,15 @@ public struct UsageReport: Codable, Hashable, Sendable {
     /// Bundle IDs of the apps the agent counts as browsers, for the daemon's backstop while the agent is
     /// silent; `nil` from an agent that doesn't say.
     public var browsers: [String]?
+    /// The stops the agent performed since its previous report, for the statistics; `nil` from an agent that
+    /// doesn't say (and ignored by a daemon that keeps none).
+    public var stops: [StopEvent]?
 
-    public init(seconds: [AllowancePeriod: TimeInterval], at: Date, browsers: [String]? = nil) {
+    public init(seconds: [AllowancePeriod: TimeInterval], at: Date, browsers: [String]? = nil, stops: [StopEvent]? = nil) {
         self.seconds = seconds
         self.at = at
         self.browsers = browsers
+        self.stops = stops
     }
 }
 

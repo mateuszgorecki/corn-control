@@ -233,10 +233,19 @@ final class Agent {
         }
         browsers = browsers.filter { browsing.contains($0.key) }
         feed.setBrowsers(finder.browserIDs())
+        let identities = Dictionary(processes.map { ($0.pid, $0.identity) }, uniquingKeysWith: { a, _ in a })
         for order in ClosePlanner.orders(for: processes, policy: policy, ownBundleID: ownBundleID) where terminator.close(pid: order.pid) {
+            let block: Block?
             switch order.reason {
-            case let .blockedApp(block): AgentLog.say("closing \(order.name) (pid \(order.pid)): blocked by \(block)")
-            case let .unreadableBrowser(why): AgentLog.say("closing browser \(order.name) (pid \(order.pid)): tier 4 (\(why)) while a path rule is active")
+            case let .blockedApp(name):
+                AgentLog.say("closing \(order.name) (pid \(order.pid)): blocked by \(name)")
+                block = identities[order.pid].flatMap { policy.blockingBlock(for: $0) }
+            case let .unreadableBrowser(why):
+                AgentLog.say("closing browser \(order.name) (pid \(order.pid)): tier 4 (\(why)) while a path rule is active")
+                block = policy.urlVisibilityBlock
+            }
+            if let block, let identity = identities[order.pid] {
+                feed.noteStop(.app(bundleID: identity.bundleID, path: identity.path, block: block.id, at: feed.now()))
             }
             notify(order.message)
         }
@@ -330,11 +339,23 @@ final class Agent {
         if result.outcome == .timedOut { AgentLog.say("\(b.name) didn't answer on \(tier): \(result.detail ?? "")") }
         for (from, to) in result.redirected { AgentLog.say("redirected \(b.name) via \(tier): \(from) -> \(to)") }
         for url in result.closed { AgentLog.say("closed a tab of \(b.name) via \(tier): \(url) (no block page took)") }
+        noteSiteStops(result.redirected.map(\.0) + result.closed)
         let after = b.tiers.active(accessibilityTrusted: trusted)
         if after != before, let detail = result.detail { AgentLog.say("\(b.name) \(tier) failed: \(detail)") }
         logTier(&b)
         browsers[pid] = b
         if after != before { enforceProcesses() }
+    }
+
+    /// Notes a stop per blocked URL a tab left, for the daemon's statistics (only the domain goes on).
+    private func noteSiteStops(_ urls: [String]) {
+        guard !urls.isEmpty else { return }
+        let now = feed.now()
+        guard let policy = feed.policy(at: now) else { return }
+        for url in urls {
+            guard let block = policy.blockingBlock(for: url), let stop = StopEvent.site(url, block: block.id, at: now) else { continue }
+            feed.noteStop(stop)
+        }
     }
 
     // MARK: Notifications
