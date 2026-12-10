@@ -12,6 +12,8 @@ struct StatisticsView: View {
     @State private var report: StatsReport?
     /// Why the numbers can't be shown, `nil` while the daemon answers.
     @State private var problem: String?
+    /// The daemon keeps no statistics (it predates them).
+    @State private var missing = false
 
     enum Period: Int, CaseIterable {
         case today = 1
@@ -44,7 +46,14 @@ struct StatisticsView: View {
             }
             .padding(8)
             Divider()
-            if let problem {
+            if missing, let line = model.updateLine {
+                // A daemon from before statistics, still finishing the update: the same calm line, no error.
+                Label(line, systemImage: "arrow.triangle.2.circlepath")
+                    .foregroundStyle(.secondary)
+                    .padding()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityIdentifier("stats.updating")
+            } else if let problem {
                 Label(problem, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.secondary)
                     .padding()
@@ -69,12 +78,16 @@ struct StatisticsView: View {
         case let .stats(r):
             report = r
             problem = nil
+            missing = false
         // A daemon from before statistics can't decode the request.
         case let .failed(why) where why.hasPrefix("bad request"):
+            missing = true
             problem = "This corn-controld keeps no statistics; update corn-control."
         case let .failed(why), let .refused(why):
+            missing = false
             problem = "Statistics can't be loaded: \(why)"
         default:
+            missing = false
             problem = "Statistics can't be loaded: unexpected reply"
         }
     }

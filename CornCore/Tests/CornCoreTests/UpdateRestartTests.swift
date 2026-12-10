@@ -66,6 +66,70 @@ import Testing
         #expect(ExecutableStamp.read(path: dir.path) == nil)
     }
 
+    // MARK: The watcher on a real file
+
+    /// Calls the watcher's callback reports, from its queue.
+    final class Calls: @unchecked Sendable {
+        private var times: [TimeInterval] = []
+        private let lock = NSLock()
+        func add(_ t: TimeInterval) { lock.withLock { times.append(t) } }
+        var all: [TimeInterval] { lock.withLock { times } }
+    }
+
+    /// Waits up to `seconds` for `done`.
+    func wait(_ seconds: TimeInterval, until done: () -> Bool) async {
+        let end = Date() + seconds
+        while !done(), Date() < end { try? await Task.sleep(for: .milliseconds(50)) }
+    }
+
+    @Test func aReplacementIsNoticedAtOnceNotAtThePoll() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-watch-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("corn-controld").path
+        try Data("version 1".utf8).write(to: URL(fileURLWithPath: path))
+        let calls = Calls()
+        let watcher = BinaryWatcher(queue: DispatchQueue(label: "test.watch"), path: path) { calls.add($0) }
+        #expect(watcher.watching)
+        watcher.start()
+        #expect(watcher.hasEvents)
+        // Activity in the folder that leaves the executable alone never calls it.
+        try Data("other".utf8).write(to: dir.appendingPathComponent("unrelated"))
+        try await Task.sleep(for: .seconds(2))
+        #expect(calls.all.isEmpty)
+        // An update moves a new file into place: called within seconds, long before the 15 s poll.
+        let staged = dir.appendingPathComponent("staged").path
+        try Data("version 2".utf8).write(to: URL(fileURLWithPath: staged))
+        let moved = Date()
+        #expect(rename(staged, path) == 0)
+        await wait(10) { !calls.all.isEmpty }
+        let first = try #require(calls.all.first)
+        #expect(Date().timeIntervalSince(moved) < 5)
+        // Two readings `settle` apart: the time it reports runs from the first one.
+        #expect(first >= BinaryWatcher.settle * 0.9 && first < 5)
+    }
+
+    @Test func aNudgeOnlyChecks() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-nudge-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("corn-controld").path
+        try Data("version 1".utf8).write(to: URL(fileURLWithPath: path))
+        let calls = Calls()
+        // Not started: no events, no poll; only the nudge reads the file.
+        let watcher = BinaryWatcher(queue: DispatchQueue(label: "test.nudge"), path: path) { calls.add($0) }
+        // The file unchanged: a nudge does nothing, however often it comes.
+        for _ in 0..<5 { watcher.checkNow() }
+        try await Task.sleep(for: .seconds(BinaryWatcher.settle + 0.5))
+        #expect(calls.all.isEmpty)
+        // Replaced: one nudge takes the first reading and the second follows after `settle`.
+        try Data("version 2, longer".utf8).write(to: URL(fileURLWithPath: path + ".new"))
+        #expect(rename(path + ".new", path) == 0)
+        watcher.checkNow()
+        await wait(5) { !calls.all.isEmpty }
+        #expect(calls.all.count == 1)
+    }
+
     // MARK: Outages
 
     let t0 = Date(timeIntervalSince1970: 1_796_000_000)

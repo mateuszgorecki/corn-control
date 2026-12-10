@@ -12,12 +12,16 @@ public struct UsageReport: Codable, Hashable, Sendable {
     /// The stops the agent performed since its previous report, for the statistics; `nil` from an agent that
     /// doesn't say (and ignored by a daemon that keeps none).
     public var stops: [StopEvent]?
+    /// The agent's version; `nil` from an agent that doesn't say.
+    public var agent: ComponentVersion?
 
-    public init(seconds: [AllowancePeriod: TimeInterval], at: Date, browsers: [String]? = nil, stops: [StopEvent]? = nil) {
+    public init(seconds: [AllowancePeriod: TimeInterval], at: Date, browsers: [String]? = nil, stops: [StopEvent]? = nil,
+                agent: ComponentVersion? = nil) {
         self.seconds = seconds
         self.at = at
         self.browsers = browsers
         self.stops = stops
+        self.agent = agent
     }
 }
 
