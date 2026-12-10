@@ -4,7 +4,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Creates or edits one block. Saving sends the whole block to the daemon, which refuses a loosening
-/// edit of a locked block; its answer is shown as it worded it.
+/// edit of a locked block; its answer is shown as it worded it. While the block is locked the editor
+/// offers only stricter edits and flags a typed change that loosens it before Save.
 struct BlockEditor: View {
     let model: DaemonModel
     @State var draft: BlockDraft
@@ -16,27 +17,54 @@ struct BlockEditor: View {
     @State private var busy = false
     @Environment(\.dismiss) private var dismiss
 
+    /// Stricter-only editing while the daemon says the saved block is locked; `nil` for full editing.
+    /// Read on every render, so an unlock (or its end) switches the editor without reopening it.
+    private var stricter: StricterOnly? {
+        guard !isNew, model.status(of: draft.id)?.lock.isLocked == true, let saved = model.block(draft.id) else { return nil }
+        return StricterOnly(saved: saved, draft: draft)
+    }
+
     var body: some View {
+        let stricter = self.stricter
         VStack(spacing: 0) {
+            if stricter != nil {
+                HStack {
+                    Image(systemName: "lock.fill")
+                    Text("Locked — you can only make this block stricter.").accessibilityIdentifier("editor.locked")
+                    Spacer()
+                    Button("Unlock…") { unlocking = true }.accessibilityIdentifier("editor.locked.unlock")
+                }
+                .padding(12)
+                .background(.yellow.opacity(0.15))
+                Divider()
+            }
             Form {
                 Section {
                     TextField("Name", text: $draft.name).accessibilityIdentifier("editor.name")
-                    Toggle("On", isOn: $draft.enabled).accessibilityIdentifier("editor.enabled")
+                    Toggle("On", isOn: $draft.enabled)
+                        .disabled(!(stricter?.offers { $0.enabled.toggle() } ?? true))
+                        .accessibilityIdentifier("editor.enabled")
+                    loosens(.enabled, stricter)
                 }
                 Section("Sites") {
-                    RuleEditor(draft: $draft, exceptions: false)
+                    RuleEditor(draft: $draft, exceptions: false, stricter: stricter)
+                    loosens(.sites, stricter)
                 }
                 Section("Exceptions (allowed even when a site rule matches)") {
-                    RuleEditor(draft: $draft, exceptions: true)
+                    RuleEditor(draft: $draft, exceptions: true, stricter: stricter)
+                    loosens(.exceptions, stricter)
                 }
                 Section("Apps") {
-                    AppsEditor(apps: $draft.apps)
+                    AppsEditor(apps: $draft.apps, canRemove: { app in stricter?.offers { $0.apps.removeAll { $0 == app } } ?? true })
+                    loosens(.apps, stricter)
                 }
                 Section("Schedule") {
-                    ScheduleEditor(draft: $draft)
+                    ScheduleEditor(draft: $draft, stricter: stricter)
+                    loosens(.schedule, stricter)
                 }
                 Section("Lock") {
-                    LockEditor(lock: $draft.lock)
+                    LockEditor(lock: $draft.lock, offers: { lock in stricter?.offers { $0.lock = lock } ?? true })
+                    loosens(.lock, stricter)
                 }
             }
             .formStyle(.grouped)
@@ -66,6 +94,7 @@ struct BlockEditor: View {
             HStack {
                 if !isNew {
                     Button("Delete Block", role: .destructive) { Task { await delete() } }
+                        .disabled(!(stricter?.offersDeletion ?? true))
                         .accessibilityIdentifier("editor.delete")
                 }
                 Spacer()
@@ -74,8 +103,19 @@ struct BlockEditor: View {
                     .accessibilityIdentifier("editor.cancel")
                 Button(isNew ? "Create" : "Save") { Task { await save() } }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(draft.block == nil || busy)
+                    .disabled(draft.block == nil || busy || stricter?.loosens == true)
                     .accessibilityIdentifier("editor.save")
+            }
+        }
+    }
+
+    /// `This loosens a locked block` next to the part of the draft that does, with an unlock offer.
+    @ViewBuilder private func loosens(_ part: BlockPart, _ stricter: StricterOnly?) -> some View {
+        if stricter?.loosened.contains(part) == true {
+            HStack {
+                Text("This loosens a locked block").foregroundStyle(.red).accessibilityIdentifier("\(part.rawValue).loosens")
+                Spacer()
+                Button("Unlock…") { unlocking = true }.accessibilityIdentifier("\(part.rawValue).unlock")
             }
         }
     }
@@ -110,6 +150,8 @@ struct BlockEditor: View {
 struct RuleEditor: View {
     @Binding var draft: BlockDraft
     let exceptions: Bool
+    /// Set while the block is locked: only removals that keep it as strict, and no new exceptions.
+    var stricter: StricterOnly?
     @State private var input = ""
     @State private var problems: [String] = []
 
@@ -121,10 +163,9 @@ struct RuleEditor: View {
             HStack {
                 Text(rule.pattern).font(.body.monospaced())
                 Spacer()
-                Button("Remove") {
-                    if exceptions { draft.exceptions.removeAll { $0 == rule } } else { draft.web.removeAll { $0 == rule } }
-                }
-                .accessibilityIdentifier("\(key).remove.\(rule.pattern)")
+                Button("Remove") { remove(rule, from: &draft) }
+                    .disabled(!(stricter?.offers { remove(rule, from: &$0) } ?? true))
+                    .accessibilityIdentifier("\(key).remove.\(rule.pattern)")
             }
         }
         VStack(alignment: .leading, spacing: 4) {
@@ -134,19 +175,32 @@ struct RuleEditor: View {
                 TextEditor(text: $input)
                     .font(.body.monospaced())
                     .frame(height: 48)
+                    .disabled(addingLocked)
                     .accessibilityIdentifier("\(key).input")
                 Button("Add") {
                     problems = draft.addRules(input, exceptions: exceptions)
                     if problems.isEmpty { input = "" }
                 }
-                .disabled(WebRule.rules(fromLines: input).isEmpty)
+                .disabled(WebRule.rules(fromLines: input).isEmpty || addingLocked)
                 .accessibilityIdentifier("\(key).add")
+            }
+            if addingLocked {
+                Text("Adding an exception loosens a locked block; it needs an unlock.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("\(key).locked")
             }
             ForEach(livePlusLast, id: \.self) { p in
                 Text(p).font(.caption).foregroundStyle(.red).accessibilityIdentifier("\(key).problem")
             }
         }
         .onChange(of: input) { problems = [] }
+    }
+
+    /// Every new exception loosens a block, so a locked one takes none.
+    private var addingLocked: Bool { exceptions && stricter != nil }
+
+    private func remove(_ rule: WebRule, from draft: inout BlockDraft) {
+        if exceptions { draft.exceptions.removeAll { $0 == rule } } else { draft.web.removeAll { $0 == rule } }
     }
 
     /// Problems of what is typed now, plus those of the last "Add".
@@ -159,6 +213,8 @@ struct RuleEditor: View {
 /// App rules: an app (bundle ID and path), a folder, or one executable.
 struct AppsEditor: View {
     @Binding var apps: [AppRule]
+    /// Whether removing an app is offered (not when it loosens a locked block).
+    var canRemove: (AppRule) -> Bool = { _ in true }
     @State private var problem: String?
 
     var body: some View {
@@ -167,6 +223,7 @@ struct AppsEditor: View {
                 Text(Describe.app(app))
                 Spacer()
                 Button("Remove") { apps.removeAll { $0 == app } }
+                    .disabled(!canRemove(app))
                     .accessibilityIdentifier("apps.remove.\(Describe.app(app))")
             }
         }
@@ -224,23 +281,32 @@ struct AppsEditor: View {
 /// Continuous, or a list of weekly segments (day, start, end, break rule).
 struct ScheduleEditor: View {
     @Binding var draft: BlockDraft
+    /// Set while the block is locked: choices that would loosen it are disabled.
+    var stricter: StricterOnly?
+
+    private func offers(_ change: (inout BlockDraft) -> Void) -> Bool { stricter?.offers(change) ?? true }
 
     var body: some View {
         Picker("When", selection: $draft.mode) {
             Text("Always").tag(BlockMode.continuous)
+                .disabled(!offers { $0.mode = .continuous })
             Text("On a schedule").tag(BlockMode.scheduled)
+                .disabled(!offers { $0.mode = .scheduled })
         }
         .pickerStyle(.segmented)
         .accessibilityIdentifier("schedule.mode")
         if draft.mode == .continuous {
-            BreakEditor(rule: $draft.continuousBreak, key: "continuous")
+            BreakEditor(rule: $draft.continuousBreak, key: "continuous",
+                        offers: { rule in offers { $0.continuousBreak = rule } })
         } else {
             ForEach($draft.segments) { $segment in
                 let i = draft.segments.firstIndex { $0.id == segment.id } ?? 0
                 VStack(alignment: .leading) {
                     HStack {
                         Picker("Day", selection: $segment.day) {
-                            ForEach(0..<7, id: \.self) { d in Text(Self.dayNames[d]).tag(d) }
+                            ForEach(0..<7, id: \.self) { d in
+                                Text(Self.dayNames[d]).tag(d).disabled(!offers { $0.segments[i].day = d })
+                            }
                         }
                         .labelsHidden()
                         .fixedSize()
@@ -251,7 +317,10 @@ struct ScheduleEditor: View {
                             .accessibilityIdentifier("segment.\(i).from")
                         Text("to").fixedSize()
                         Picker("End day", selection: $segment.endsAfterDays) {
-                            ForEach(0...7, id: \.self) { n in Text(Self.endDayName(start: segment.day, after: n)).tag(n) }
+                            ForEach(0...7, id: \.self) { n in
+                                Text(Self.endDayName(start: segment.day, after: n)).tag(n)
+                                    .disabled(!offers { $0.segments[i].endsAfterDays = n })
+                            }
                         }
                         .labelsHidden()
                         .fixedSize()
@@ -262,9 +331,11 @@ struct ScheduleEditor: View {
                             .accessibilityIdentifier("segment.\(i).to")
                         Spacer()
                         Button("Remove") { draft.segments.removeAll { $0.id == segment.id } }
+                            .disabled(!offers { $0.segments.removeAll { $0.id == segment.id } })
                             .accessibilityIdentifier("segment.\(i).remove")
                     }
-                    BreakEditor(rule: $segment.breakRule, key: "segment.\(i)")
+                    BreakEditor(rule: $segment.breakRule, key: "segment.\(i)",
+                                offers: { rule in offers { $0.segments[i].breakRule = rule } })
                 }
             }
             Button("Add Segment") {
@@ -293,10 +364,20 @@ struct ScheduleEditor: View {
 struct BreakEditor: View {
     @Binding var rule: BreakDraft
     let key: String
+    /// Whether the editor offers this rule in place of the current one (not when it loosens a locked block).
+    var offers: (BreakDraft) -> Bool = { _ in true }
+
+    private func offers(_ change: (inout BreakDraft) -> Void) -> Bool {
+        var changed = rule
+        change(&changed)
+        return offers(changed)
+    }
 
     var body: some View {
         HStack {
-            Toggle("Allowance", isOn: $rule.allowance).accessibilityIdentifier("\(key).allowance")
+            Toggle("Allowance", isOn: $rule.allowance)
+                .disabled(!offers { $0.allowance.toggle() })
+                .accessibilityIdentifier("\(key).allowance")
             if rule.allowance {
                 TextField("Minutes", text: $rule.minutes)
                     .labelsHidden()
@@ -304,9 +385,9 @@ struct BreakEditor: View {
                     .accessibilityIdentifier("\(key).allowanceMinutes")
                 Text("min per")
                 Picker("Reset", selection: $rule.reset) {
-                    Text("segment").tag(AllowanceReset.segment)
-                    Text("day").tag(AllowanceReset.day)
-                    Text("week").tag(AllowanceReset.week)
+                    ForEach([AllowanceReset.segment, .day, .week], id: \.self) { reset in
+                        Text(reset.rawValue).tag(reset).disabled(!offers { $0.reset = reset })
+                    }
                 }
                 .labelsHidden()
                 .fixedSize()
@@ -318,12 +399,20 @@ struct BreakEditor: View {
 /// None, random text or delay, plus an optional lock window.
 struct LockEditor: View {
     @Binding var lock: LockDraft
+    /// Whether the editor offers this lock in place of the current one (only stronger ones while locked).
+    var offers: (LockDraft) -> Bool = { _ in true }
+
+    private func offers(_ change: (inout LockDraft) -> Void) -> Bool {
+        var changed = lock
+        change(&changed)
+        return offers(changed)
+    }
 
     var body: some View {
         Picker("Lock", selection: $lock.kind) {
-            Text("None").tag(LockDraft.Kind.none)
-            Text("Random text").tag(LockDraft.Kind.randomText)
-            Text("Delay").tag(LockDraft.Kind.delay)
+            Text("None").tag(LockDraft.Kind.none).disabled(!offers { $0.kind = .none })
+            Text("Random text").tag(LockDraft.Kind.randomText).disabled(!offers { $0.kind = .randomText })
+            Text("Delay").tag(LockDraft.Kind.delay).disabled(!offers { $0.kind = .delay })
         }
         .pickerStyle(.segmented)
         .accessibilityIdentifier("lock.kind")
@@ -337,15 +426,19 @@ struct LockEditor: View {
                     .frame(width: 60)
                     .accessibilityIdentifier("lock.length")
                 Picker("Length in", selection: $lock.textKind) {
-                    Text("characters").tag(TextKind.characters)
-                    Text("words").tag(TextKind.words)
+                    Text("characters").tag(TextKind.characters).disabled(!offers { $0.textKind = .characters })
+                    Text("words").tag(TextKind.words).disabled(!offers { $0.textKind = .words })
                 }
                 .labelsHidden()
                 .fixedSize()
                 .accessibilityIdentifier("lock.textKind")
             }
-            Toggle("Hide what I type", isOn: $lock.hidden).accessibilityIdentifier("lock.hidden")
-            Toggle("Clear the input on a wrong entry", isOn: $lock.clearOnError).accessibilityIdentifier("lock.clear")
+            Toggle("Hide what I type", isOn: $lock.hidden)
+                .disabled(!offers { $0.hidden.toggle() })
+                .accessibilityIdentifier("lock.hidden")
+            Toggle("Clear the input on a wrong entry", isOn: $lock.clearOnError)
+                .disabled(!offers { $0.clearOnError.toggle() })
+                .accessibilityIdentifier("lock.clear")
         case .delay:
             HStack {
                 Text("Wait")
@@ -356,11 +449,15 @@ struct LockEditor: View {
                 Text("minutes after asking to unlock")
             }
         }
-        Toggle("Lock window", isOn: $lock.hasLockWindow).accessibilityIdentifier("lock.window")
+        Toggle("Lock window", isOn: $lock.hasLockWindow)
+            .disabled(!offers { $0.hasLockWindow.toggle() })
+            .accessibilityIdentifier("lock.window")
         if lock.hasLockWindow {
             Picker("Unlocking is", selection: $lock.window.kind) {
                 Text("impossible during").tag(LockWindow.Kind.lockedDuring)
+                    .disabled(!offers { $0.window.kind = .lockedDuring })
                 Text("only possible during").tag(LockWindow.Kind.unlockableOnlyDuring)
+                    .disabled(!offers { $0.window.kind = .unlockableOnlyDuring })
             }
             HStack {
                 TextField("From", text: $lock.window.from).labelsHidden().frame(width: 70).accessibilityIdentifier("lock.window.from")
@@ -374,6 +471,7 @@ struct LockEditor: View {
                         set: { on in if on { lock.window.days.insert(d) } else { lock.window.days.remove(d) } }
                     ))
                     .toggleStyle(.button)
+                    .disabled(!offers { if !$0.window.days.insert(d).inserted { $0.window.days.remove(d) } })
                 }
             }
         }

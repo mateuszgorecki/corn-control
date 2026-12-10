@@ -6,7 +6,7 @@
 # The sandboxed test runner can't reach the daemon, so this script writes `cornctl status`, `list` and
 # `filters` into a feed file every second and the test reads it.
 # Takes about 2.5 min (a 1-minute delay unlock). Leaves screenshots of the list, the editor (top, bottom,
-# a refused save), the unlock sheets (delay, text, a long hidden challenge), the menu, the app menu, the filters, the
+# a locked block's stricter-only editor), the unlock sheets (delay, text, a long hidden challenge), the menu, the app menu, the filters, the
 # filter editor and a filter's unlock sheet in OUT (default: a temp dir, printed at the end), next to the
 # xcresult.
 #
@@ -106,7 +106,7 @@ TEST_RUNNER_CORN_DEV_DIR="$store" TEST_RUNNER_CORNCTL_FEED="$feed" \
 
 # Screenshots: the test's named attachments, out of the result bundle.
 xcrun xcresulttool export attachments --path "$out/ui-test.xcresult" --output-path "$work/attachments" >/dev/null
-for name in list editor editor-schedule-lock editor-refused unlock-delay unlock-text unlock-long unlock-hidden menu \
+for name in list editor editor-schedule-lock editor-locked unlock-delay unlock-text unlock-long unlock-hidden menu \
   app-menu filters filter-editor filter-unlock; do
   file="$(jq -r --arg n "$name" '.[].attachments[] | select(.suggestedHumanReadableName | startswith($n + "_")) | .exportedFileName' \
     "$work/attachments/manifest.json" | head -1)"

@@ -69,6 +69,8 @@ struct BlockRow: View {
             ))
             .toggleStyle(.switch)
             .labelsHidden()
+            // Switching a locked block off loosens it: only switching on is offered until it is unlocked.
+            .disabled(block.enabled && status?.lock.isLocked == true)
             .accessibilityIdentifier("block.toggle.\(block.name)")
             VStack(alignment: .leading, spacing: 2) {
                 Text(block.name).font(.headline)

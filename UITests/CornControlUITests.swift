@@ -48,45 +48,66 @@ final class CornControlUITests: XCTestCase {
             XCTAssertTrue(wait { self.cornctl().contains(part) }, "\(part) missing in:\n\(cornctl())")
         }
 
-        // Switching the locked block off is refused in the list, which offers to unlock it.
-        press(app.checkBoxes["block.toggle.Focus"])
-        let listMessage = app.staticTexts["list.message"]
-        XCTAssertTrue(listMessage.waitForExistence(timeout: 5))
-        XCTAssertEqual(listMessage.value as? String, "Refused: Focus is locked and this change loosens it; unlock it first")
-        XCTAssertTrue(app.buttons["list.unlock"].exists)
+        // The locked block can't be switched off in the list: switching it off would loosen it.
+        let toggle = element("block.toggle.Focus")
+        XCTAssertTrue(wait { !toggle.isEnabled })
         XCTAssertTrue(cornctl().contains("Focus: blocking"))
 
-        // Removing a site from the locked block is refused with the daemon's words; the editor offers to
-        // unlock (which starts the delay); adding a site works.
+        // Its editor opens stricter-only: no removals, no new exceptions, no switching off, no delete;
+        // removing an exception stays offered. A shortened segment is flagged before Save, which stays
+        // disabled until the change is taken back.
         press(app.buttons["block.edit.Focus"])
-        press(app.buttons["sites.remove.video.example"])
-        press(app.buttons["editor.save"])
-        let error = app.staticTexts["editor.error"]
-        XCTAssertTrue(error.waitForExistence(timeout: 5))
-        XCTAssertEqual(error.value as? String, "Refused: Focus is locked and this change loosens it; unlock it first")
-        shot("editor-refused", of: app.sheets.firstMatch)
-        press(app.buttons["editor.unlock"])
-        let countdown = app.staticTexts["unlock.countdown"]
-        XCTAssertTrue(countdown.waitForExistence(timeout: 5))
-        assertCountdown(countdown)
-        app.buttons["unlock.close"].click()
-        XCTAssertTrue(wait { !countdown.exists })
-        press(app.buttons["editor.cancel"])
-        press(app.buttons["block.edit.Focus"])
+        let banner = app.staticTexts["editor.locked"]
+        XCTAssertTrue(banner.waitForExistence(timeout: 5))
+        for id in ["sites.remove.video.example", "sites.remove.social.example", "apps.remove.Calculator.app (com.apple.calculator)",
+                   "exceptions.add", "segment.0.remove", "editor.delete"] {
+            assertDisabled(app.buttons[id])
+        }
+        assertDisabled(element("editor.enabled"))
+        reveal(app.staticTexts["exceptions.locked"])
+        reveal(app.buttons["exceptions.remove.social.example/help"])
+        XCTAssertTrue(app.buttons["exceptions.remove.social.example/help"].isEnabled)
+        let save = app.buttons["editor.save"]
+        replace(app.textFields["segment.0.to"], with: "23:00")
+        let loosens = app.staticTexts["schedule.loosens"]
+        XCTAssertTrue(loosens.waitForExistence(timeout: 5))
+        XCTAssertEqual(loosens.value as? String, "This loosens a locked block")
+        XCTAssertTrue(app.buttons["schedule.unlock"].exists)
+        XCTAssertFalse(save.isEnabled)
+        shot("editor-locked", of: app.sheets.firstMatch)
+        replace(app.textFields["segment.0.to"], with: "24:00")
+        XCTAssertTrue(wait { !loosens.exists })
+        XCTAssertTrue(save.isEnabled)
+
+        // Adding a site saves without an unlock.
         type("news.example", into: app.textViews["sites.input"])
         press(app.buttons["sites.add"])
-        press(app.buttons["editor.save"])
-        XCTAssertTrue(wait { !self.app.buttons["editor.save"].exists })
+        press(save)
+        XCTAssertTrue(wait { !save.exists }, app.staticTexts["editor.error"].value as? String ?? "editor still open")
         XCTAssertTrue(wait { self.cornctl().contains("news.example") }, cornctl())
 
-        // Delay unlock: the countdown shows, and once it ends the site can be removed.
-        press(app.buttons["block.unlock.Focus"])
+        // The banner offers a delay unlock: once the countdown ends, the same editor offers full editing
+        // and the site can be removed.
+        press(app.buttons["block.edit.Focus"])
+        XCTAssertTrue(banner.waitForExistence(timeout: 5))
+        press(app.buttons["editor.locked.unlock"])
+        let countdown = app.staticTexts["unlock.countdown"]
         XCTAssertTrue(countdown.waitForExistence(timeout: 5))
         assertCountdown(countdown)
         shot("unlock-delay", of: app.sheets.firstMatch)
         XCTAssertTrue(app.staticTexts["unlock.unlocked"].waitForExistence(timeout: 90))
         press(app.buttons["unlock.close"])
-        press(app.buttons["block.edit.Focus"])
+        XCTAssertTrue(wait { !banner.exists })
+        for id in ["sites.remove.video.example", "apps.remove.Calculator.app (com.apple.calculator)", "segment.0.remove",
+                   "editor.delete"] {
+            reveal(app.buttons[id])
+            XCTAssertTrue(app.buttons[id].isEnabled, id)
+        }
+        reveal(element("editor.enabled"))
+        XCTAssertTrue(element("editor.enabled").isEnabled)
+        XCTAssertFalse(app.staticTexts["exceptions.locked"].exists)
+        type("social.example/about", into: app.textViews["exceptions.input"])
+        XCTAssertTrue(app.buttons["exceptions.add"].isEnabled)
         press(app.buttons["sites.remove.video.example"])
         press(app.buttons["editor.save"])
         XCTAssertTrue(wait { !self.app.buttons["editor.save"].exists })
@@ -94,6 +115,7 @@ final class CornControlUITests: XCTestCase {
             let out = self.cornctl()
             return out.contains("Focus: blocking") && out.contains("news.example") && !out.contains("video.example")
         }, cornctl())
+        XCTAssertTrue(toggle.isEnabled)
 
         // Random-text lock: paste is refused, a wrong entry clears the field, the right text unlocks.
         press(app.buttons["list.new"])
@@ -251,6 +273,17 @@ final class CornControlUITests: XCTestCase {
 
     // MARK: Helpers
 
+    /// The element with `identifier`, whatever its type (a toggle shows as a checkbox or a switch).
+    func element(_ identifier: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+    }
+
+    /// Scrolls `element` into view and checks it can't be used.
+    func assertDisabled(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+        reveal(element)
+        XCTAssertFalse(element.isEnabled, "\(element) should be disabled", file: file, line: line)
+    }
+
     /// A delay of 1 minute shows `1:00` in its first second, then `0:59` down to `0:00`.
     func assertCountdown(_ countdown: XCUIElement) {
         let value = countdown.value as? String ?? ""
@@ -348,6 +381,9 @@ final class CornControlUITests: XCTestCase {
         let sheet = app.sheets.firstMatch
         if sheet.exists, sheet.scrollViews.firstMatch.exists {
             let scroll = sheet.scrollViews.firstMatch
+            // Outside the form (a banner or the footer): nothing to scroll.
+            let id = element.identifier
+            if !id.isEmpty, !scroll.descendants(matching: element.elementType).matching(identifier: id).firstMatch.exists { return }
             for _ in 0..<40 {
                 let f = element.frame, v = scroll.frame
                 if f.minY >= v.minY && f.maxY <= v.maxY { break }
