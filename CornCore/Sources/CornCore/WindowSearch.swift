@@ -11,6 +11,10 @@ public protocol WindowTree {
     /// The child list; `[]` for a node that demonstrably has no children, `nil` when the list can't be
     /// read (an error or a value that is no list), which is no proof that nothing is below.
     func children(_ node: Node) throws -> [Node]?
+    /// `AXParent`; `nil` at the top or when it can't be read.
+    func parent(_ node: Node) throws -> Node?
+    /// The two nodes are the same element.
+    func same(_ a: Node, _ b: Node) -> Bool
 }
 
 /// A breadth-first walk of one window that stops at web areas (their content is the page, not the
@@ -65,6 +69,42 @@ public struct WindowSearch<Node> {
     public static func isBrowserUI(_ url: String) -> Bool {
         guard let u = URL(string: url), u.scheme?.lowercased() == "chrome", let host = u.host?.lowercased() else { return false }
         return host.hasSuffix(".top-chrome") || (["global", "browser"].contains(host) && u.path.hasPrefix("/content/"))
+    }
+
+    /// Parent steps `focusedPageURL` takes at most.
+    public static var ancestorBudget: Int { 200 }
+
+    /// `AXURL` of the page that holds the app's focused element, when the walk from the window can't
+    /// reach it: some browsers (Yab after a tab switch) host the page's web area out of process and
+    /// list it as nobody's child, yet its parents still lead to the window. The page is the outermost
+    /// web area between `focused` and `window` (an inner one is a frame). `nil` unless that chain ends
+    /// at `window` and the outermost web area has a URL that is no browser UI.
+    public static func focusedPageURL<Tree: WindowTree>(focused: Node, window: Node, in tree: Tree) throws -> String?
+    where Tree.Node == Node {
+        var node: Node? = focused
+        // The URL of the outermost web area so far; replaced by every web area further up.
+        var pageURL: String?
+        for _ in 0 ..< ancestorBudget {
+            guard let n = node else { return nil }
+            if tree.same(n, window) {
+                guard let pageURL, !isBrowserUI(pageURL) else { return nil }
+                return pageURL
+            }
+            if try tree.role(n) == "AXWebArea" { pageURL = try tree.url(n) }
+            node = try tree.parent(n)
+        }
+        return nil
+    }
+
+    /// `webArea`, or the page of the app's focused element (`focusedPageURL`) when the walk found no
+    /// page URL. `focused` is asked only then.
+    public func webArea<Tree: WindowTree>(window: Node, focused: () throws -> Node?, in tree: Tree) throws -> WindowSnapshot.WebArea
+    where Tree.Node == Node {
+        if webAreaURL == nil, let node = try focused(),
+           let url = try Self.focusedPageURL(focused: node, window: window, in: tree) {
+            return .url(url)
+        }
+        return webArea
     }
 
     /// What the walk says about the page content, for `WindowSnapshot.webArea`.

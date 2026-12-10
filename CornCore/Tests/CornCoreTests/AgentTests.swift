@@ -485,6 +485,8 @@ import Testing
         func role(_ node: String) throws -> String? { roles[node] }
         func url(_ node: String) throws -> String? { urls[node] }
         func children(_ node: String) throws -> [String]? { unreadable.contains(node) ? nil : children[node] ?? [] }
+        func parent(_ node: String) throws -> String? { children.first { $0.value.contains(node) }?.key }
+        func same(_ a: String, _ b: String) -> Bool { a == b }
     }
 
     static let browser = Tree(roles: ["w": "AXWindow", "tb": "AXToolbar", "bar": "AXComboBox", "g": "AXGroup", "page": "AXWebArea"],
