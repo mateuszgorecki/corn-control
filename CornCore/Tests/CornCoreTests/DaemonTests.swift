@@ -236,7 +236,10 @@ import Testing
         let night = c.status(at: t0)
         #expect(night.blocks.map(\.activity) == [.metering(remaining: 600), .blocking, .disabled])
         #expect(night.blocks.map(\.lock) == [.none, .locked, .none])
-        #expect(c.status(at: local(2026, 12, 1, 10, 0)).blocks[0].activity == .inactive)
+        #expect(night.blocks.map(\.next) == [ScheduleChange(at: local(2026, 12, 2, 0, 0), then: .inactive), nil, nil])
+        let morning = c.status(at: local(2026, 12, 1, 10, 0)).blocks[0]
+        #expect(morning.activity == .inactive)
+        #expect(morning.next == ScheduleChange(at: local(2026, 12, 1, 17, 0), then: .allowance(minutes: 10)))
     }
 }
 

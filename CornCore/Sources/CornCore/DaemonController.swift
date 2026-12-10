@@ -134,7 +134,8 @@ public struct DaemonController: Sendable {
             } else {
                 activity = .inactive
             }
-            return BlockStatus(id: b.id, name: b.name, activity: activity, lock: lockStatus(b, at: now))
+            let next = b.nextChange(at: now, usedUp: activity == .allowanceUsedUp, clock: clock)
+            return BlockStatus(id: b.id, name: b.name, activity: activity, lock: lockStatus(b, at: now), next: next)
         }
         let filters = state.configuration.filters.map {
             FilterStatus(id: $0.id, name: $0.name, enabled: $0.enabled, lock: lockStatus($0, at: now))

@@ -12,6 +12,8 @@ final class DaemonModel {
     let client: DaemonClient
     var configuration = Configuration()
     var status: StatusReport?
+    /// How far the daemon's trusted time was ahead of this Mac's clock at the last status.
+    private var daemonOffset: TimeInterval = 0
     /// Why the daemon can't be reached, `nil` while it answers.
     var unreachable: String?
     /// The daemon's answer to the last change made from the block list (refusals included).
@@ -41,6 +43,9 @@ final class DaemonModel {
         Task { await poll() }
     }
 
+    /// The daemon's time at local time `date`, so countdowns tick on between status polls.
+    func daemonTime(at date: Date = .now) -> Date { date.addingTimeInterval(daemonOffset) }
+
     var activeBlocks: [BlockStatus] { status?.blocks.filter(\.isActive) ?? [] }
 
     func status(of id: UUID) -> BlockStatus? { status?.blocks.first { $0.id == id } }
@@ -66,7 +71,10 @@ final class DaemonModel {
 
     /// Reloads status and configuration.
     func refresh() async {
-        if case let .status(report) = await send(.status, quiet: true) { status = report }
+        if case let .status(report) = await send(.status, quiet: true) {
+            status = report
+            daemonOffset = report.at.timeIntervalSinceNow
+        }
         if case let .snapshot(state) = await send(.snapshot, quiet: true) { configuration = state.configuration }
         if case .done? = status?.uninstall { onUninstalled?() }
     }

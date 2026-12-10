@@ -160,12 +160,16 @@ public struct BlockStatus: Codable, Hashable, Sendable {
     public var name: String
     public var activity: Activity
     public var lock: LockStatus
+    /// When the activity next changes by the schedule and what follows; `nil` when nothing changes, or from a
+    /// daemon that doesn't say.
+    public var next: ScheduleChange?
 
-    public init(id: UUID, name: String, activity: Activity, lock: LockStatus) {
+    public init(id: UUID, name: String, activity: Activity, lock: LockStatus, next: ScheduleChange? = nil) {
         self.id = id
         self.name = name
         self.activity = activity
         self.lock = lock
+        self.next = next
     }
 
     public var isActive: Bool {
