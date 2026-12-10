@@ -197,7 +197,10 @@ public struct DaemonController: Sendable {
         if b.alwaysLocked { return .permanent }
         if b.lock == .none && b.lockWindow == nil { return .none }
         let s = state.lockState(b.id)
-        if !engine.isLocked(b, state: s, at: now) { return .unlocked(until: s.unlockedUntil) }
+        if !engine.isLocked(b, state: s, at: now) {
+            // `tick` has turned an older daemon's window into an unlock with no end by now.
+            return s.isUnlocked(at: now, observed: engine.observed) ? .unlocked(until: nil, untilLockedAgain: true) : .unlocked(until: nil)
+        }
         if s.challenge != nil { return .challenge }
         if case let .delay(minutes) = b.lock, let requested = s.unlockRequestedAt {
             return .waiting(until: requested.addingTimeInterval(TimeInterval(minutes * 60)))
@@ -290,6 +293,11 @@ public struct DaemonController: Sendable {
             }
         case let .unlock(ref, text):
             return unlock(ref, text: text, at: now, rng: &rng)
+        case let .lock(ref):
+            switch find(ref) {
+            case let .found(i): return lockAgain(state.configuration.blocks[i], at: now)
+            case let .failed(reply): return reply
+            }
         case let .importConfiguration(new):
             return importConfiguration(new, at: now)
         case let .saveBlock(block):
@@ -314,6 +322,11 @@ public struct DaemonController: Sendable {
         case let .unlockFilter(ref, text):
             switch findFilter(ref) {
             case let .found(i): return unlock(state.configuration.filters[i], text: text, at: now, rng: &rng)
+            case let .failed(reply): return reply
+            }
+        case let .lockFilter(ref):
+            switch findFilter(ref) {
+            case let .found(i): return lockAgain(state.configuration.filters[i], at: now)
             case let .failed(reply): return reply
             }
         case .refreshFilters:
@@ -397,17 +410,17 @@ public struct DaemonController: Sendable {
         do {
             if let text {
                 try engine.submit(text, for: block, state: &s, at: now)
-                return .done("\(block.name) unlocked until \(Self.time(s.unlockedUntil))")
+                return .done(Self.unlockedText(block.name))
             }
             if !engine.isLocked(block, state: s, at: now) {
-                return .done("\(block.name) is already unlocked" + (s.unlockedUntil.map { " until \(Self.time($0))" } ?? ""))
+                return .done("\(block.name) is already unlocked")
             }
             switch try engine.requestUnlock(block, state: &s, at: now, rng: &rng) {
             case .none:
-                return .done("\(block.name) unlocked until \(Self.time(s.unlockedUntil))")
+                return .done(Self.unlockedText(block.name))
             case let .wait(until):
                 if engine.tick(block, state: &s, at: now) {
-                    return .done("\(block.name) unlocked until \(Self.time(s.unlockedUntil))")
+                    return .done(Self.unlockedText(block.name))
                 }
                 return .done("unlock requested; \(block.name) can be loosened from \(Self.time(until))")
             case let .typeText(challenge, _, _):
@@ -421,6 +434,26 @@ public struct DaemonController: Sendable {
             case .permanent: return .refused("\(block.name) stays locked and can't be unlocked")
             }
         }
+    }
+
+    static func unlockedText(_ name: String) -> String { "\(name) unlocked until you lock it again" }
+
+    /// Locks a block or filter again: ends its unlock or cancels a pending one. Always allowed (it tightens);
+    /// the configured lock then holds as it is.
+    mutating func lockAgain(_ item: some Lockable, at now: Date) -> DaemonReply {
+        if item.alwaysLocked { return .done("\(item.name) is always locked") }
+        if item.lock == .none && item.lockWindow == nil { return .done("\(item.name) has no lock") }
+        var s = state.lockState(item.id)
+        let wasUnlocked = s.isUnlocked(at: now, observed: engine.observed)
+        let wasPending = s.unlockRequestedAt != nil || s.challenge != nil
+        engine.lockAgain(&s)
+        state.locks[item.id] = nil
+        if wasUnlocked { return .done("\(item.name) locked again") }
+        if wasPending { return .done("unlock of \(item.name) cancelled; it stays locked") }
+        if !engine.isLocked(item, state: s, at: now) {
+            return .done("\(item.name) is not unlocked; its lock window allows changes now")
+        }
+        return .done("\(item.name) is already locked")
     }
 
     /// Creates `block`, or replaces the block with its ID if the lock rules allow the edit.

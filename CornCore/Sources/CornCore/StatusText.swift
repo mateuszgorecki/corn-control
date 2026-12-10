@@ -38,7 +38,8 @@ public enum StatusText {
         switch l {
         case .none: "no lock"
         case .locked: "locked"
-        case let .unlocked(until):
+        case .unlocked(_, true?): "unlocked · lock again any time"
+        case let .unlocked(until, _):
             until.map { "unlocked until \(clock($0, now: now, calendar: calendar)) (\(duration($0.timeIntervalSince(now))) left)" }
                 ?? "unlockable now (lock window)"
         case let .waiting(until): "unlocks at \(clock(until, now: now, calendar: calendar)) (in \(duration(until.timeIntervalSince(now))))"

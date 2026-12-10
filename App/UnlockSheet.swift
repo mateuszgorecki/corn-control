@@ -126,7 +126,10 @@ struct UnlockSheet: View {
                     .accessibilityIdentifier("unlock.countdown")
             }
             Text("from \(until.formatted(date: .omitted, time: .standard))").foregroundStyle(.secondary)
-        case let .unlocked(until):
+        case .unlocked(_, true?):
+            Text("Unlocked: you can loosen it now, until you lock it again.")
+                .accessibilityIdentifier("unlock.unlocked")
+        case let .unlocked(until, _):
             Text(until.map { "Unlocked until \($0.formatted(date: .omitted, time: .shortened)): you can loosen it now." }
                  ?? "Unlockable now (lock window): you can loosen it now.")
                 .accessibilityIdentifier("unlock.unlocked")

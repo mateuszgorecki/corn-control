@@ -10,6 +10,8 @@ public enum DaemonRequest: Codable, Hashable, Sendable {
     case setEnabled(block: String, enabled: Bool)
     /// Starts an unlock, or answers a random-text challenge when `text` is given.
     case unlock(block: String, text: String?)
+    /// Locks a block again: ends its unlock or cancels a pending one (always allowed, it tightens).
+    case lock(block: String)
     /// Replaces the whole configuration; every changed or removed block goes through the lock rules.
     case importConfiguration(Configuration)
     /// Creates a block, or replaces the block with the same ID through the lock rules.
@@ -25,6 +27,8 @@ public enum DaemonRequest: Codable, Hashable, Sendable {
     /// Switches a filter on (always allowed) or off (needs an unlock if it is locked).
     case setFilterEnabled(filter: String, enabled: Bool)
     case unlockFilter(filter: String, text: String?)
+    /// Locks a filter again, like `lock` for a block.
+    case lockFilter(filter: String)
     /// Fetches the lists of every filter that is on now, instead of at their next refresh.
     case refreshFilters
     /// Takes over from `corn-control-macos.sh` (`ScriptMigration`); `status` follows its progress.
@@ -149,8 +153,11 @@ public struct BlockStatus: Codable, Hashable, Sendable {
         /// No lock and no lock window.
         case none
         case locked
-        /// Loosening is allowed; `until` is `nil` when a lock window alone allows it right now.
-        case unlocked(until: Date?)
+        /// Loosening is allowed. `untilLockedAgain` is true for an unlock with no end, which lasts until the
+        /// block is locked again (`until` is then `nil`, so an older app shows it without a time); otherwise
+        /// `until` is the end of an older daemon's unlock window, or `nil` when a lock window alone allows
+        /// loosening right now.
+        case unlocked(until: Date?, untilLockedAgain: Bool? = nil)
         /// A delay unlock is counting down.
         case waiting(until: Date)
         /// A random-text challenge is waiting for an answer.

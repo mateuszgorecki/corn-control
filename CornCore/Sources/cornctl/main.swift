@@ -13,7 +13,9 @@ let usage = """
       add-site BLOCK RULE          Add a web rule (always allowed: it tightens the block).
       remove-site BLOCK RULE       Remove a web rule (needs an unlock if the block is locked).
       enable BLOCK | disable BLOCK
-      unlock BLOCK [--text TEXT]   Start an unlock; answer a random-text challenge with --text.
+      unlock BLOCK [--text TEXT]   Start an unlock; answer a random-text challenge with --text. An unlock has
+                                   no end: the block stays unlocked until it is locked again.
+      lock BLOCK                   Lock a block again: end its unlock or cancel a pending one (always allowed).
       import --from FILE           Replace the configuration with FILE (JSON); locked blocks and filters can't
                                    get looser. A file without filters keeps the current ones.
       filters                      All filters: on or off, lock, list sources (last refresh, entries, last
@@ -21,6 +23,7 @@ let usage = """
       filters enable FILTER | filters disable FILTER
                                    Switch a filter on (always allowed) or off (needs an unlock if it is locked).
       filters unlock FILTER [--text TEXT]
+      filters lock FILTER          Lock a filter again.
       filters refresh              Fetch the lists of the filters that are on now.
       not-browsers                 Apps (bundle IDs) marked as not a browser: never read, metered or closed as one.
       not-browsers add BUNDLE_ID   Mark an app as not a browser (refused while any block is locked).
@@ -102,7 +105,8 @@ func describe(_ lock: BlockStatus.LockStatus) -> String {
     switch lock {
     case .none: "no lock"
     case .locked: "locked"
-    case let .unlocked(until): until.map { "unlocked until \(time($0))" } ?? "unlockable now (lock window)"
+    case .unlocked(_, true?): "unlocked · lock again any time"
+    case let .unlocked(until, _): until.map { "unlocked until \(time($0))" } ?? "unlockable now (lock window)"
     case let .waiting(until): "unlock pending, changes allowed from \(time(until))"
     case .challenge: "unlock challenge pending"
     case .permanent: "always locked"
@@ -240,6 +244,9 @@ func filters(_ args: inout [String], _ client: DaemonClient) throws {
         } else {
             printMessage(reply)
         }
+    case "lock":
+        let a = try positional(&args, "FILTER")
+        printMessage(try send(.lockFilter(filter: a[0]), client))
     case "refresh":
         try noMoreArguments(args)
         printMessage(try send(.refreshFilters, client))
@@ -370,6 +377,9 @@ do {
         let text = try value(after: "--text", in: &args)
         let a = try positional(&args, "BLOCK")
         printMessage(try send(.unlock(block: a[0], text: text), client))
+    case "lock":
+        let a = try positional(&args, "BLOCK")
+        printMessage(try send(.lock(block: a[0]), client))
     case "import":
         try importConfiguration(&args, client)
     case "filters":

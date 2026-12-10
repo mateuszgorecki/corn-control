@@ -10,7 +10,7 @@ import Testing
 
     func controller(_ blocks: [Block], filters: [Filter] = []) -> DaemonController {
         DaemonController(state: DaemonState(configuration: Configuration(blocks: blocks, filters: filters)),
-                         engine: LockEngine(clock: warsaw, unlockedDuration: 15 * 60), lastUsageReport: t0)
+                         engine: LockEngine(clock: warsaw), lastUsageReport: t0)
     }
 
     func uninstall(_ c: inout DaemonController) -> DaemonReply { c.handle(.requestUninstall, at: t0) }
@@ -63,7 +63,8 @@ import Testing
         guard case .done = c.handle(.unlockFilter(filter: "Adult", text: nil), at: t0) else { Issue.record("unlock"); return }
         let unlocked = t0.addingTimeInterval(60)
         guard case .done = c.handle(.requestUninstall, at: unlocked) else { Issue.record("uninstall while unlocked"); return }
-        // The unlock runs out (15 minutes) before the cooldown ends: the filter is locked again.
+        // The filter is locked again by hand before the cooldown ends.
+        #expect(c.handle(.lockFilter(filter: "Adult"), at: unlocked.addingTimeInterval(60)) == .done("Adult locked again"))
         let end = unlocked.addingTimeInterval(ResolverCooldown.standard)
         #expect(c.finishUninstall(at: end) { _ in } == "uninstalling stopped: the Adult filter is on and locked; uninstall after unlocking it")
         #expect(c.state.uninstall == nil)

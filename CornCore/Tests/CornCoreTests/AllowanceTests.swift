@@ -4,7 +4,7 @@ import Testing
 
 @Suite struct AllowanceTests {
     let t0 = local(2026, 12, 1, 18, 0)  // Tuesday
-    let engine = LockEngine(clock: warsaw, unlockedDuration: 15 * 60)
+    let engine = LockEngine(clock: warsaw)
 
     /// Tuesday 17:00–23:00 with 5 minutes per segment.
     func evening(lock: Lock = .none, reset: AllowanceReset = .segment) -> Block {
