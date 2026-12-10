@@ -192,6 +192,60 @@ struct RecordedWindow: WindowTree {
         #expect(try window.read(beside: true) == .unreadable)
     }
 
+    /// Regression: a node whose role can't be read may be the page's own web area, so a frame listed
+    /// below it is no proof of the page URL, and a field below it is no address bar proving an empty
+    /// window. Both windows stay unreadable.
+    @Test func evidenceBelowAnUnknownRoleIsNotTrusted() throws {
+        let frame = RecordedWindow("""
+        AXWindow/AXStandardWindow
+          ?
+            AXWebArea url=https://allowed.example/frame
+              AXLink APPFOCUS
+        """)
+        #expect(try WindowSearch(window: 0, in: frame).webArea == .unsearched)
+        #expect(try frame.read() == .unreadable)
+        #expect(try frame.read(beside: true) == .unreadable)
+        let field = RecordedWindow("""
+        AXWindow/AXStandardWindow
+          ?
+            AXTextField value=""
+        """)
+        let found = try WindowSearch(window: 0, in: field)
+        #expect(found.webArea == .unsearched && found.addressBar == nil)
+        #expect(try field.read(beside: true) == .unreadable)
+    }
+
+    /// An unknown role on the focused element's chain in another window says nothing about the window
+    /// being read: a settings window without a search field (empty only through "no web area" beside
+    /// a readable window) still reads empty.
+    @Test func unknownRoleInAnotherWindowKeepsTheSettingsWindowEmpty() throws {
+        let recorded = """
+        AXWindow/AXStandardWindow title="General"
+          AXGroup/AXHostingView
+            AXScrollArea
+              AXTable desc="Settings pages"
+          AXGroup/AXHostingView
+            AXButton desc="Check Now"
+        AXWindow/AXStandardWindow title="Other"
+          ?
+            AXWebArea url=https://allowed.example/frame
+              AXLink APPFOCUS
+        """
+        #expect(try RecordedWindow(recorded).read(beside: true) == .absent)
+    }
+
+    /// A focused element whose parents go on past `ancestorBudget` may still sit in this window.
+    @Test func endlessFocusChainIsUncertain() throws {
+        let depth = WindowSearch<Int>.ancestorBudget + 1
+        var lines = ["AXWindow/AXStandardWindow", "  AXGroup"]
+        lines.append(String(repeating: " ", count: 4) + "~AXGroup")
+        for level in 1 ..< depth { lines.append(String(repeating: " ", count: 4 + 2 * level) + "AXGroup") }
+        lines.append(String(repeating: " ", count: 4 + 2 * depth) + "AXLink APPFOCUS")
+        let window = RecordedWindow(lines.joined(separator: "\n"))
+        #expect(try WindowSearch(window: 0, in: window).webArea == .absent)
+        #expect(try window.read(beside: true) == .unreadable)
+    }
+
     /// Focus in a browser overlay (Chromium's address bar popup) is no page.
     @Test func focusedBrowserUIIsNoPage() throws {
         let recorded = Self.switched + "\n" + """
