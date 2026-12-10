@@ -14,9 +14,20 @@ devid=2222222222222222222222222222222222222222
 appledev=1111111111111111111111111111111111111111
 keychain="$work/Signing Keys/release keys.keychain-db"
 mkdir -p "$(dirname "$keychain")"; : >"$keychain"
-# The version and build number in project.yml: the stub's app carries them, so a version bump needs no change here.
-short="$(sed -nE 's/^ *MARKETING_VERSION: *"?([^"]*)"? *$/\1/p' "$root/project.yml" | head -1)"
-build="$(sed -nE 's/^ *CURRENT_PROJECT_VERSION: *"?([^"]*)"? *$/\1/p' "$root/project.yml" | head -1)"
+# release.sh runs from a throwaway git repo: a copy of the scripts and of project.yml with a synthetic version and
+# build number, four empty commits and no tags. So neither the checkout's tags nor its version change the result.
+short=9.8.7
+build=5
+repo="$work/repo"
+mkdir -p "$repo/scripts"
+cp "$root/scripts/release.sh" "$root/scripts/appcast.sh" "$root/scripts/release-notes.sh" "$repo/scripts/"
+sed -E -e "s/^( *MARKETING_VERSION:).*/\1 \"$short\"/" -e "s/^( *CURRENT_PROJECT_VERSION:).*/\1 \"$build\"/" \
+  "$root/project.yml" >"$repo/project.yml"
+grep -qx " *MARKETING_VERSION: \"$short\"" "$repo/project.yml" && grep -qx " *CURRENT_PROJECT_VERSION: \"$build\"" "$repo/project.yml" \
+  || { echo "release-test: can't set the version in the copy of project.yml" >&2; exit 1; }
+git_repo() { git -C "$repo" -c user.name=Example -c user.email=example@example.com -c commit.gpgsign=false -c tag.gpgsign=false "$@"; }
+git_repo init -q
+for n in 1 2 3 4; do git_repo commit -q --allow-empty -m "commit $n"; done
 fails=0
 fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
 
@@ -180,7 +191,7 @@ run() {
   # Nothing from the caller's release environment (a real key, PUBLISH) reaches the script under test.
   env -u SPARKLE_ED_KEY_FILE -u SPARKLE_BIN -u PUBLISH -u NOTARY_KEY -u NOTARY_KEY_ID -u NOTARY_ISSUER -u SIGN_IDENTITY \
     -u SIGN_KEYCHAIN PATH="$stub:$PATH" OUT="$work/out-$name" DEVELOPMENT_TEAM= DERIVED_DATA="$work/derived" "$@" \
-    "${script:-$root/scripts/release.sh}" >"$work/$name.out" 2>&1
+    "${script:-$repo/scripts/release.sh}" >"$work/$name.out" 2>&1
   status=$?
   set -e
   cmp -s "$work/search-list" "$work/search-list.before" || fail "$name: keychain search list not restored: $(tr '\n' ' ' <"$work/search-list")"
@@ -328,10 +339,10 @@ run badkey "${notary[@]}" SPARKLE_ED_KEY_FILE="$work/keys/missing"
 #     built when the release or the tag exists (also only on GitHub), when GitHub doesn't have the current commit,
 #     without the key or notarization, or for any other PUBLISH value.
 # The notes: the pull requests merged after the latest release (v0.1.0 at HEAD~2) up to HEAD, synthetic titles.
-prev=(STUB_PREV_TAG=v0.1.0 STUB_PREV_SHA="$(git -C "$root" rev-parse HEAD~2)")
-printf '%s\t%s\t%s\n' "$(git -C "$root" rev-parse HEAD)" 41 "Ship the tool, thanks @example-user" \
-  "$(git -C "$root" rev-parse HEAD~1)" 40 "Fix the @mention-looking title" \
-  "$(git -C "$root" rev-parse HEAD~3)" 39 "Merged before the latest release" \
+prev=(STUB_PREV_TAG=v0.1.0 STUB_PREV_SHA="$(git -C "$repo" rev-parse HEAD~2)")
+printf '%s\t%s\t%s\n' "$(git -C "$repo" rev-parse HEAD)" 41 "Ship the tool, thanks @example-user" \
+  "$(git -C "$repo" rev-parse HEAD~1)" 40 "Fix the @mention-looking title" \
+  "$(git -C "$repo" rev-parse HEAD~3)" 39 "Merged before the latest release" \
   0000000000000000000000000000000000000000 38 "Merged elsewhere" >"$work/prs.tsv"
 run publish "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1 "${prev[@]}"
 [[ $status == 0 ]] || { fail "publish: exit $status"; cat "$work/publish.out" >&2; }
@@ -345,7 +356,7 @@ want_notes="$(printf '%s\n' "## Changes" "" "- Fix the ＠mention-looking title 
 [[ "$(cat "$work/out-publish/release-notes.md" 2>/dev/null)" == "$want_notes" ]] \
   || fail "publish: the notes are \"$(cat "$work/out-publish/release-notes.md" 2>/dev/null)\", want \"$want_notes\""
 grep -q "@" "$work/out-publish/release-notes.md" 2>/dev/null && fail "publish: an @ in the notes"
-grep -q "release create .* --target $(git -C "$root" rev-parse HEAD)" "$work/gh.log" 2>/dev/null \
+grep -q "release create .* --target $(git -C "$repo" rev-parse HEAD)" "$work/gh.log" 2>/dev/null \
   || fail "publish: the release isn't made at the current commit"
 # No release yet: every pull request merged into HEAD's history. The notes can't be written (GitHub can't list the
 # pull requests, or the latest release isn't in HEAD's history): refused before anything is built.
@@ -376,6 +387,14 @@ for case in "exists:STUB_RELEASE_EXISTS=1:the GitHub Release v$short exists alre
   [[ -f "$work/xcodebuild.log" ]] && fail "$name: built before refusing"
   grep -q "release create" "$work/gh.log" 2>/dev/null && fail "$name: created a release"
 done
+# The tag exists here (only locally): refused before anything is built.
+git_repo tag "v$short"
+run local-tag "${notary[@]}" SPARKLE_ED_KEY_FILE="$key" SPARKLE_BIN="$sparkle_bin" PUBLISH=1 "${prev[@]}"
+[[ $status != 0 ]] && grep -qF "the tag v$short exists already: raise the version" "$work/local-tag.out" \
+  || fail "local-tag: must refuse: $(tail -1 "$work/local-tag.out")"
+[[ -f "$work/xcodebuild.log" ]] && fail "local-tag: built before refusing"
+grep -q "release create" "$work/gh.log" 2>/dev/null && fail "local-tag: created a release"
+git_repo tag -d "v$short" >/dev/null
 run publish-nokey "${notary[@]}" PUBLISH=1
 [[ $status != 0 ]] && grep -q "PUBLISH=1 needs SPARKLE_ED_KEY_FILE" "$work/publish-nokey.out" || fail "publish-nokey: must refuse"
 run publish-plain SIGN_IDENTITY="$appledev" SPARKLE_ED_KEY_FILE="$key" PUBLISH=1
@@ -408,11 +427,11 @@ done
 #     integer is refused before building (a copy of the scripts with its own project.yml).
 run version "${notary[@]}" STUB_BUILD=$((build + 1))
 [[ $status != 0 ]] && grep -q "built app is version \"$short\" build \"$((build + 1))\"" "$work/version.out" || fail "version: must refuse"
-mkdir -p "$work/repo/scripts"
-cp "$root/scripts/release.sh" "$root/scripts/appcast.sh" "$root/scripts/release-notes.sh" "$work/repo/scripts/"
+mkdir -p "$work/bad-build/scripts"
+cp "$repo/scripts/"*.sh "$work/bad-build/scripts/"
 for bad in '"2.1"' '"0"' '"b5"' '""'; do
-  sed -E "s/^( *CURRENT_PROJECT_VERSION:).*/\1 $bad/" "$root/project.yml" >"$work/repo/project.yml"
-  script="$work/repo/scripts/release.sh" run build-number "${notary[@]}"
+  sed -E "s/^( *CURRENT_PROJECT_VERSION:).*/\1 $bad/" "$repo/project.yml" >"$work/bad-build/project.yml"
+  script="$work/bad-build/scripts/release.sh" run build-number "${notary[@]}"
   [[ $status != 0 ]] && grep -q "CURRENT_PROJECT_VERSION .* isn't an integer" "$work/build-number.out" \
     || fail "build-number $bad: must refuse: $(cat "$work/build-number.out")"
   [[ -f "$work/xcodebuild.log" ]] && fail "build-number $bad: built before refusing"

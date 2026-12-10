@@ -12,6 +12,11 @@ final class DaemonModel {
     let client: DaemonClient
     var configuration = Configuration()
     var status: StatusReport?
+    /// The daemon's time at the last status, tied to the monotonic clock.
+    private var anchor: DaemonTimeAnchor?
+    /// The daemon's time now, carried on from the last status by the monotonic clock; refreshed on every poll
+    /// (also while the menu bar item is open), so countdowns tick.
+    private(set) var now = Date()
     /// Why the daemon can't be reached, `nil` while it answers.
     var unreachable: String?
     /// The daemon's answer to the last change made from the block list (refusals included).
@@ -41,6 +46,10 @@ final class DaemonModel {
         Task { await poll() }
     }
 
+    /// The daemon's time now: the last status's time plus the monotonic time since (a change of this Mac's
+    /// wall clock doesn't move it); this Mac's clock before any status came in.
+    private func daemonTime() -> Date { anchor?.now(monotonic: DaemonTimeAnchor.monotonicNow()) ?? Date() }
+
     var activeBlocks: [BlockStatus] { status?.blocks.filter(\.isActive) ?? [] }
 
     func status(of id: UUID) -> BlockStatus? { status?.blocks.first { $0.id == id } }
@@ -60,13 +69,17 @@ final class DaemonModel {
     private func poll() async {
         while true {
             await refresh()
+            now = daemonTime()
             try? await Task.sleep(for: .seconds(2))
         }
     }
 
     /// Reloads status and configuration.
     func refresh() async {
-        if case let .status(report) = await send(.status, quiet: true) { status = report }
+        if case let .status(report) = await send(.status, quiet: true) {
+            status = report
+            anchor = DaemonTimeAnchor(at: report.at, monotonic: DaemonTimeAnchor.monotonicNow())
+        }
         if case let .snapshot(state) = await send(.snapshot, quiet: true) { configuration = state.configuration }
         if case .done? = status?.uninstall { onUninstalled?() }
     }

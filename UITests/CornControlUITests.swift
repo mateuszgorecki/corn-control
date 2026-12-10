@@ -42,7 +42,10 @@ final class CornControlUITests: XCTestCase {
         replace(app.textFields["lock.delay"], with: "1")
         shot("editor-schedule-lock", of: app.sheets.firstMatch)
         press(app.buttons["editor.save"])
-        XCTAssertTrue(app.staticTexts["block.activity.Focus"].waitForExistence(timeout: 5))
+        let focusActivity = app.staticTexts["block.activity.Focus"]
+        XCTAssertTrue(focusActivity.waitForExistence(timeout: 5))
+        // Today's segment runs to midnight: the row says until when, with a countdown.
+        XCTAssertTrue(wait { (focusActivity.value as? String ?? "").hasPrefix("blocking until 00:00 · ") }, "\(focusActivity.value ?? "")")
         for part in ["Focus: blocking · locked", "social.example", "video.example",
                      "exceptions (1): social.example/help", "Calculator.app (com.apple.calculator)"] {
             XCTAssertTrue(wait { self.cornctl().contains(part) }, "\(part) missing in:\n\(cornctl())")
@@ -126,6 +129,7 @@ final class CornControlUITests: XCTestCase {
         replace(app.textFields["lock.length"], with: "8")
         press(app.buttons["editor.save"])
         XCTAssertTrue(app.buttons["block.unlock.Typing"].waitForExistence(timeout: 5))
+        XCTAssertTrue(wait { (self.app.staticTexts["block.activity.Typing"].value as? String) == "blocking (no end)" })
         press(app.buttons["block.unlock.Typing"])
         let challenge = app.staticTexts["unlock.challenge"]
         XCTAssertTrue(challenge.waitForExistence(timeout: 5))
@@ -173,8 +177,9 @@ final class CornControlUITests: XCTestCase {
         let item = app.statusItems.firstMatch
         XCTAssertTrue(item.waitForExistence(timeout: 5))
         item.click()
-        XCTAssertTrue(app.menuItems["Focus: active now: blocking"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.menuItems["Typing: active now: blocking"].exists)
+        let focusItem = app.menuItems.matching(NSPredicate(format: "title BEGINSWITH %@", "Focus: blocking until 00:00 · ")).firstMatch
+        XCTAssertTrue(focusItem.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.menuItems["Typing: blocking (no end)"].exists)
         XCTAssertTrue(app.menuItems["Open corn-control"].exists)
         // Updates: offered in the menu bar item and the app menu; a dev build never reaches the feed, so disabled.
         let updatesItem = item.menuItems["Check for Updates…"]
