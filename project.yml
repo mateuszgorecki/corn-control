@@ -11,8 +11,8 @@ settings:
   base:
     BUNDLE_ID_PREFIX: pl.mateusz.corncontrol
     # Sparkle compares CFBundleVersion: CURRENT_PROJECT_VERSION is an integer that only grows with every release.
-    MARKETING_VERSION: "0.2.3"
-    CURRENT_PROJECT_VERSION: "5"
+    MARKETING_VERSION: "0.2.4"
+    CURRENT_PROJECT_VERSION: "6"
     SWIFT_VERSION: "6.0"
     ENABLE_HARDENED_RUNTIME: YES
     CODE_SIGN_STYLE: Automatic
