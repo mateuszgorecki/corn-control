@@ -110,8 +110,15 @@ private struct StatisticsContent: View {
     /// The groups shown with every stop, by `StopGroups.Group.id`.
     @State private var expanded: Set<String> = []
     /// The bar segments under the pointer, for the tooltips.
-    @State private var hoveredDay: StatsChart.Point?
-    @State private var hoveredHour: StatsChart.Point?
+    @State private var hoveredDay: Hover?
+    @State private var hoveredHour: Hover?
+
+    /// The segment under the pointer, where the pointer is across the chart, and the chart's width.
+    struct Hover: Equatable {
+        var point: StatsChart.Point
+        var x: CGFloat
+        var width: CGFloat
+    }
 
     /// Series colors in a fixed order by block; blocks past them get generated hues (`StatsChart.color`).
     static let palette: [Color] = [.blue, .orange, .purple, .green, .pink, .indigo, .teal, .yellow, .red, .mint,
@@ -187,14 +194,6 @@ private struct StatisticsContent: View {
                         .foregroundStyle(by: .value("Block", p.block.uuidString))
                         .cornerRadius(2)
                 }
-                if let h = hoveredDay, let day = h.day {
-                    RuleMark(x: .value("Day", day, unit: .day))
-                        .foregroundStyle(.clear)
-                        .annotation(position: .top, spacing: 0,
-                                    overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))) {
-                            tooltip(h, when: day.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated)))
-                        }
-                }
             }
             .chartForegroundStyleScale(domain: domain, range: range)
             .chartXScale(domain: span)
@@ -214,6 +213,11 @@ private struct StatisticsContent: View {
             .chartLegend(.hidden)
             .frame(height: 170)
             .accessibilityIdentifier("stats.dailyChart")
+            .overlay(alignment: .topLeading) {
+                if let h = hoveredDay, let day = h.point.day {
+                    tooltip(h, when: day.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated)))
+                }
+            }
         }
         VStack(alignment: .leading, spacing: 6) {
             Text("By hour of the day").font(.headline)
@@ -223,14 +227,6 @@ private struct StatisticsContent: View {
                     BarMark(x: .value("Hour", Self.hours[p.hour ?? 0]), y: .value("Stops", p.stops))
                         .foregroundStyle(by: .value("Block", p.block.uuidString))
                         .cornerRadius(2)
-                }
-                if let h = hoveredHour, let hour = h.hour {
-                    RuleMark(x: .value("Hour", Self.hours[hour]))
-                        .foregroundStyle(.clear)
-                        .annotation(position: .top, spacing: 0,
-                                    overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))) {
-                            tooltip(h, when: "\(Self.hours[hour])–\(String(format: "%02d:59", hour))")
-                        }
                 }
             }
             .chartForegroundStyleScale(domain: domain, range: range)
@@ -252,12 +248,17 @@ private struct StatisticsContent: View {
             .chartLegend(.hidden)
             .frame(height: 120)
             .accessibilityIdentifier("stats.hourChart")
+            .overlay(alignment: .topLeading) {
+                if let h = hoveredHour, let hour = h.point.hour {
+                    tooltip(h, when: "\(Self.hours[hour])–\(String(format: "%02d:59", hour))")
+                }
+            }
         }
     }
 
-    /// A clear layer over a chart's plot that keeps `point` at the segment under the pointer (`find` gets the
+    /// A clear layer over a chart's plot that keeps `hover` at the segment under the pointer (`find` gets the
     /// pointer's place in the plot), `nil` once the pointer leaves.
-    func hover(_ proxy: ChartProxy, into point: Binding<StatsChart.Point?>,
+    func hover(_ proxy: ChartProxy, into hover: Binding<Hover?>,
                find: @escaping (CGFloat, CGFloat) -> StatsChart.Point?) -> some View {
         GeometryReader { geometry in
             Rectangle().fill(.clear).contentShape(Rectangle())
@@ -266,17 +267,21 @@ private struct StatisticsContent: View {
                     case let .active(location):
                         guard let frame = proxy.plotFrame else { return }
                         let origin = geometry[frame].origin
-                        point.wrappedValue = find(location.x - origin.x, location.y - origin.y)
+                        hover.wrappedValue = find(location.x - origin.x, location.y - origin.y).map {
+                            Hover(point: $0, x: location.x, width: geometry.size.width)
+                        }
                     case .ended:
-                        point.wrappedValue = nil
+                        hover.wrappedValue = nil
                     }
                 }
         }
     }
 
-    /// The hovered segment's block, stops and top sites and apps, `when` names its day or hour.
-    func tooltip(_ point: StatsChart.Point, when: String) -> some View {
-        let lines = StatsText.detail(StatsChart.detail(point, in: report, calendar: .current), appName: { Self.appName($0) })
+    /// The hovered segment's block, stops and top sites and apps, `when` names its day or hour; beside the
+    /// pointer, on the side of the chart with more room.
+    func tooltip(_ hover: Hover, when: String) -> some View {
+        let lines = StatsText.detail(StatsChart.detail(hover.point, in: report, calendar: .current), appName: { Self.appName($0) })
+        let right = hover.x < hover.width / 2
         return VStack(alignment: .leading, spacing: 2) {
             Text(lines[0]).fontWeight(.semibold)
             Text(when).foregroundStyle(.secondary)
@@ -289,6 +294,10 @@ private struct StatisticsContent: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(([lines[0], when] + lines.dropFirst()).joined(separator: "  "))
         .accessibilityIdentifier("stats.tooltip")
+        .fixedSize()
+        .padding(right ? .leading : .trailing, right ? hover.x + 12 : hover.width - hover.x + 12)
+        .frame(width: hover.width, alignment: right ? .leading : .trailing)
+        .allowsHitTesting(false)
     }
 
     // MARK: Blocks

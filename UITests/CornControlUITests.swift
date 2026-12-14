@@ -475,13 +475,11 @@ final class CornControlUITests: XCTestCase {
             XCTAssertFalse(app.staticTexts["stats.sites.Apps"].exists)
             // The recent stops and the grouped list (Today per block, else per day and block) collapse
             // the stop into one row of its block.
-            let recent = app.descendants(matching: .any)["stats.recent.0"]
-            XCTAssertTrue(recent.waitForExistence(timeout: 5))
-            XCTAssertTrue(recent.label.hasPrefix("Apps · 1 · "), "\(name): \(recent.label)")
-            XCTAssertFalse(app.descendants(matching: .any)["stats.recent.1"].exists)
-            let grouped = app.descendants(matching: .any)[name == "Today" ? "stats.grouped.0" : "stats.grouped.0.0"]
-            XCTAssertTrue(grouped.waitForExistence(timeout: 5), name)
-            XCTAssertTrue(grouped.label.hasPrefix("Apps · 1 · "), "\(name): \(grouped.label)")
+            // (A browser the daemon closed while the agent was silent can show as a group of its own.)
+            XCTAssertTrue(appsRow("stats.recent.").waitForExistence(timeout: 5), name)
+            XCTAssertEqual(appsRows("stats.recent.").count, 1, name)
+            XCTAssertTrue(appsRow("stats.grouped.").waitForExistence(timeout: 5), name)
+            XCTAssertEqual(appsRows("stats.grouped.").count, 1, name)
             XCTAssertEqual(app.descendants(matching: .any)["stats.day.0"].exists, name != "Today", name)
             XCTAssertTrue(app.descendants(matching: .any)["stats.dailyChart"].exists)
             // One legend entry per block with stops, by its own label.
@@ -500,9 +498,10 @@ final class CornControlUITests: XCTestCase {
         shot("statistics", of: app.windows["corn-control"])
 
         // A group opens to its stops: the app and the time.
-        let group = app.descendants(matching: .any)["stats.grouped.0.0"]
-        press(group)
-        let stop = app.descendants(matching: .any)["stats.grouped.0.0.stop.0"]
+        let group = appsRow("stats.grouped.")
+        scrollStatistics(to: group)
+        group.click()
+        let stop = app.descendants(matching: .any)["\(group.identifier).stop.0"]
         XCTAssertTrue(stop.waitForExistence(timeout: 5))
         XCTAssertTrue(stop.label.hasSuffix("  Calculator"), stop.label)
         shot("statistics-expanded", of: app.windows["corn-control"])
@@ -512,11 +511,31 @@ final class CornControlUITests: XCTestCase {
         XCTAssertTrue(wait { (apps.value as? String) == "1 stop · 0 sites · 1 app" })
         let chart = app.descendants(matching: .any)["stats.dailyChart"]
         let tooltip = app.descendants(matching: .any)["stats.tooltip"]
+        scrollStatistics(to: chart)
         chart.hover()
         XCTAssertTrue(tooltip.waitForExistence(timeout: 5))
         XCTAssertTrue(tooltip.label.hasPrefix("Apps · 1 stop  "), tooltip.label)
         XCTAssertTrue(tooltip.label.hasSuffix("  Apps: Calculator 1"), tooltip.label)
         shot("statistics-tooltip", of: app.windows["corn-control"])
+    }
+
+    /// The statistics' group rows of the "Apps" block whose identifiers start with `prefix`.
+    func appsRows(_ prefix: String) -> XCUIElementQuery {
+        app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND NOT identifier CONTAINS '.stop.' AND label BEGINSWITH 'Apps · 1 · '", prefix))
+    }
+
+    func appsRow(_ prefix: String) -> XCUIElement { appsRows(prefix).firstMatch }
+
+    /// Scrolls the statistics until `element` is inside the window's view of them.
+    func scrollStatistics(to element: XCUIElement) {
+        XCTAssertTrue(element.waitForExistence(timeout: 5), "\(element) missing")
+        let scroll = app.scrollViews.containing(.any, identifier: "stats.hourChart").firstMatch
+        for _ in 0..<60 {
+            let f = element.frame, v = scroll.frame
+            if f.minY >= v.minY && f.maxY <= v.maxY { break }
+            scroll.scroll(byDeltaX: 0, deltaY: f.minY < v.minY ? 40 : -40)
+        }
     }
 
     /// Scrolls the open sheet's form until `element` is inside it, then clicks it.
