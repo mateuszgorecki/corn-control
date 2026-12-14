@@ -107,6 +107,11 @@ struct StatisticsView: View {
 /// One report: the charts, the blocks' numbers and the recent stops.
 private struct StatisticsContent: View {
     let report: StatsReport
+    /// The groups shown with every stop, by `StopGroups.Group.id`.
+    @State private var expanded: Set<String> = []
+    /// The bar segments under the pointer, for the tooltips.
+    @State private var hoveredDay: StatsChart.Point?
+    @State private var hoveredHour: StatsChart.Point?
 
     /// Series colors in a fixed order by block; blocks past them get generated hues (`StatsChart.color`).
     static let palette: [Color] = [.blue, .orange, .purple, .green, .pink, .indigo, .teal, .yellow, .red, .mint,
@@ -128,6 +133,7 @@ private struct StatisticsContent: View {
                 }
                 blocks(labels)
                 recent(names)
+                grouped(names)
             }
             .padding()
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -175,13 +181,29 @@ private struct StatisticsContent: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Stopped attempts per day").font(.headline)
             legend(blocks)
-            Chart(daily, id: \.self) { p in
-                BarMark(x: .value("Day", p.day ?? span.lowerBound, unit: .day), y: .value("Stops", p.stops))
-                    .foregroundStyle(by: .value("Block", p.block.uuidString))
-                    .cornerRadius(2)
+            Chart {
+                ForEach(daily, id: \.self) { p in
+                    BarMark(x: .value("Day", p.day ?? span.lowerBound, unit: .day), y: .value("Stops", p.stops))
+                        .foregroundStyle(by: .value("Block", p.block.uuidString))
+                        .cornerRadius(2)
+                }
+                if let h = hoveredDay, let day = h.day {
+                    RuleMark(x: .value("Day", day, unit: .day))
+                        .foregroundStyle(.clear)
+                        .annotation(position: .top, spacing: 0,
+                                    overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))) {
+                            tooltip(h, when: day.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated)))
+                        }
+                }
             }
             .chartForegroundStyleScale(domain: domain, range: range)
             .chartXScale(domain: span)
+            .chartOverlay { proxy in
+                hover(proxy, into: $hoveredDay) { x, y in
+                    guard let date: Date = proxy.value(atX: x), let v: Double = proxy.value(atY: y) else { return nil }
+                    return StatsChart.segment(StatsChart.bar(daily, day: Calendar.current.startOfDay(for: date)), at: v)
+                }
+            }
             .chartXAxis {
                 AxisMarks(values: .stride(by: .day, count: report.days > 7 ? 5 : 1)) { _ in
                     AxisGridLine()
@@ -195,13 +217,31 @@ private struct StatisticsContent: View {
         }
         VStack(alignment: .leading, spacing: 6) {
             Text("By hour of the day").font(.headline)
-            Chart(StatsChart.hourly(report), id: \.self) { p in
-                BarMark(x: .value("Hour", Self.hours[p.hour ?? 0]), y: .value("Stops", p.stops))
-                    .foregroundStyle(by: .value("Block", p.block.uuidString))
-                    .cornerRadius(2)
+            let hourly = StatsChart.hourly(report)
+            Chart {
+                ForEach(hourly, id: \.self) { p in
+                    BarMark(x: .value("Hour", Self.hours[p.hour ?? 0]), y: .value("Stops", p.stops))
+                        .foregroundStyle(by: .value("Block", p.block.uuidString))
+                        .cornerRadius(2)
+                }
+                if let h = hoveredHour, let hour = h.hour {
+                    RuleMark(x: .value("Hour", Self.hours[hour]))
+                        .foregroundStyle(.clear)
+                        .annotation(position: .top, spacing: 0,
+                                    overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))) {
+                            tooltip(h, when: "\(Self.hours[hour])–\(String(format: "%02d:59", hour))")
+                        }
+                }
             }
             .chartForegroundStyleScale(domain: domain, range: range)
             .chartXScale(domain: Self.hours)
+            .chartOverlay { proxy in
+                hover(proxy, into: $hoveredHour) { x, y in
+                    guard let label: String = proxy.value(atX: x), let hour = Self.hours.firstIndex(of: label),
+                          let v: Double = proxy.value(atY: y) else { return nil }
+                    return StatsChart.segment(StatsChart.bar(hourly, hour: hour), at: v)
+                }
+            }
             .chartXAxis {
                 AxisMarks(values: Self.hours.enumerated().filter { $0.offset % 3 == 0 }.map(\.element)) {
                     AxisGridLine()
@@ -213,6 +253,42 @@ private struct StatisticsContent: View {
             .frame(height: 120)
             .accessibilityIdentifier("stats.hourChart")
         }
+    }
+
+    /// A clear layer over a chart's plot that keeps `point` at the segment under the pointer (`find` gets the
+    /// pointer's place in the plot), `nil` once the pointer leaves.
+    func hover(_ proxy: ChartProxy, into point: Binding<StatsChart.Point?>,
+               find: @escaping (CGFloat, CGFloat) -> StatsChart.Point?) -> some View {
+        GeometryReader { geometry in
+            Rectangle().fill(.clear).contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case let .active(location):
+                        guard let frame = proxy.plotFrame else { return }
+                        let origin = geometry[frame].origin
+                        point.wrappedValue = find(location.x - origin.x, location.y - origin.y)
+                    case .ended:
+                        point.wrappedValue = nil
+                    }
+                }
+        }
+    }
+
+    /// The hovered segment's block, stops and top sites and apps, `when` names its day or hour.
+    func tooltip(_ point: StatsChart.Point, when: String) -> some View {
+        let lines = StatsText.detail(StatsChart.detail(point, in: report, calendar: .current), appName: { Self.appName($0) })
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(lines[0]).fontWeight(.semibold)
+            Text(when).foregroundStyle(.secondary)
+            ForEach(lines.dropFirst(), id: \.self) { Text($0) }
+        }
+        .font(.caption)
+        .padding(6)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(([lines[0], when] + lines.dropFirst()).joined(separator: "  "))
+        .accessibilityIdentifier("stats.tooltip")
     }
 
     // MARK: Blocks
@@ -290,25 +366,20 @@ private struct StatisticsContent: View {
 
     // MARK: Recent stops
 
+    /// The newest stops, consecutive stops of the same block (or closed browsers) in one row each.
     func recent(_ names: [UUID: String]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let stops = Array(report.recent.prefix(StatisticsView.recentRows))
+        // Closed browsers from the time those stops cover (all of them when the list isn't cut).
+        let since = report.recent.count > stops.count ? stops.last?.at ?? .distantPast : .distantPast
+        let runs = StopGroups.runs(stops: stops, closes: (report.browserCloses ?? []).filter { $0.at >= since })
+        return VStack(alignment: .leading, spacing: 6) {
             Text("Recent stops").font(.headline)
-            if report.recent.isEmpty {
+            if runs.isEmpty {
                 Text("None.").foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 4) {
-                ForEach(Array(report.recent.prefix(StatisticsView.recentRows).enumerated()), id: \.offset) { i, e in
-                    let row = [Self.time(e.at, today: report.days == 1), names[e.block] ?? "deleted block",
-                               e.kind == .site ? Self.site(e) : Self.appName(e.target)]
-                    HStack(spacing: 12) {
-                        Text(row[0]).monospacedDigit().foregroundStyle(.secondary)
-                            .frame(minWidth: report.days == 1 ? 70 : 170, alignment: .leading)
-                        Text(row[1]).frame(minWidth: 110, alignment: .leading)
-                        Label(row[2], systemImage: e.kind == .site ? "globe" : "app")
-                    }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(row.joined(separator: "  "))
-                    .accessibilityIdentifier("stats.recent.\(i)")
+                ForEach(Array(runs.enumerated()), id: \.element.id) { i, g in
+                    group(g, names: names, today: report.days == 1, id: "stats.recent.\(i)")
                 }
             }
             if report.recent.count > StatisticsView.recentRows {
@@ -318,9 +389,79 @@ private struct StatisticsContent: View {
         }
     }
 
-    /// "x.com · Safari" when the stop names its browser, else the domain.
-    static func site(_ e: StopEvent) -> String {
-        e.browser.map { "\(e.target) · \(appName($0))" } ?? e.target
+    /// Every stop of the span: Today per block, 7 or 30 days per day and inside it per block.
+    @ViewBuilder
+    func grouped(_ names: [UUID: String]) -> some View {
+        let closes = report.browserCloses ?? []
+        VStack(alignment: .leading, spacing: 6) {
+            if report.days == 1 {
+                Text("Today by block").font(.headline)
+                let groups = StopGroups.byBlock(stops: report.recent, closes: closes)
+                if groups.isEmpty { Text("None.").foregroundStyle(.secondary) }
+                ForEach(Array(groups.enumerated()), id: \.element.id) { i, g in
+                    group(g, names: names, today: true, id: "stats.grouped.\(i)")
+                }
+            } else {
+                Text("By day").font(.headline)
+                let days = StopGroups.byDay(stops: report.recent, closes: closes, calendar: .current)
+                if days.isEmpty { Text("None.").foregroundStyle(.secondary) }
+                ForEach(Array(days.enumerated()), id: \.element.id) { d, day in
+                    let n = day.stops
+                    Text("\(day.day.formatted(.dateTime.weekday(.wide).day().month(.wide))) · \(n) stop\(n == 1 ? "" : "s")")
+                        .font(.subheadline).fontWeight(.semibold)
+                        .padding(.top, d == 0 ? 0 : 6)
+                        .accessibilityIdentifier("stats.day.\(d)")
+                    ForEach(Array(day.groups.enumerated()), id: \.element.id) { i, g in
+                        group(g, names: names, today: true, id: "stats.grouped.\(d).\(i)")
+                    }
+                }
+            }
+            if report.recent.count >= BlockStats.recentLimit {
+                Text("Older stops are counted above but no longer listed.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// A group's row, "Adult websites · 3 · 17:31", that shows its stops (site or app, browser, time) when
+    /// clicked; `today` gives times without the date.
+    func group(_ g: StopGroups.Group, names: [UUID: String], today: Bool, id: String) -> some View {
+        let open = expanded.contains(g.id)
+        let row = StatsText.group(g, names: names, time: { Self.time($0, today: today) })
+        return VStack(alignment: .leading, spacing: 3) {
+            Button {
+                if open { expanded.remove(g.id) } else { expanded.insert(g.id) }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .rotationEffect(.degrees(open ? 90 : 0))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 10)
+                    Image(systemName: g.key == .browserClosed ? "xmark.app" : "hand.raised")
+                        .foregroundStyle(.secondary)
+                    Text(row).monospacedDigit()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(row)
+            .accessibilityValue(open ? "expanded" : "collapsed")
+            .accessibilityIdentifier(id)
+            if open {
+                ForEach(Array(g.stops.enumerated()), id: \.offset) { j, e in
+                    let line = [Self.time(e.at, today: today), StatsText.stop(e, appName: { Self.appName($0) })]
+                    HStack(spacing: 12) {
+                        Text(line[0]).monospacedDigit().foregroundStyle(.secondary)
+                            .frame(minWidth: today ? 60 : 170, alignment: .leading)
+                        Label(line[1], systemImage: e.kind == .site ? "globe" : "app")
+                    }
+                    .padding(.leading, 26)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(line.joined(separator: "  "))
+                    .accessibilityIdentifier("\(id).stop.\(j)")
+                }
+            }
+        }
     }
 
     static func time(_ date: Date, today: Bool) -> String {

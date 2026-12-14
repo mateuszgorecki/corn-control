@@ -167,3 +167,30 @@ import Testing
         #expect(try JSONDecoder().decode(StatsReport.self, from: JSONEncoder().encode(old)).daily[0].sites == nil)
     }
 }
+
+extension StopGroupsTests {
+    @Test func groupsStopsAndTooltipsReadAsText() {
+        let names = [adult: "Adult websites"]
+        let time: (Date) -> String = { _ in "17:31" }
+        let appName: (String) -> String = { $0 == "com.example.browser" ? "Browser" : $0 }
+        let run = StopGroups.runs(stops: [site("a.example", at: t0 + 20), site("b.example", at: t0 + 10, browser: nil),
+                                          site("a.example", at: t0)])[0]
+        #expect(StatsText.group(run, names: names, time: time) == "Adult websites · 3 · 17:31")
+        let closes = StopGroups.runs(stops: [], closes: [closed(at: t0)])[0]
+        #expect(StatsText.group(closes, names: names, time: time) == "Browser closed: couldn't read it · 1 · 17:31")
+        let other = StopGroups.runs(stops: [site("a.example", at: t0, block: UUID())])[0]
+        #expect(StatsText.group(other, names: names, time: time) == "deleted block · 1 · 17:31")
+
+        #expect(run.stops.map { StatsText.stop($0, appName: appName) } == ["a.example · Browser", "b.example", "a.example · Browser"])
+        #expect(StatsText.stop(app("com.example.game", at: t0), appName: appName) == "com.example.game")
+        #expect(StatsText.stop(closed(at: t0), appName: appName) == "Browser")
+
+        let d = StatsChart.Detail(block: adult, label: "Adult websites", stops: 7,
+                                  sites: [.init(name: "a.example", count: 3), .init(name: "b.example", count: 2)],
+                                  apps: [.init(name: "com.example.browser", count: 1)])
+        #expect(StatsText.detail(d, appName: appName)
+            == ["Adult websites · 7 stops", "Sites: a.example 3, b.example 2", "Apps: Browser 1"])
+        let one = StatsChart.Detail(block: adult, label: "Adult websites", stops: 1, sites: [], apps: [])
+        #expect(StatsText.detail(one, appName: appName) == ["Adult websites · 1 stop"])
+    }
+}

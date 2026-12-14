@@ -461,7 +461,8 @@ final class CornControlUITests: XCTestCase {
 
     /// The script made the daemon's backstop close Calculator once under the "Apps" block (since switched
     /// off). The Statistics view shows that stop for every period: the block's numbers, its top app, both
-    /// charts and the recent stop; blocks without stops say so.
+    /// charts, the recent stop and its group (which opens to the stop), and a bar's tooltip; blocks without
+    /// stops say so.
     func testStatisticsShowTheStopTheDaemonCounted() throws {
         press(app.radioGroups["main.section"].radioButtons["Statistics"])
         let period = app.radioGroups["stats.period"]
@@ -472,11 +473,16 @@ final class CornControlUITests: XCTestCase {
             XCTAssertTrue(wait { (apps.value as? String) == "1 stop · 0 sites · 1 app" }, "\(name): \(apps.value ?? "")")
             XCTAssertEqual(app.staticTexts["stats.apps.Apps"].value as? String, "Top apps: Calculator 1")
             XCTAssertFalse(app.staticTexts["stats.sites.Apps"].exists)
+            // The recent stops and the grouped list (Today per block, else per day and block) collapse
+            // the stop into one row of its block.
             let recent = app.descendants(matching: .any)["stats.recent.0"]
             XCTAssertTrue(recent.waitForExistence(timeout: 5))
-            let row = recent.label
-            XCTAssertTrue(row.hasSuffix("  Apps  Calculator"), "\(name): \(row)")
+            XCTAssertTrue(recent.label.hasPrefix("Apps · 1 · "), "\(name): \(recent.label)")
             XCTAssertFalse(app.descendants(matching: .any)["stats.recent.1"].exists)
+            let grouped = app.descendants(matching: .any)[name == "Today" ? "stats.grouped.0" : "stats.grouped.0.0"]
+            XCTAssertTrue(grouped.waitForExistence(timeout: 5), name)
+            XCTAssertTrue(grouped.label.hasPrefix("Apps · 1 · "), "\(name): \(grouped.label)")
+            XCTAssertEqual(app.descendants(matching: .any)["stats.day.0"].exists, name != "Today", name)
             XCTAssertTrue(app.descendants(matching: .any)["stats.dailyChart"].exists)
             // One legend entry per block with stops, by its own label.
             XCTAssertTrue(app.descendants(matching: .any)["stats.legend.Apps"].exists, name)
@@ -492,6 +498,25 @@ final class CornControlUITests: XCTestCase {
         press(period.radioButtons["7 days"])
         XCTAssertTrue(wait { (apps.value as? String) == "1 stop · 0 sites · 1 app" })
         shot("statistics", of: app.windows["corn-control"])
+
+        // A group opens to its stops: the app and the time.
+        let group = app.descendants(matching: .any)["stats.grouped.0.0"]
+        press(group)
+        let stop = app.descendants(matching: .any)["stats.grouped.0.0.stop.0"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 5))
+        XCTAssertTrue(stop.label.hasSuffix("  Calculator"), stop.label)
+        shot("statistics-expanded", of: app.windows["corn-control"])
+
+        // Today's one bar fills the day chart: hovering it names the block, its stop and the app.
+        press(period.radioButtons["Today"])
+        XCTAssertTrue(wait { (apps.value as? String) == "1 stop · 0 sites · 1 app" })
+        let chart = app.descendants(matching: .any)["stats.dailyChart"]
+        let tooltip = app.descendants(matching: .any)["stats.tooltip"]
+        chart.hover()
+        XCTAssertTrue(tooltip.waitForExistence(timeout: 5))
+        XCTAssertTrue(tooltip.label.hasPrefix("Apps · 1 stop  "), tooltip.label)
+        XCTAssertTrue(tooltip.label.hasSuffix("  Apps: Calculator 1"), tooltip.label)
+        shot("statistics-tooltip", of: app.windows["corn-control"])
     }
 
     /// Scrolls the open sheet's form until `element` is inside it, then clicks it.
