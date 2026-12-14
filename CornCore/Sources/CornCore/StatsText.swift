@@ -82,11 +82,17 @@ public enum StatsText {
     }
 
     /// A chart tooltip: "Adult websites · 7 stops", then "Sites: a.example 3, b.example 2" and "Apps: …" when
-    /// there are any; `appName` names a bundle ID.
+    /// there are any, and a line saying so when they come from only some of the stops; `appName` names a
+    /// bundle ID.
     public static func detail(_ d: StatsChart.Detail, appName: (String) -> String) -> [String] {
         var out = ["\(d.label) · \(stops(d.stops))"]
         if !d.sites.isEmpty { out.append("Sites: " + d.sites.map { "\($0.name) \($0.count)" }.joined(separator: ", ")) }
         if !d.apps.isEmpty { out.append("Apps: " + d.apps.map { "\(appName($0.name)) \($0.count)" }.joined(separator: ", ")) }
+        switch d.listed {
+        case nil: break
+        case 0: out.append("No sites or apps: these stops are older than the recent stops kept")
+        case let n?: out.append("From the \(n) most recent of these stops only")
+        }
         return out
     }
 

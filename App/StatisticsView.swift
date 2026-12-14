@@ -5,7 +5,7 @@ import SwiftUI
 
 /// How often blocks stopped an attempt, when, and how much allowance went, for Today, 7 or 30 days: per
 /// block numbers and top sites and apps, a per-day chart stacked by block, an hour-of-day chart and the
-/// recent stops, newest first. Asked from the daemon (`stats`) every few seconds while shown.
+/// stops, newest first. Asked from the daemon (`stats`) every few seconds while shown.
 struct StatisticsView: View {
     let model: DaemonModel
     @State private var period = Period.week
@@ -37,9 +37,6 @@ struct StatisticsView: View {
             }
         }
     }
-
-    /// Recent stops listed; `cornctl stats --json` lists them all.
-    static let recentRows = 100
 
     var body: some View {
         VStack(spacing: 0) {
@@ -85,6 +82,14 @@ struct StatisticsView: View {
     private func load() async {
         let daemon = model.status?.daemonVersion
         defer { problemFrom = daemon }
+        #if DEBUG
+        if StatsSample.isOn {
+            report = StatsSample.report(days: period.rawValue)
+            problem = nil
+            missing = false
+            return
+        }
+        #endif
         switch await model.send(.stats(days: period.rawValue), quiet: true) {
         case let .stats(r):
             report = r
@@ -139,8 +144,7 @@ private struct StatisticsContent: View {
                     charts(labels)
                 }
                 blocks(labels)
-                recent(names)
-                grouped(names)
+                stops(names)
             }
             .padding()
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -278,25 +282,28 @@ private struct StatisticsContent: View {
     }
 
     /// The hovered segment's block, stops and top sites and apps, `when` names its day or hour; beside the
-    /// pointer, on the side of the chart with more room.
+    /// pointer, on the side of the chart with more room, its lines wrapped so it stays inside the chart.
     func tooltip(_ hover: Hover, when: String) -> some View {
         let lines = StatsText.detail(StatsChart.detail(hover.point, in: report, calendar: .current), appName: { Self.appName($0) })
-        let right = hover.x < hover.width / 2
+        let place = StatsChart.placement(x: hover.x, chartWidth: hover.width)
+        let gap = 12.0
         return VStack(alignment: .leading, spacing: 2) {
             Text(lines[0]).fontWeight(.semibold)
             Text(when).foregroundStyle(.secondary)
             ForEach(lines.dropFirst(), id: \.self) { Text($0) }
         }
         .font(.caption)
+        .fixedSize(horizontal: false, vertical: true)
         .padding(6)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(([lines[0], when] + lines.dropFirst()).joined(separator: "  "))
         .accessibilityIdentifier("stats.tooltip")
-        .fixedSize()
-        .padding(right ? .leading : .trailing, right ? hover.x + 12 : hover.width - hover.x + 12)
-        .frame(width: hover.width, alignment: right ? .leading : .trailing)
+        // At most the room on its side: the bubble hugs shorter lines and wraps longer ones.
+        .frame(width: place.width, alignment: place.trailing ? .leading : .trailing)
+        .padding(place.trailing ? .leading : .trailing, place.trailing ? hover.x + gap : hover.width - hover.x + gap)
+        .frame(width: hover.width, alignment: place.trailing ? .leading : .trailing)
         .allowsHitTesting(false)
     }
 
@@ -328,7 +335,7 @@ private struct StatisticsContent: View {
                             .accessibilityIdentifier("stats.apps.\(l.label)")
                     }
                     if let used = usedUp(b.block) {
-                        Text("Allowance used up at \(Self.time(used, today: true))")
+                        Text("Allowance used up at \(Self.time(used))")
                             .font(.callout).foregroundStyle(.secondary)
                             .accessibilityIdentifier("stats.usedUp.\(l.label)")
                     }
@@ -373,45 +380,22 @@ private struct StatisticsContent: View {
         return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
     }
 
-    // MARK: Recent stops
+    // MARK: Stops
 
-    /// The newest stops, consecutive stops of the same block (or closed browsers) in one row each.
-    func recent(_ names: [UUID: String]) -> some View {
-        let stops = Array(report.recent.prefix(StatisticsView.recentRows))
-        // Closed browsers from the time those stops cover (all of them when the list isn't cut).
-        let since = report.recent.count > stops.count ? stops.last?.at ?? .distantPast : .distantPast
-        let runs = StopGroups.runs(stops: stops, closes: (report.browserCloses ?? []).filter { $0.at >= since })
-        return VStack(alignment: .leading, spacing: 6) {
-            Text("Recent stops").font(.headline)
-            if runs.isEmpty {
-                Text("None.").foregroundStyle(.secondary)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(Array(runs.enumerated()), id: \.element.id) { i, g in
-                    group(g, names: names, today: report.days == 1, id: "stats.recent.\(i)")
-                }
-            }
-            if report.recent.count > StatisticsView.recentRows {
-                Text("… \(report.recent.count - StatisticsView.recentRows) more (`cornctl stats --json` lists them all)")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    /// Every stop of the span: Today per block, 7 or 30 days per day and inside it per block.
-    @ViewBuilder
-    func grouped(_ names: [UUID: String]) -> some View {
+    /// The one list of stops, shaped by the period: Today the runs of the same block (or closed browsers),
+    /// newest first; 7 or 30 days per day, inside it per block. Each row opens to its stops.
+    func stops(_ names: [UUID: String]) -> some View {
         let closes = report.browserCloses ?? []
-        VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 6) {
             if report.days == 1 {
-                Text("Today by block").font(.headline)
-                let groups = StopGroups.byBlock(stops: report.recent, closes: closes)
-                if groups.isEmpty { Text("None.").foregroundStyle(.secondary) }
-                ForEach(Array(groups.enumerated()), id: \.element.id) { i, g in
-                    group(g, names: names, today: true, id: "stats.grouped.\(i)")
+                Text("Today's stops").font(.headline)
+                let runs = StopGroups.runs(stops: report.recent, closes: closes)
+                if runs.isEmpty { Text("None.").foregroundStyle(.secondary) }
+                ForEach(Array(runs.enumerated()), id: \.element.id) { i, g in
+                    group(g, names: names, id: "stats.stops.\(i)")
                 }
             } else {
-                Text("By day").font(.headline)
+                Text("Stops by day").font(.headline)
                 let days = StopGroups.byDay(stops: report.recent, closes: closes, calendar: .current)
                 if days.isEmpty { Text("None.").foregroundStyle(.secondary) }
                 ForEach(Array(days.enumerated()), id: \.element.id) { d, day in
@@ -421,7 +405,7 @@ private struct StatisticsContent: View {
                         .padding(.top, d == 0 ? 0 : 6)
                         .accessibilityIdentifier("stats.day.\(d)")
                     ForEach(Array(day.groups.enumerated()), id: \.element.id) { i, g in
-                        group(g, names: names, today: true, id: "stats.grouped.\(d).\(i)")
+                        group(g, names: names, id: "stats.stops.\(d).\(i)")
                     }
                 }
             }
@@ -432,11 +416,11 @@ private struct StatisticsContent: View {
         }
     }
 
-    /// A group's row, "Adult websites · 3 · 17:31", that shows its stops (site or app, browser, time) when
-    /// clicked; `today` gives times without the date.
-    func group(_ g: StopGroups.Group, names: [UUID: String], today: Bool, id: String) -> some View {
+    /// A group's row, "Adult websites · 3 · 17:31", that shows its stops (hour:minute, site or app, browser)
+    /// when clicked; its day is Today or the day it is listed under.
+    func group(_ g: StopGroups.Group, names: [UUID: String], id: String) -> some View {
         let open = expanded.contains(g.id)
-        let row = StatsText.group(g, names: names, time: { Self.time($0, today: today) })
+        let row = StatsText.group(g, names: names, time: { Self.time($0) })
         return VStack(alignment: .leading, spacing: 3) {
             Button {
                 if open { expanded.remove(g.id) } else { expanded.insert(g.id) }
@@ -458,10 +442,10 @@ private struct StatisticsContent: View {
             .accessibilityIdentifier(id)
             if open {
                 ForEach(Array(g.stops.enumerated()), id: \.offset) { j, e in
-                    let line = [Self.time(e.at, today: today), StatsText.stop(e, appName: { Self.appName($0) })]
+                    let line = [Self.time(e.at), StatsText.stop(e, appName: { Self.appName($0) })]
                     HStack(spacing: 12) {
                         Text(line[0]).monospacedDigit().foregroundStyle(.secondary)
-                            .frame(minWidth: today ? 60 : 170, alignment: .leading)
+                            .frame(minWidth: 60, alignment: .leading)
                         Label(line[1], systemImage: e.kind == .site ? "globe" : "app")
                     }
                     .padding(.leading, 26)
@@ -473,7 +457,6 @@ private struct StatisticsContent: View {
         }
     }
 
-    static func time(_ date: Date, today: Bool) -> String {
-        today ? date.formatted(date: .omitted, time: .shortened) : date.formatted(date: .abbreviated, time: .shortened)
-    }
+    /// Hour and minute.
+    static func time(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
 }

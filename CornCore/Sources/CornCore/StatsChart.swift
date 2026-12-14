@@ -103,6 +103,9 @@ public enum StatsChart {
         public var sites: [Count]
         /// The most stopped apps by bundle ID (or executable name), like `sites`.
         public var apps: [Count]
+        /// How many of `stops` the sites and apps come from when fewer than all of them: they were taken from
+        /// the report's recent stops, which keep only the newest; `nil` when they cover every stop.
+        public var listed: Int?
     }
 
     /// Sites (and apps) a tooltip names.
@@ -142,15 +145,36 @@ public enum StatsChart {
             let hour = point.hour
             inPoint = { calendar.component(.hour, from: $0.at) == hour }
         }
+        var listed: Int?
         if sites == nil || apps == nil {
-            let stops = r.recent.filter { $0.block == point.block && inPoint($0) }
+            let stops = r.recent.filter { $0.block == point.block && $0.isAttempt && inPoint($0) }
             sites = sites ?? counts(stops.filter { $0.kind == .site })
             apps = apps ?? counts(stops.filter { $0.kind == .app })
+            if stops.count < point.stops { listed = stops.count }
         }
         func top(_ c: [String: Int]?) -> [Detail.Count] {
             StatsReport.BlockTotals.top(c ?? [:], detailLimit).map { Detail.Count(name: $0.name, count: $0.count) }
         }
-        return Detail(block: point.block, label: point.label, stops: point.stops, sites: top(sites), apps: top(apps))
+        return Detail(block: point.block, label: point.label, stops: point.stops, sites: top(sites), apps: top(apps),
+                      listed: listed)
+    }
+
+    /// Where a tooltip goes beside the pointer: on the side of the chart with more room (`trailing`: right of
+    /// the pointer), `gap` away from it, and at most `width` wide so it ends `margin` inside the chart's edge.
+    public struct Placement: Hashable, Sendable {
+        public var trailing: Bool
+        public var width: Double
+    }
+
+    /// The widest a tooltip gets; longer lines wrap.
+    public static let tooltipWidth = 280.0
+
+    /// The placement of a tooltip for the pointer at `x` across a chart `chartWidth` wide.
+    public static func placement(x: Double, chartWidth: Double, gap: Double = 12, margin: Double = 4) -> Placement {
+        let x = min(max(x, 0), chartWidth)
+        let trailing = x < chartWidth / 2
+        let room = trailing ? chartWidth - x : x
+        return Placement(trailing: trailing, width: min(tooltipWidth, max(0, room - gap - margin)))
     }
 
     static func counts(_ stops: [StopEvent]) -> [String: Int] {

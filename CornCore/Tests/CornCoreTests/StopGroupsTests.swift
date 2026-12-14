@@ -134,6 +134,52 @@ import Testing
         let morning = StatsChart.detail(StatsChart.bar(hourly, hour: 9)[0], in: r, calendar: cal)
         #expect(morning.stops == 1)
         #expect(morning.sites == [.init(name: "a.example", count: 1)])
+        #expect(hour.listed == nil && morning.listed == nil && day.listed == nil)
+    }
+
+    @Test func anHourTooltipSaysWhenItsSitesComeFromOnlyTheRecentStopsKept() {
+        var s = BlockStats()
+        let config = Configuration(blocks: [Block(id: adult, name: "Adult websites")])
+        // 18:00 on two days: the older day's stops fell out of the recent stops a report keeps.
+        for (i, host) in ["old.example", "old.example", "old.example"].enumerated() {
+            s.record(site(host, at: local(2026, 11, 29, 18, i)), clock: warsaw)
+        }
+        s.record(site("new.example", at: t0), clock: warsaw)
+        s.record(site("new.example", at: t0 + 60), clock: warsaw)
+        var r = s.report(days: 7, at: t0 + 3600, configuration: config, clock: warsaw)
+        r.recent = Array(r.recent.prefix(2))
+
+        let point = StatsChart.bar(StatsChart.hourly(r), hour: 18)[0]
+        let hour = StatsChart.detail(point, in: r, calendar: cal)
+        #expect(hour.stops == 5)
+        #expect(hour.sites == [.init(name: "new.example", count: 2)])
+        #expect(hour.listed == 2)
+        #expect(StatsText.detail(hour, appName: { $0 }).last == "From the 2 most recent of these stops only")
+
+        r.recent = []
+        let none = StatsChart.detail(point, in: r, calendar: cal)
+        #expect(none.sites.isEmpty && none.listed == 0)
+        #expect(StatsText.detail(none, appName: { $0 })
+            == ["Adult websites · 5 stops", "No sites or apps: these stops are older than the recent stops kept"])
+        // A day's own numbers cover every stop of it.
+        let day = StatsChart.detail(StatsChart.daily(r, calendar: cal)[0], in: r, calendar: cal)
+        #expect(day.listed == nil && day.sites == [.init(name: "old.example", count: 3)])
+    }
+
+    @Test func aTooltipStaysInsideTheChartOnTheSideWithMoreRoom() {
+        // 620 pt is the narrowest window: the chart is about 588 pt wide in it.
+        for chartWidth in [588.0, 760, 1200] {
+            for x in stride(from: -10.0, through: chartWidth + 10, by: 7) {
+                let p = StatsChart.placement(x: x, chartWidth: chartWidth)
+                let at = min(max(x, 0), chartWidth)
+                #expect(p.trailing == (at < chartWidth / 2))
+                let (left, right) = p.trailing ? (at + 12, at + 12 + p.width) : (at - 12 - p.width, at - 12)
+                #expect(left >= 4 && right <= chartWidth - 4, "x \(x) in \(chartWidth): \(left)...\(right)")
+                #expect(p.width <= StatsChart.tooltipWidth)
+                #expect(p.width >= min(StatsChart.tooltipWidth, chartWidth / 2 - 16))
+            }
+        }
+        #expect(StatsChart.placement(x: 0, chartWidth: 588).width == StatsChart.tooltipWidth)
     }
 
     @Test func aDayTooltipFallsBackToRecentStopsFromADaemonThatSendsNoTopSites() {
