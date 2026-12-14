@@ -20,13 +20,18 @@ public enum StatsText {
             let hours = b.hours.enumerated().filter { $0.element > 0 }.map { String(format: "%02d:00 %d", $0.offset, $0.element) }
             if !hours.isEmpty { out.append("  by hour: \(hours.joined(separator: ", "))") }
         }
-        let daily = r.daily.filter { $0.siteStops + $0.appStops > 0 || $0.allowanceSeconds > 0 }
+        let daily = r.daily.filter {
+            $0.siteStops + $0.appStops > 0 || $0.allowanceSeconds > 0 || ($0.browserCloses ?? 0) > 0 || $0.allowanceUsedUpAt != nil
+        }
         if !daily.isEmpty {
             out.append("")
             out.append("per day:")
             for d in daily {
-                out.append("  \(d.day)  \(names[d.block] ?? "deleted block"): \(stops(d.siteStops + d.appStops)) · "
-                    + "allowance used \(minutes(d.allowanceSeconds))")
+                let name = names[d.block] ?? "deleted block"
+                let usedUp = d.allowanceUsedUpAt.map { ", \(allowanceUsedUp($0))" } ?? ""
+                out.append("  \(d.day)  \(name): \(stops(d.siteStops + d.appStops)) · "
+                    + "allowance used \(minutes(d.allowanceSeconds))\(usedUp)")
+                if let closes = browserClosed(d, appName: { $0 }) { out.append("  \(d.day)  \(name): \(closes)") }
             }
         }
         out.append("")
@@ -36,11 +41,24 @@ public enum StatsText {
             out.append("recent stops (newest first):")
             for e in r.recent.prefix(recentLines) {
                 out.append("  \(e.at.formatted(date: .abbreviated, time: .shortened))  \(names[e.block] ?? "deleted block")  "
-                    + "\(e.kind == .site ? "site" : "app") \(e.target)")
+                    + "\(e.kind == .site ? "site" : "app") \(e.target)\(e.browser.map { " · \($0)" } ?? "")")
             }
             if r.recent.count > recentLines { out.append("  … \(r.recent.count - recentLines) more (--json lists them all)") }
         }
         return out
+    }
+
+    /// "Browser closed: couldn't read it · 3 (Safari 2, Zen 1)" for a day with closed browsers, else `nil`;
+    /// `appName` names a bundle ID.
+    public static func browserClosed(_ d: StatsReport.DayTotals, appName: (String) -> String) -> String? {
+        guard let n = d.browserCloses, n > 0 else { return nil }
+        let browsers = d.topClosedBrowsers.map { "\(appName($0.name)) \($0.count)" }
+        return "Browser closed: couldn't read it · \(n)" + (browsers.isEmpty ? "" : " (\(browsers.joined(separator: ", ")))")
+    }
+
+    /// "allowance used up at 13:23" (the time in the current time zone).
+    public static func allowanceUsedUp(_ at: Date) -> String {
+        "allowance used up at \(at.formatted(date: .omitted, time: .shortened))"
     }
 
     static func stops(_ n: Int) -> String { "\(n) stop\(n == 1 ? "" : "s")" }

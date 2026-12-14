@@ -16,6 +16,15 @@ public struct TabSweep: Sendable {
 
     public init() {}
 
+    /// The stops as the browser with `bundleID` reports them: each names that browser unless it names one.
+    public func stops(in bundleID: String?) -> [StopEvent] {
+        stops.map { stop in
+            var stop = stop
+            if stop.browser == nil, let bundleID, !bundleID.isEmpty { stop.browser = bundleID }
+            return stop
+        }
+    }
+
     /// Notes a tab that left `original`, blocked by `block`, at `at`; `tab` is an opaque name of the tab.
     public mutating func left(_ original: String, to result: RedirectResult, block: Block, tab: String, at: Date) {
         switch result {

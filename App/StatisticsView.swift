@@ -242,9 +242,35 @@ private struct StatisticsContent: View {
                             .font(.callout).foregroundStyle(.secondary)
                             .accessibilityIdentifier("stats.apps.\(l.label)")
                     }
+                    if let used = usedUp(b.block) {
+                        Text("Allowance used up at \(Self.time(used, today: true))")
+                            .font(.callout).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("stats.usedUp.\(l.label)")
+                    }
+                    ForEach(closedBrowsers(b.block), id: \.self) { line in
+                        Text(line)
+                            .font(.callout).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("stats.browserClosed.\(l.label)")
+                    }
                 }
                 Divider()
             }
+        }
+    }
+
+    /// Today: when the block's allowance was used up, if it was.
+    func usedUp(_ block: UUID) -> Date? {
+        guard report.days == 1 else { return nil }
+        return report.daily.first { $0.block == block && $0.allowanceUsedUpAt != nil }?.allowanceUsedUpAt
+    }
+
+    /// One line per day the block had browsers closed because they couldn't be read (not stops); the day
+    /// leads when the span has more than one.
+    func closedBrowsers(_ block: UUID) -> [String] {
+        report.daily.filter { $0.block == block }.compactMap { d in
+            guard let line = StatsText.browserClosed(d, appName: { Self.appName($0) }) else { return nil }
+            guard report.days > 1, let day = StatsChart.day(d.day, calendar: .current) else { return line }
+            return "\(day.formatted(.dateTime.day().month(.abbreviated))): \(line)"
         }
     }
 
@@ -273,7 +299,7 @@ private struct StatisticsContent: View {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(report.recent.prefix(StatisticsView.recentRows).enumerated()), id: \.offset) { i, e in
                     let row = [Self.time(e.at, today: report.days == 1), names[e.block] ?? "deleted block",
-                               e.kind == .site ? e.target : Self.appName(e.target)]
+                               e.kind == .site ? Self.site(e) : Self.appName(e.target)]
                     HStack(spacing: 12) {
                         Text(row[0]).monospacedDigit().foregroundStyle(.secondary)
                             .frame(minWidth: report.days == 1 ? 70 : 170, alignment: .leading)
@@ -290,6 +316,11 @@ private struct StatisticsContent: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
         }
+    }
+
+    /// "x.com · Safari" when the stop names its browser, else the domain.
+    static func site(_ e: StopEvent) -> String {
+        e.browser.map { "\(e.target) · \(appName($0))" } ?? e.target
     }
 
     static func time(_ date: Date, today: Bool) -> String {

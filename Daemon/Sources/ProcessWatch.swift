@@ -175,15 +175,12 @@ final class ProcessWatch: @unchecked Sendable {
             case let .terminate(p, block):
                 // What the stop is counted as, read while the process still runs: one that quits at once can't be
                 // read afterwards (a deleted bundle's code identity goes with it).
-                let blocking = backstop.block(for: p, policy: policy, browsers: browsers, bundleID: { bundleIDs.bundleID(of: $0) },
-                                              engine: { engines.engine(of: $0) }, codeIdentity: KernelCodeIdentity.read)
-                let bundleID = p.identities(bundleID: { bundleIDs.bundleID(of: $0) }).lazy.compactMap(\.bundleID).first
-                    ?? KernelCodeIdentity.read(p)?.identifier
+                // A browser closed only because the agent is silent is recorded as such, not as a stop.
+                let stop = backstop.stop(for: p, policy: policy, browsers: browsers, bundleID: { bundleIDs.bundleID(of: $0) },
+                                         engine: { engines.engine(of: $0) }, codeIdentity: KernelCodeIdentity.read, at: now())
                 send(SIGTERM, to: p.pid, "closing \(Self.name(p.path)) (pid \(p.pid), \(p.path)): blocked by \(block)")
                 // One attempt per process: the SIGKILL that may follow is the same one.
-                if let blocking {
-                    stopped(.app(bundleID: bundleID, path: p.bundlePaths.first ?? p.path, block: blocking.id, at: now()))
-                }
+                if let stop { stopped(stop) }
             case let .kill(p, block):
                 send(SIGKILL, to: p.pid, "force-killing \(Self.name(p.path)) (pid \(p.pid)): still running, blocked by \(block)")
             }

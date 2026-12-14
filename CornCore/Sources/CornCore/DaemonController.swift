@@ -153,18 +153,33 @@ public struct DaemonController: Sendable {
             reportedBrowsers = Set(browsers.prefix(Self.maxBrowsers))
         }
         let before = state.usage
+        let blocks = [UUID: Block](state.configuration.blocks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         if state.usage.record(report, since: since, at: now, configuration: state.configuration, clock: clock) {
             for (period, seconds) in state.usage {
+                let was = before[period] ?? 0
+                guard seconds > was else { continue }
                 // The use happened between the previous report and now, and not before its period began: a
                 // report across midnight charges yesterday's period to yesterday.
                 let at = min(max(since, period.start), now)
-                stats.addAllowance(seconds - (before[period] ?? 0), block: period.blockID, at: at, clock: clock)
+                stats.addAllowance(seconds - was, block: period.blockID, at: at, clock: clock)
+                // The report that fills the period is when its allowance ran out (once a day per block), with
+                // the same threshold the policy blocks at: less than a second left. A period that is over by
+                // now (yesterday's day, an ended segment) ran out within it, so it is noted at `at`, on its day.
+                if let block = blocks[period.blockID],
+                   let minutes = block.allowanceMinutes(
+                       of: period, from: since.addingTimeInterval(-Metering.futureTolerance), to: now, clock: clock),
+                   minutes > 0 {
+                    let limit = TimeInterval(minutes * 60)
+                    if limit - seconds < 1, limit - was >= 1 {
+                        let running = block.runningPeriods(at: now, clock: clock).contains(period)
+                        stats.allowanceUsedUp(block: period.blockID, at: running ? now : at, clock: clock)
+                    }
+                }
             }
             statsUnsaved = true
         }
         // Only blocks the configuration has; a stop stamped ahead of the daemon's time counts at its time.
-        let blocks = Set(state.configuration.blocks.map(\.id))
-        for var stop in report.stops ?? [] where blocks.contains(stop.block) {
+        for var stop in report.allStops where blocks[stop.block] != nil {
             stop.at = min(stop.at, now)
             stats.record(stop, clock: clock)
             // Even a stop not counted is remembered by its ID, which has to outlive a restart.

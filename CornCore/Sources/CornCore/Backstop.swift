@@ -292,6 +292,23 @@ public struct ProcessBackstop: Sendable {
         return signedByUs(p) ? nil : browsers.block
     }
 
+    /// What closing `p` counts as, read while it still runs: an app stop of the block whose app rules catch it,
+    /// else a browser closed for the block that needs to see URLs (`browsers` in force: the agent is silent),
+    /// which is not a stop; `nil` when nothing catches it.
+    public func stop(for p: ProcessEntry, policy: EffectivePolicy, browsers: BrowserBackstop? = nil,
+                     bundleID: (String) -> String?, engine: (String) -> BrowserEngine? = { _ in nil },
+                     codeIdentity: (ProcessEntry) -> CodeIdentity? = { _ in nil }, at: Date) -> StopEvent? {
+        guard let caught = block(for: p, policy: policy, browsers: browsers, bundleID: bundleID, engine: engine,
+                                 codeIdentity: codeIdentity)
+        else { return nil }
+        let id = p.identities(bundleID: bundleID).lazy.compactMap(\.bundleID).first ?? codeIdentity(p)?.identifier
+        let path = p.bundlePaths.first ?? p.path
+        if browsers != nil, block(for: p, policy: policy, bundleID: bundleID, codeIdentity: codeIdentity) == nil {
+            return .browserClosed(bundleID: id, path: path, block: caught.id, reason: .agentSilent, at: at)
+        }
+        return .app(bundleID: id, path: path, block: caught.id, at: at)
+    }
+
     /// Whether processes need to be listed at all: a blocking block has app rules, or browsers are closed.
     public static func needsProcesses(policy: EffectivePolicy, browsers: BrowserBackstop?) -> Bool {
         policy.hasBlockingAppRules || browsers != nil
