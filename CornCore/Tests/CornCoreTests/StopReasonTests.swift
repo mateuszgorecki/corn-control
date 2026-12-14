@@ -199,6 +199,40 @@ import Testing
         #expect(text.contains("Video: 0 stops · allowance used 5 min, \(StatsText.allowanceUsedUp(t0 + 300))"))
     }
 
+    /// Less than a second left blocks (`EffectivePolicy`), so it is also when the allowance ran out: the meter
+    /// adds nothing once it blocks, so a stricter test would never note it.
+    @Test func anAllowanceWithLessThanASecondLeftIsUsedUp() throws {
+        var c = controller()
+        report(&c, at: t0 + 120, seconds: 120)
+        report(&c, at: t0 + 299, seconds: 178.9)  // 298.9 s: 1.1 s left, still metering
+        #expect(c.stats.days.first { $0.block == video }?.allowanceUsedUpAt == nil)
+        report(&c, at: t0 + 300, seconds: 0.6)  // 299.5 s: blocking
+        #expect(c.status(at: t0 + 300).blocks.first { $0.id == video }?.activity == .allowanceUsedUp)
+        #expect(c.stats.days.first { $0.block == video }?.allowanceUsedUpAt == t0 + 300)
+    }
+
+    /// A report across midnight that fills yesterday's daily allowance notes it on yesterday, so today's own
+    /// moment is still noted when it comes.
+    @Test func anAllowanceFilledByAReportAcrossMidnightIsNotedOnItsOwnDay() throws {
+        let daily = Block(name: "Day", web: ["x.example"], continuousBreak: .allowance(minutes: 5, reset: .day))
+        let midnight = local(2026, 12, 2, 0, 0)
+        let old = try #require(daily.allowancePeriod(at: midnight - 1, clock: warsaw)).period
+        let new = try #require(daily.allowancePeriod(at: midnight, clock: warsaw)).period
+        var c = DaemonController(state: DaemonState(configuration: Configuration(blocks: [daily]), usage: [old: 299]),
+                                 engine: LockEngine(clock: warsaw), lastUsageReport: midnight - 2)
+        _ = c.handle(.reportUsage(UsageReport(seconds: [old: 2, new: 1], at: midnight + 3)), at: midnight + 3)
+        #expect(c.state.usage == [old: 300, new: 1])
+        func usedUp(_ date: Date) -> Date? {
+            c.stats.days.first { $0.block == daily.id && $0.day == BlockStats.day(date, clock: warsaw) }?.allowanceUsedUpAt
+        }
+        #expect(usedUp(midnight - 1).map { BlockStats.day($0, clock: warsaw) } == BlockStats.day(midnight - 1, clock: warsaw))
+        #expect(usedUp(midnight) == nil)
+        // Today's allowance running out later is noted at its own time.
+        let evening = local(2026, 12, 2, 20, 0)
+        _ = c.handle(.reportUsage(UsageReport(seconds: [new: 299], at: evening)), at: evening)
+        #expect(usedUp(midnight) == evening)
+    }
+
     @Test func allowanceUseBelowTheLimitIsNotUsedUp() {
         var c = controller()
         report(&c, at: t0 + 299, seconds: 299)

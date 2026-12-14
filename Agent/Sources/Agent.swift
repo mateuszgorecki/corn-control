@@ -422,10 +422,7 @@ final class Agent {
         for (from, to) in result.sweep.redirected { AgentLog.say("redirected \(b.name) via \(tier): \(from) -> \(to)") }
         for url in result.sweep.closed { AgentLog.say("closed a tab of \(b.name) via \(tier): \(url) (no block page took)") }
         // Stamped with the block that enforced them and when, even if the scan failed after them.
-        for var stop in result.sweep.stops {
-            stop.browser = stop.browser ?? b.bundleID
-            feed.noteStop(stop)
-        }
+        for stop in result.sweep.stops(in: b.bundleID) { feed.noteStop(stop) }
         let after = b.tiers.active(accessibilityTrusted: trusted)
         if after != before, let detail = result.detail { AgentLog.say("\(b.name) \(tier) failed: \(detail)") }
         logTier(&b)

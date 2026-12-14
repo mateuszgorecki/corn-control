@@ -389,6 +389,9 @@ import Testing
         }
         #expect(sweep.redirected.map(\.original) == ["https://video.example/a"])
         #expect(sweep.stops.map(\.target) == ["video.example"] && sweep.stops.first?.tab == "1/1/1")
+        // The agent reports them as stops in the browser it scanned.
+        #expect(sweep.stops(in: "com.example.fox").map(\.browser) == ["com.example.fox"])
+        #expect(sweep.stops(in: nil).map(\.browser) == [nil] && sweep.stops(in: "").map(\.browser) == [nil])
 
         // A refusal ends the sweep the same way.
         let refusing = FakeTab(url: "https://video.example/c", accepts: { _ in false })

@@ -162,11 +162,18 @@ public struct DaemonController: Sendable {
                 // report across midnight charges yesterday's period to yesterday.
                 let at = min(max(since, period.start), now)
                 stats.addAllowance(seconds - was, block: period.blockID, at: at, clock: clock)
-                // The report that fills the period is when its allowance ran out (once a day per block).
-                if let minutes = blocks[period.blockID]?.allowanceMinutes(
-                    of: period, from: since.addingTimeInterval(-Metering.futureTolerance), to: now, clock: clock),
-                   minutes > 0, seconds >= TimeInterval(minutes * 60), was < TimeInterval(minutes * 60) {
-                    stats.allowanceUsedUp(block: period.blockID, at: now, clock: clock)
+                // The report that fills the period is when its allowance ran out (once a day per block), with
+                // the same threshold the policy blocks at: less than a second left. A period that is over by
+                // now (yesterday's day, an ended segment) ran out within it, so it is noted at `at`, on its day.
+                if let block = blocks[period.blockID],
+                   let minutes = block.allowanceMinutes(
+                       of: period, from: since.addingTimeInterval(-Metering.futureTolerance), to: now, clock: clock),
+                   minutes > 0 {
+                    let limit = TimeInterval(minutes * 60)
+                    if limit - seconds < 1, limit - was >= 1 {
+                        let running = block.runningPeriods(at: now, clock: clock).contains(period)
+                        stats.allowanceUsedUp(block: period.blockID, at: running ? now : at, clock: clock)
+                    }
                 }
             }
             statsUnsaved = true
