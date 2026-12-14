@@ -289,7 +289,8 @@ public struct BlockStats: Codable, Sendable, Equatable {
         let daily = inRange.map {
             StatsReport.DayTotals(day: $0.day, block: $0.block, siteStops: $0.siteStops, appStops: $0.appStops,
                                   allowanceSeconds: $0.allowanceSeconds, browserCloses: $0.browserCloses,
-                                  closedBrowsers: $0.closedBrowsers, allowanceUsedUpAt: $0.allowanceUsedUpAt)
+                                  closedBrowsers: $0.closedBrowsers, allowanceUsedUpAt: $0.allowanceUsedUpAt,
+                                  sites: Self.top($0.sites), apps: Self.top($0.apps))
         }
         return StatsReport(at: now, days: span, blocks: blocks, daily: daily,
                            recent: recent.filter { $0.at >= first.start }.reversed(),
@@ -297,6 +298,12 @@ public struct BlockStats: Codable, Sendable, Equatable {
     }
 
     // MARK: Helpers
+
+    /// The `DayTotals.topLimit` most counted names of `counts`.
+    static func top(_ counts: [String: Int]) -> [String: Int] {
+        Dictionary(StatsReport.BlockTotals.top(counts, StatsReport.DayTotals.topLimit).map { ($0.name, $0.count) },
+                   uniquingKeysWith: { a, _ in a })
+    }
 
     private mutating func update(day: String, block: UUID, _ change: (inout DayStats) -> Void) {
         if let i = days.firstIndex(where: { $0.day == day && $0.block == block }) {
@@ -381,9 +388,18 @@ public struct StatsReport: Codable, Hashable, Sendable {
         public var closedBrowsers: [String: Int]?
         /// When the allowance was used up that day; `nil` while it wasn't (or from a daemon that doesn't say).
         public var allowanceUsedUpAt: Date?
+        /// The day's most stopped domains (at most `topLimit`), for the chart's tooltip; `nil` from a daemon
+        /// that doesn't say.
+        public var sites: [String: Int]?
+        /// The day's most stopped apps, like `sites`.
+        public var apps: [String: Int]?
+
+        /// Domains (and apps) a day's numbers carry.
+        public static let topLimit = 5
 
         public init(day: String, block: UUID, siteStops: Int, appStops: Int, allowanceSeconds: TimeInterval,
-                    browserCloses: Int? = nil, closedBrowsers: [String: Int]? = nil, allowanceUsedUpAt: Date? = nil) {
+                    browserCloses: Int? = nil, closedBrowsers: [String: Int]? = nil, allowanceUsedUpAt: Date? = nil,
+                    sites: [String: Int]? = nil, apps: [String: Int]? = nil) {
             self.day = day
             self.block = block
             self.siteStops = siteStops
@@ -392,6 +408,8 @@ public struct StatsReport: Codable, Hashable, Sendable {
             self.browserCloses = browserCloses
             self.closedBrowsers = closedBrowsers
             self.allowanceUsedUpAt = allowanceUsedUpAt
+            self.sites = sites
+            self.apps = apps
         }
 
         /// The closed browsers, most closed first (ties by name).

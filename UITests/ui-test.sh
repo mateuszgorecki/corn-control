@@ -9,7 +9,7 @@
 # `filters` into a feed file every second and the test reads it.
 # Takes about 2.5 min (a 1-minute delay unlock). Leaves screenshots of the list, the editor (top, bottom,
 # a locked block's stricter-only editor, an unlocked one with Lock again), the list with an unlocked block, the unlock sheets (delay, text, a long hidden challenge), the menu, the app menu, the filters, the
-# filter editor, a filter's unlock sheet and the statistics in OUT (default: a temp dir, printed at the end), next to the
+# filter editor, a filter's unlock sheet and the statistics (an opened group, chart tooltips) in OUT (default: a temp dir, printed at the end), next to the
 # xcresult.
 #
 #   UITests/ui-test.sh [OUT]
@@ -137,7 +137,8 @@ TEST_RUNNER_CORN_DEV_DIR="$store" TEST_RUNNER_CORNCTL_FEED="$feed" \
 # Screenshots: the test's named attachments, out of the result bundle.
 xcrun xcresulttool export attachments --path "$out/ui-test.xcresult" --output-path "$work/attachments" >/dev/null
 for name in list list-unlocked editor editor-schedule-lock editor-locked editor-unlocked unlock-delay unlock-text unlock-long unlock-hidden menu \
-  app-menu filters filter-editor filter-unlock statistics; do
+  app-menu filters filter-editor filter-unlock statistics statistics-expanded statistics-tooltip statistics-tooltip-top \
+  statistics-tooltip-left statistics-tooltip-right; do
   file="$(jq -r --arg n "$name" '.[].attachments[] | select(.suggestedHumanReadableName | startswith($n + "_")) | .exportedFileName' \
     "$work/attachments/manifest.json" | head -1)"
   [[ -n "$file" ]] || fail "screenshot $name missing"

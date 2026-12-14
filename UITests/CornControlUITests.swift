@@ -8,6 +8,8 @@ import XCTest
 @MainActor
 final class CornControlUITests: XCTestCase {
     var app: XCUIApplication!
+    /// The window's width before a test narrowed it.
+    var restoreWidth: CGFloat?
     let env = ProcessInfo.processInfo.environment
 
     override func setUpWithError() throws {
@@ -19,6 +21,10 @@ final class CornControlUITests: XCTestCase {
     }
 
     override func tearDown() {
+        // A test that narrowed the window widens it again, so the next launch doesn't open it narrow.
+        if let width = restoreWidth, let window = app?.windows["corn-control"], window.exists {
+            Self.resize(window, by: width - window.frame.width)
+        }
         app?.terminate()
     }
 
@@ -461,7 +467,8 @@ final class CornControlUITests: XCTestCase {
 
     /// The script made the daemon's backstop close Calculator once under the "Apps" block (since switched
     /// off). The Statistics view shows that stop for every period: the block's numbers, its top app, both
-    /// charts and the recent stop; blocks without stops say so.
+    /// charts, the stop's group in the one list of stops (which opens to the stop), and a bar's tooltip;
+    /// blocks without stops say so.
     func testStatisticsShowTheStopTheDaemonCounted() throws {
         press(app.radioGroups["main.section"].radioButtons["Statistics"])
         let period = app.radioGroups["stats.period"]
@@ -472,11 +479,11 @@ final class CornControlUITests: XCTestCase {
             XCTAssertTrue(wait { (apps.value as? String) == "1 stop · 0 sites · 1 app" }, "\(name): \(apps.value ?? "")")
             XCTAssertEqual(app.staticTexts["stats.apps.Apps"].value as? String, "Top apps: Calculator 1")
             XCTAssertFalse(app.staticTexts["stats.sites.Apps"].exists)
-            let recent = app.descendants(matching: .any)["stats.recent.0"]
-            XCTAssertTrue(recent.waitForExistence(timeout: 5))
-            let row = recent.label
-            XCTAssertTrue(row.hasSuffix("  Apps  Calculator"), "\(name): \(row)")
-            XCTAssertFalse(app.descendants(matching: .any)["stats.recent.1"].exists)
+            // One list of stops (Today runs of a block, else per day and block) holds the stop in one row of
+            // its block. (A browser the daemon closed while the agent was silent can show as a group of its own.)
+            XCTAssertTrue(appsRow("stats.stops.").waitForExistence(timeout: 5), name)
+            XCTAssertEqual(appsRows("stats.").count, 1, name)
+            XCTAssertEqual(app.descendants(matching: .any)["stats.day.0"].exists, name != "Today", name)
             XCTAssertTrue(app.descendants(matching: .any)["stats.dailyChart"].exists)
             // One legend entry per block with stops, by its own label.
             XCTAssertTrue(app.descendants(matching: .any)["stats.legend.Apps"].exists, name)
@@ -492,6 +499,121 @@ final class CornControlUITests: XCTestCase {
         press(period.radioButtons["7 days"])
         XCTAssertTrue(wait { (apps.value as? String) == "1 stop · 0 sites · 1 app" })
         shot("statistics", of: app.windows["corn-control"])
+
+        // A group opens to its stops: the app and the time.
+        let group = appsRow("stats.stops.")
+        scrollStatistics(to: group)
+        group.click()
+        let stop = app.descendants(matching: .any)["\(group.identifier).stop.0"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 5))
+        XCTAssertTrue(stop.label.hasSuffix("  Calculator"), stop.label)
+        shot("statistics-expanded", of: app.windows["corn-control"])
+
+        // Today's one bar fills the day chart: hovering it names the block, its stop and the app.
+        press(period.radioButtons["Today"])
+        XCTAssertTrue(wait { (apps.value as? String) == "1 stop · 0 sites · 1 app" })
+        let chart = app.descendants(matching: .any)["stats.dailyChart"]
+        let tooltip = app.descendants(matching: .any)["stats.tooltip"]
+        scrollStatistics(to: chart)
+        chart.hover()
+        XCTAssertTrue(tooltip.waitForExistence(timeout: 5))
+        XCTAssertTrue(tooltip.label.hasPrefix("Apps · 1 stop  "), tooltip.label)
+        XCTAssertTrue(tooltip.label.hasSuffix("  Apps: Calculator 1"), tooltip.label)
+        shot("statistics-tooltip", of: app.windows["corn-control"])
+    }
+
+    /// A synthetic report (`--stats-sample`: two blocks stopped in every hour of today, the recent stops
+    /// keep only today's afternoon) in the narrowest window. Hovering each block of the day's two-block bar
+    /// names the block drawn in that color under the pointer; the hour tooltips wrap their long site names,
+    /// stay inside the chart and the window at either edge, and say when no sites are left for an hour.
+    func testStatisticsTooltipsNameTheBlockUnderThePointerAndStayInside() throws {
+        app.terminate()
+        app.launchArguments += ["--stats-sample"]
+        app.launch()
+        let window = app.windows["corn-control"]
+        XCTAssertTrue(window.waitForExistence(timeout: 5))
+        restoreWidth = window.frame.width
+        Self.resize(window, by: 300 - window.frame.width)
+        XCTAssertLessThanOrEqual(window.frame.width, 640, "the window should be at its narrowest")
+        press(app.radioGroups["main.section"].radioButtons["Statistics"])
+        press(app.radioGroups["stats.period"].radioButtons["Today"])
+        XCTAssertTrue(wait { (self.app.staticTexts["stats.block.Sample apps"].value as? String) == "24 stops · 0 sites · 24 apps" })
+
+        // The day chart's one bar holds both blocks: the color under the pointer is the block it names.
+        let daily = app.descendants(matching: .any)["stats.dailyChart"]
+        let tooltip = app.descendants(matching: .any)["stats.tooltip"]
+        scrollStatistics(to: daily)
+        app.radioGroups["stats.period"].hover()
+        let colors = bar(in: daily, atX: 0.45)
+        XCTAssertNotNil(colors.blue, "no blue (first block) segment in the bar")
+        XCTAssertNotNil(colors.orange, "no orange (second block) segment in the bar")
+        for (y, prefix) in [(colors.blue, "Sample sites · 48 stops  "), (colors.orange, "Sample apps · 24 stops  ")] {
+            guard let y else { continue }
+            daily.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0)).withOffset(CGVector(dx: 0, dy: y)).hover()
+            XCTAssertTrue(wait { tooltip.exists && tooltip.label.hasPrefix(prefix) }, "\(prefix): \(tooltip.exists ? tooltip.label : "none")")
+            if prefix.hasPrefix("Sample apps") { shot("statistics-tooltip-top", of: window) }
+        }
+
+        // Hour tooltips at both edges of the hour chart, in a 620 pt window.
+        let hourly = app.descendants(matching: .any)["stats.hourChart"]
+        scrollStatistics(to: hourly)
+        for (x, kept) in [(0.04, false), (0.88, true)] {
+            hourly.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.5)).hover()
+            XCTAssertTrue(wait { tooltip.exists && tooltip.label.contains(" stop") }, "hour at \(x)")
+            let label = tooltip.label
+            XCTAssertEqual(label.contains("No sites or apps: these stops are older than the recent stops kept"), !kept, label)
+            if kept && label.hasPrefix("Sample sites") {
+                XCTAssertTrue(label.contains("Sites: a-rather-long-synthetic-site-name.example 1"), label)
+            }
+            let f = tooltip.frame, chart = hourly.frame, w = window.frame
+            XCTAssertTrue(f.minX >= chart.minX && f.maxX <= chart.maxX, "tooltip \(f) outside the chart \(chart)")
+            XCTAssertTrue(f.minX >= w.minX && f.maxX <= w.maxX, "tooltip \(f) outside the window \(w)")
+            XCTAssertLessThanOrEqual(f.width, 282, "tooltip \(f) wider than its limit")
+            shot(kept ? "statistics-tooltip-right" : "statistics-tooltip-left", of: window)
+        }
+    }
+
+    /// Drags the window's bottom right corner `dx` points across (its minimum width stops it).
+    static func resize(_ window: XCUIElement, by dx: CGFloat) {
+        let corner = window.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 1)).withOffset(CGVector(dx: -2, dy: -2))
+        corner.press(forDuration: 0.3, thenDragTo: corner.withOffset(CGVector(dx: dx, dy: 0)))
+    }
+
+    /// Where along a vertical line at `x` (0...1 across `element`) a blue and an orange segment are drawn:
+    /// the middle of each, in points from the element's top; `nil` when there is none.
+    func bar(in element: XCUIElement, atX x: CGFloat) -> (blue: CGFloat?, orange: CGFloat?) {
+        let image = element.screenshot().image
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return (nil, nil) }
+        let bitmap = NSBitmapImageRep(cgImage: cg)
+        let scale = CGFloat(cg.height) / element.frame.height
+        let column = Int(x * CGFloat(cg.width))
+        var blue: [Int] = [], orange: [Int] = []
+        for row in 0..<cg.height {
+            guard let c = bitmap.colorAt(x: column, y: row)?.usingColorSpace(.sRGB) else { continue }
+            if c.blueComponent - c.redComponent > 0.4 { blue.append(row) }
+            if c.redComponent - c.blueComponent > 0.4 { orange.append(row) }
+        }
+        func middle(_ rows: [Int]) -> CGFloat? { rows.count < 4 ? nil : CGFloat(rows[rows.count / 2]) / scale }
+        return (middle(blue), middle(orange))
+    }
+
+    /// The statistics' group rows of the "Apps" block whose identifiers start with `prefix`.
+    func appsRows(_ prefix: String) -> XCUIElementQuery {
+        app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND NOT identifier CONTAINS '.stop.' AND label BEGINSWITH 'Apps · 1 · '", prefix))
+    }
+
+    func appsRow(_ prefix: String) -> XCUIElement { appsRows(prefix).firstMatch }
+
+    /// Scrolls the statistics until `element` is inside the window's view of them.
+    func scrollStatistics(to element: XCUIElement) {
+        XCTAssertTrue(element.waitForExistence(timeout: 5), "\(element) missing")
+        let scroll = app.scrollViews.containing(.any, identifier: "stats.hourChart").firstMatch
+        for _ in 0..<60 {
+            let f = element.frame, v = scroll.frame
+            if f.minY >= v.minY && f.maxY <= v.maxY { break }
+            scroll.scroll(byDeltaX: 0, deltaY: f.minY < v.minY ? 40 : -40)
+        }
     }
 
     /// Scrolls the open sheet's form until `element` is inside it, then clicks it.

@@ -87,6 +87,100 @@ public enum StatsChart {
         return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
     }
 
+    // MARK: Tooltips
+
+    /// What a hovered bar segment shows: the block, its stops and the sites and apps behind them.
+    public struct Detail: Hashable, Sendable {
+        public struct Count: Hashable, Sendable {
+            public var name: String
+            public var count: Int
+        }
+
+        public var block: UUID
+        public var label: String
+        public var stops: Int
+        /// The most stopped domains, most first (ties by name).
+        public var sites: [Count]
+        /// The most stopped apps by bundle ID (or executable name), like `sites`.
+        public var apps: [Count]
+        /// How many of `stops` the sites and apps come from when fewer than all of them: they were taken from
+        /// the report's recent stops, which keep only the newest; `nil` when they cover every stop.
+        public var listed: Int?
+    }
+
+    /// Sites (and apps) a tooltip names.
+    public static let detailLimit = 3
+
+    /// The segment of a stacked bar at height `y`: `points` are the bar's segments, bottom one first; `nil`
+    /// below or above the bar.
+    public static func segment(_ points: [Point], at y: Double) -> Point? {
+        guard y >= 0 else { return nil }
+        var top = 0.0
+        for p in points {
+            top += Double(p.stops)
+            if y < top { return p }
+        }
+        return nil
+    }
+
+    /// The bar of the day that starts at `day` in `points` (from `daily`), bottom segment first.
+    public static func bar(_ points: [Point], day: Date) -> [Point] { points.filter { $0.day == day } }
+
+    /// The bar of `hour` in `points` (from `hourly`), bottom segment first.
+    public static func bar(_ points: [Point], hour: Int) -> [Point] { points.filter { $0.hour == hour } }
+
+    /// The tooltip of `point`'s segment, a day's (from `daily`) or an hour's (from `hourly`): the sites and
+    /// apps come from the day's numbers, else (an hour, or a daemon that doesn't send them) from the report's
+    /// recent stops in it.
+    public static func detail(_ point: Point, in r: StatsReport, calendar: Calendar) -> Detail {
+        var sites: [String: Int]?
+        var apps: [String: Int]?
+        let inPoint: (StopEvent) -> Bool
+        if let day = point.day {
+            let totals = r.daily.first { $0.block == point.block && Self.day($0.day, calendar: calendar) == day }
+            sites = totals?.sites
+            apps = totals?.apps
+            inPoint = { calendar.startOfDay(for: $0.at) == day }
+        } else {
+            let hour = point.hour
+            inPoint = { calendar.component(.hour, from: $0.at) == hour }
+        }
+        var listed: Int?
+        if sites == nil || apps == nil {
+            let stops = r.recent.filter { $0.block == point.block && $0.isAttempt && inPoint($0) }
+            sites = sites ?? counts(stops.filter { $0.kind == .site })
+            apps = apps ?? counts(stops.filter { $0.kind == .app })
+            if stops.count < point.stops { listed = stops.count }
+        }
+        func top(_ c: [String: Int]?) -> [Detail.Count] {
+            StatsReport.BlockTotals.top(c ?? [:], detailLimit).map { Detail.Count(name: $0.name, count: $0.count) }
+        }
+        return Detail(block: point.block, label: point.label, stops: point.stops, sites: top(sites), apps: top(apps),
+                      listed: listed)
+    }
+
+    /// Where a tooltip goes beside the pointer: on the side of the chart with more room (`trailing`: right of
+    /// the pointer), `gap` away from it, and at most `width` wide so it ends `margin` inside the chart's edge.
+    public struct Placement: Hashable, Sendable {
+        public var trailing: Bool
+        public var width: Double
+    }
+
+    /// The widest a tooltip gets; longer lines wrap.
+    public static let tooltipWidth = 280.0
+
+    /// The placement of a tooltip for the pointer at `x` across a chart `chartWidth` wide.
+    public static func placement(x: Double, chartWidth: Double, gap: Double = 12, margin: Double = 4) -> Placement {
+        let x = min(max(x, 0), chartWidth)
+        let trailing = x < chartWidth / 2
+        let room = trailing ? chartWidth - x : x
+        return Placement(trailing: trailing, width: min(tooltipWidth, max(0, room - gap - margin)))
+    }
+
+    static func counts(_ stops: [StopEvent]) -> [String: Int] {
+        stops.reduce(into: [:]) { $0[$1.target, default: 0] += 1 }
+    }
+
     static func labelMap(_ r: StatsReport) -> [UUID: String] {
         Dictionary(labels(r).map { ($0.block, $0.label) }, uniquingKeysWith: { a, _ in a })
     }

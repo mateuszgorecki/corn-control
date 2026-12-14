@@ -56,6 +56,46 @@ public enum StatsText {
         return "Browser closed: couldn't read it · \(n)" + (browsers.isEmpty ? "" : " (\(browsers.joined(separator: ", ")))")
     }
 
+    /// What a group of closed browsers is called.
+    public static let browserClosedGroup = "Browser closed: couldn't read it"
+
+    /// A collapsed group: "Adult websites · 3 · 17:31" (its name, its stops, the newest one's `time`); `names`
+    /// names blocks.
+    public static func group(_ g: StopGroups.Group, names: [UUID: String], time: (Date) -> String) -> String {
+        "\(groupName(g.key, names: names)) · \(g.count) · \(time(g.newest))"
+    }
+
+    public static func groupName(_ key: StopGroups.Key, names: [UUID: String]) -> String {
+        switch key {
+        case let .block(id): names[id] ?? "deleted block"
+        case .browserClosed: browserClosedGroup
+        }
+    }
+
+    /// One stop of an expanded group: "x.com · Safari" for a site in a known browser, else the domain, the app,
+    /// or the closed browser; `appName` names a bundle ID.
+    public static func stop(_ e: StopEvent, appName: (String) -> String) -> String {
+        switch e.kind {
+        case .site: e.browser.map { "\(e.target) · \(appName($0))" } ?? e.target
+        case .app, .browserClosed: appName(e.target)
+        }
+    }
+
+    /// A chart tooltip: "Adult websites · 7 stops", then "Sites: a.example 3, b.example 2" and "Apps: …" when
+    /// there are any, and a line saying so when they come from only some of the stops; `appName` names a
+    /// bundle ID.
+    public static func detail(_ d: StatsChart.Detail, appName: (String) -> String) -> [String] {
+        var out = ["\(d.label) · \(stops(d.stops))"]
+        if !d.sites.isEmpty { out.append("Sites: " + d.sites.map { "\($0.name) \($0.count)" }.joined(separator: ", ")) }
+        if !d.apps.isEmpty { out.append("Apps: " + d.apps.map { "\(appName($0.name)) \($0.count)" }.joined(separator: ", ")) }
+        switch d.listed {
+        case nil: break
+        case 0: out.append("No sites or apps: these stops are older than the recent stops kept")
+        case let n?: out.append("From the \(n) most recent of these stops only")
+        }
+        return out
+    }
+
     /// "allowance used up at 13:23" (the time in the current time zone).
     public static func allowanceUsedUp(_ at: Date) -> String {
         "allowance used up at \(at.formatted(date: .omitted, time: .shortened))"
