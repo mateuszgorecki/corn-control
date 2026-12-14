@@ -12,6 +12,9 @@ public struct UsageReport: Codable, Hashable, Sendable {
     /// The stops the agent performed since its previous report, for the statistics; `nil` from an agent that
     /// doesn't say (and ignored by a daemon that keeps none).
     public var stops: [StopEvent]?
+    /// The browsers the agent closed because it couldn't read them, apart from `stops` so a daemon that
+    /// doesn't know them still reads the report; `nil` when there were none.
+    public var browserCloses: [StopEvent]?
     /// The agent's version; `nil` from an agent that doesn't say.
     public var agent: ComponentVersion?
     /// Sent while the agent terminates (SIGTERM): its use is recorded, but a dying agent enforces nothing, so
@@ -26,11 +29,30 @@ public struct UsageReport: Codable, Hashable, Sendable {
         self.seconds = seconds
         self.at = at
         self.browsers = browsers
-        self.stops = stops
+        // Closed browsers go in a list of their own; an empty list is left out.
+        self.stops = stops.map { $0.filter(\.isAttempt) }.flatMap { $0.isEmpty ? nil : $0 }
+        browserCloses = stops.map { $0.filter { !$0.isAttempt } }.flatMap { $0.isEmpty ? nil : $0 }
         self.agent = agent
         self.final = final
         self.enforcing = enforcing
     }
+
+    enum CodingKeys: String, CodingKey { case seconds, at, browsers, stops, browserCloses, agent, final, enforcing }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        seconds = try c.decode([AllowancePeriod: TimeInterval].self, forKey: .seconds)
+        at = try c.decode(Date.self, forKey: .at)
+        browsers = try c.decodeIfPresent([String].self, forKey: .browsers)
+        stops = try c.decodeStops(forKey: .stops)?.filter(\.isAttempt)
+        browserCloses = try c.decodeStops(forKey: .browserCloses)?.filter { !$0.isAttempt }
+        agent = try c.decodeIfPresent(ComponentVersion.self, forKey: .agent)
+        final = try c.decodeIfPresent(Bool.self, forKey: .final)
+        enforcing = try c.decodeIfPresent(Bool.self, forKey: .enforcing)
+    }
+
+    /// Every stop and closed browser the report brings.
+    public var allStops: [StopEvent] { (stops ?? []) + (browserCloses ?? []) }
 
     /// Whether the report shows an agent that runs and enforces, so the backstop stays off: neither a final
     /// report nor one sent before the agent's first full tick.

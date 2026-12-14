@@ -250,17 +250,14 @@ final class Agent {
         feed.setBrowsers(finder.browserIDs())
         let identities = Dictionary(processes.map { ($0.pid, $0.identity) }, uniquingKeysWith: { a, _ in a })
         for order in ClosePlanner.orders(for: processes, policy: policy, ownBundleID: ownBundleID) where terminator.close(pid: order.pid) {
-            let block: Block?
             switch order.reason {
             case let .blockedApp(name):
                 AgentLog.say("closing \(order.name) (pid \(order.pid)): blocked by \(name)")
-                block = identities[order.pid].flatMap { policy.blockingBlock(for: $0) }
             case let .unreadableBrowser(why):
                 AgentLog.say("closing browser \(order.name) (pid \(order.pid)): tier 4 (\(why)) while a path rule is active")
-                block = policy.urlVisibilityBlock
             }
-            if let block, let identity = identities[order.pid] {
-                feed.noteStop(.app(bundleID: identity.bundleID, path: identity.path, block: block.id, at: feed.now()))
+            if let identity = identities[order.pid], let stop = order.stop(identity: identity, policy: policy, at: feed.now()) {
+                feed.noteStop(stop)
             }
             notify(order.message)
         }
@@ -425,7 +422,10 @@ final class Agent {
         for (from, to) in result.sweep.redirected { AgentLog.say("redirected \(b.name) via \(tier): \(from) -> \(to)") }
         for url in result.sweep.closed { AgentLog.say("closed a tab of \(b.name) via \(tier): \(url) (no block page took)") }
         // Stamped with the block that enforced them and when, even if the scan failed after them.
-        for stop in result.sweep.stops { feed.noteStop(stop) }
+        for var stop in result.sweep.stops {
+            stop.browser = stop.browser ?? b.bundleID
+            feed.noteStop(stop)
+        }
         let after = b.tiers.active(accessibilityTrusted: trusted)
         if after != before, let detail = result.detail { AgentLog.say("\(b.name) \(tier) failed: \(detail)") }
         logTier(&b)

@@ -193,6 +193,19 @@ public struct CloseOrder: Hashable, Sendable {
         case .unreadableBrowser: "\(name) is closed while a block with paths or exceptions is active"
         }
     }
+
+    /// What the close counts as in the statistics, for the process `identity` under `policy`: an app stop of
+    /// the block that blocks it, or a closed browser of the block that needs to see URLs (not a stop).
+    public func stop(identity: AppIdentity, policy: EffectivePolicy, at: Date) -> StopEvent? {
+        switch reason {
+        case .blockedApp:
+            return policy.blockingBlock(for: identity).map { .app(bundleID: identity.bundleID, path: identity.path, block: $0.id, at: at) }
+        case .unreadableBrowser:
+            return policy.urlVisibilityBlock.map {
+                .browserClosed(bundleID: identity.bundleID, path: identity.path, block: $0.id, reason: .unreadable, at: at)
+            }
+        }
+    }
 }
 
 /// Decides which running processes must be closed under a policy. The agent's own bundle is never closed.

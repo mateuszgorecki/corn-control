@@ -1,10 +1,21 @@
 import Foundation
 
-/// One attempt a block stopped: a blocked page left or its tab closed, or an app closed.
+/// One attempt a block stopped: a blocked page left or its tab closed, or an app closed. Or a browser
+/// closed because no one could read its tabs while a block needed to (`browserClosed`): not an attempt, so
+/// it never counts in a block's stops and travels and is stored apart from them (see `BlockStats.closes`).
 public struct StopEvent: Codable, Hashable, Sendable {
     public enum Kind: String, Codable, Hashable, Sendable {
         case site
         case app
+        case browserClosed
+    }
+
+    /// Why a browser was closed (`Kind.browserClosed`).
+    public enum CloseReason: String, Codable, Hashable, Sendable {
+        /// The agent couldn't read its tabs (tier 4).
+        case unreadable
+        /// The agent was silent, so the daemon's backstop closed it.
+        case agentSilent
     }
 
     /// Names this stop, so a report sent again (its reply was lost) counts it once; `nil` from an agent
@@ -13,30 +24,78 @@ public struct StopEvent: Codable, Hashable, Sendable {
     public var at: Date
     public var block: UUID
     public var kind: Kind
-    /// The domain for a site (never a full URL), the bundle ID (else the executable's name) for an app.
+    /// The domain for a site (never a full URL), the bundle ID (else the executable's name) for an app or a
+    /// closed browser.
     public var target: String
     /// An opaque name of the tab a site stop happened in, for the repeat window; never stored.
     public var tab: String?
+    /// The bundle ID of the browser a site stop happened in; `nil` where the agent doesn't know (or say).
+    public var browser: String?
+    /// Why the browser was closed, for `browserClosed`.
+    public var reason: CloseReason?
 
-    public init(id: UUID? = UUID(), at: Date, block: UUID, kind: Kind, target: String, tab: String? = nil) {
+    public init(id: UUID? = UUID(), at: Date, block: UUID, kind: Kind, target: String, tab: String? = nil,
+                browser: String? = nil, reason: CloseReason? = nil) {
         self.id = id
         self.at = at
         self.block = block
         self.kind = kind
         self.target = target
         self.tab = tab
+        self.browser = browser
+        self.reason = reason
     }
 
-    /// A site stop for `url`, keeping only its host; `nil` for anything that is not `http(s)`.
-    public static func site(_ url: String, block: UUID, at: Date, tab: String? = nil) -> StopEvent? {
-        NormalizedURL(url).map { StopEvent(at: at, block: block, kind: .site, target: $0.host, tab: tab) }
+    /// A site stop for `url` in `browser` (a bundle ID), keeping only its host; `nil` for anything that is not
+    /// `http(s)`.
+    public static func site(_ url: String, block: UUID, at: Date, tab: String? = nil, browser: String? = nil) -> StopEvent? {
+        NormalizedURL(url).map {
+            StopEvent(at: at, block: block, kind: .site, target: $0.host, tab: tab, browser: Self.nonEmpty(browser))
+        }
     }
 
     /// An app stop: the bundle ID, else the last path component of `path`.
     public static func app(bundleID: String?, path: String, block: UUID, at: Date) -> StopEvent {
-        let target = bundleID.flatMap { $0.isEmpty ? nil : $0 } ?? (path as NSString).lastPathComponent
-        return StopEvent(at: at, block: block, kind: .app, target: target)
+        StopEvent(at: at, block: block, kind: .app, target: Self.target(bundleID: bundleID, path: path))
     }
+
+    /// A browser closed for `block` (the block that needs to see its URLs) because it couldn't be read: the
+    /// bundle ID, else the last path component of `path`.
+    public static func browserClosed(bundleID: String?, path: String, block: UUID, reason: CloseReason, at: Date) -> StopEvent {
+        StopEvent(at: at, block: block, kind: .browserClosed, target: Self.target(bundleID: bundleID, path: path), reason: reason)
+    }
+
+    /// Whether this is a stopped attempt (a site or an app), not a closed browser.
+    public var isAttempt: Bool { kind != .browserClosed }
+
+    static func target(bundleID: String?, path: String) -> String {
+        nonEmpty(bundleID) ?? (path as NSString).lastPathComponent
+    }
+
+    static func nonEmpty(_ s: String?) -> String? { s.flatMap { $0.isEmpty ? nil : $0 } }
+}
+
+/// Lists of stops are read one by one: a stop of a kind this version doesn't know (from a newer daemon or
+/// agent) is left out instead of failing the whole list.
+extension KeyedDecodingContainer {
+    func decodeStops(forKey key: Key) throws -> [StopEvent]? {
+        guard contains(key), try !decodeNil(forKey: key) else { return nil }
+        var list = try nestedUnkeyedContainer(forKey: key)
+        var stops: [StopEvent] = []
+        while !list.isAtEnd {
+            if let stop = try? list.decode(StopEvent.self) {
+                stops.append(stop)
+            } else {
+                _ = try list.decode(SkippedElement.self)
+            }
+        }
+        return stops
+    }
+}
+
+/// Decodes any value and keeps nothing, to step over an element that can't be read.
+private struct SkippedElement: Decodable {
+    init(from decoder: any Decoder) throws {}
 }
 
 /// One block's numbers on one day (in the daemon's time zone).
@@ -53,6 +112,12 @@ public struct DayStats: Codable, Hashable, Sendable {
     public var sites: [String: Int] = [:]
     /// Stops per app, kept like `sites`.
     public var apps: [String: Int] = [:]
+    /// Browsers closed because they couldn't be read (not counted as stops); `nil` before any.
+    public var browserCloses: Int?
+    /// Those closes per browser, kept like `sites`.
+    public var closedBrowsers: [String: Int]?
+    /// When the block's allowance was used up that day, the first time; `nil` while it wasn't.
+    public var allowanceUsedUpAt: Date?
 
     public init(day: String, block: UUID) {
         self.day = day
@@ -77,8 +142,11 @@ public struct BlockStats: Codable, Sendable, Equatable {
 
     /// Oldest day first, then by block.
     public private(set) var days: [DayStats] = []
-    /// Oldest first by time, at most `recentLimit`.
+    /// Oldest first by time, at most `recentLimit`; stopped attempts only.
     public private(set) var recent: [StopEvent] = []
+    /// Browsers closed because they couldn't be read, kept like `recent` (and apart from it, so a daemon
+    /// that doesn't know the kind still reads its stops).
+    public private(set) var closes: [StopEvent] = []
     /// The IDs of the latest stops received (counted or not), oldest first; stored, so they outlive a restart.
     private var seen: [UUID] = []
     private var seenSet: Set<UUID> = []
@@ -92,14 +160,15 @@ public struct BlockStats: Codable, Sendable, Equatable {
         var tab: String?
     }
 
-    enum CodingKeys: String, CodingKey { case days, recent, seen }
+    enum CodingKeys: String, CodingKey { case days, recent, closes, seen }
 
     public init() {}
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         days = try c.decodeIfPresent([DayStats].self, forKey: .days) ?? []
-        recent = try c.decodeIfPresent([StopEvent].self, forKey: .recent) ?? []
+        recent = try c.decodeStops(forKey: .recent)?.filter(\.isAttempt) ?? []
+        closes = try c.decodeStops(forKey: .closes)?.filter { !$0.isAttempt } ?? []
         seen = try c.decodeIfPresent([UUID].self, forKey: .seen) ?? []
         seenSet = Set(seen)
     }
@@ -108,13 +177,16 @@ public struct BlockStats: Codable, Sendable, Equatable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(days, forKey: .days)
         try c.encode(recent, forKey: .recent)
+        if !closes.isEmpty { try c.encode(closes, forKey: .closes) }
         try c.encode(seen, forKey: .seen)
     }
 
-    public static func == (a: BlockStats, b: BlockStats) -> Bool { a.days == b.days && a.recent == b.recent && a.seen == b.seen }
+    public static func == (a: BlockStats, b: BlockStats) -> Bool {
+        a.days == b.days && a.recent == b.recent && a.closes == b.closes && a.seen == b.seen
+    }
 
     /// Counts a stop unless its ID was seen or it repeats an attempt within `repeatWindow`; returns whether it
-    /// was counted.
+    /// was counted. A closed browser counts as such, never as a stop of its block.
     @discardableResult
     public mutating func record(_ event: StopEvent, clock: WeekClock) -> Bool {
         var event = event
@@ -136,14 +208,37 @@ public struct BlockStats: Codable, Sendable, Equatable {
             case .app:
                 d.appStops += 1
                 Self.count(event.target, in: &d.apps)
+            case .browserClosed:
+                d.browserCloses = (d.browserCloses ?? 0) + 1
+                var browsers = d.closedBrowsers ?? [:]
+                Self.count(event.target, in: &browsers)
+                d.closedBrowsers = browsers
+                return
             }
             if d.hours.indices.contains(hour) { d.hours[hour] += 1 }
         }
-        // Reports bring older stops after the backstop's newer ones: keep the ring in time order, drop the oldest.
-        let i = recent.lastIndex { $0.at <= event.at }.map { $0 + 1 } ?? 0
-        recent.insert(event, at: i)
-        if recent.count > Self.recentLimit { recent.removeFirst(recent.count - Self.recentLimit) }
+        if event.isAttempt { Self.insert(event, into: &recent) } else { Self.insert(event, into: &closes) }
         return true
+    }
+
+    /// Reports bring older stops after the backstop's newer ones: keeps the ring in time order, drops the oldest.
+    private static func insert(_ event: StopEvent, into ring: inout [StopEvent]) {
+        let i = ring.lastIndex { $0.at <= event.at }.map { $0 + 1 } ?? 0
+        ring.insert(event, at: i)
+        if ring.count > recentLimit { ring.removeFirst(ring.count - recentLimit) }
+    }
+
+    /// Notes that `block`'s allowance was used up at `date`, unless it already was that day; returns whether
+    /// it was noted.
+    @discardableResult
+    public mutating func allowanceUsedUp(block: UUID, at date: Date, clock: WeekClock) -> Bool {
+        var noted = false
+        update(day: Self.day(date, clock: clock), block: block) { d in
+            guard d.allowanceUsedUpAt == nil else { return }
+            d.allowanceUsedUpAt = date
+            noted = true
+        }
+        return noted
     }
 
     /// Adds allowance use of `block` to the day of `date`.
@@ -156,11 +251,12 @@ public struct BlockStats: Codable, Sendable, Equatable {
     @discardableResult
     public mutating func prune(at now: Date, clock: WeekClock) -> Bool {
         let first = Self.firstDay(days: Self.retentionDays, at: now, clock: clock)
-        let before = (days.count, recent.count)
+        let before = (days.count, recent.count, closes.count)
         days.removeAll { $0.day < first.key }
         recent.removeAll { $0.at < first.start }
+        closes.removeAll { $0.at < first.start }
         lastHit = lastHit.filter { abs(now.timeIntervalSince($0.value)) < Self.repeatWindow }
-        return (days.count, recent.count) != before
+        return (days.count, recent.count, closes.count) != before
     }
 
     /// The numbers of the last `days` days (1 is today alone) at `now`; `configuration` names the blocks.
@@ -192,10 +288,12 @@ public struct BlockStats: Codable, Sendable, Equatable {
         }
         let daily = inRange.map {
             StatsReport.DayTotals(day: $0.day, block: $0.block, siteStops: $0.siteStops, appStops: $0.appStops,
-                                  allowanceSeconds: $0.allowanceSeconds)
+                                  allowanceSeconds: $0.allowanceSeconds, browserCloses: $0.browserCloses,
+                                  closedBrowsers: $0.closedBrowsers, allowanceUsedUpAt: $0.allowanceUsedUpAt)
         }
         return StatsReport(at: now, days: span, blocks: blocks, daily: daily,
-                           recent: recent.filter { $0.at >= first.start }.reversed())
+                           recent: recent.filter { $0.at >= first.start }.reversed(),
+                           browserCloses: closes.filter { $0.at >= first.start }.reversed())
     }
 
     // MARK: Helpers
@@ -277,14 +375,27 @@ public struct StatsReport: Codable, Hashable, Sendable {
         public var siteStops: Int
         public var appStops: Int
         public var allowanceSeconds: TimeInterval
+        /// Browsers closed because they couldn't be read (not stops); `nil` from a daemon that doesn't say.
+        public var browserCloses: Int?
+        /// Those closes per browser bundle ID.
+        public var closedBrowsers: [String: Int]?
+        /// When the allowance was used up that day; `nil` while it wasn't (or from a daemon that doesn't say).
+        public var allowanceUsedUpAt: Date?
 
-        public init(day: String, block: UUID, siteStops: Int, appStops: Int, allowanceSeconds: TimeInterval) {
+        public init(day: String, block: UUID, siteStops: Int, appStops: Int, allowanceSeconds: TimeInterval,
+                    browserCloses: Int? = nil, closedBrowsers: [String: Int]? = nil, allowanceUsedUpAt: Date? = nil) {
             self.day = day
             self.block = block
             self.siteStops = siteStops
             self.appStops = appStops
             self.allowanceSeconds = allowanceSeconds
+            self.browserCloses = browserCloses
+            self.closedBrowsers = closedBrowsers
+            self.allowanceUsedUpAt = allowanceUsedUpAt
         }
+
+        /// The closed browsers, most closed first (ties by name).
+        public var topClosedBrowsers: [(name: String, count: Int)] { BlockTotals.top(closedBrowsers ?? [:], .max) }
     }
 
     public var at: Date
@@ -294,14 +405,30 @@ public struct StatsReport: Codable, Hashable, Sendable {
     public var blocks: [BlockTotals]
     /// Oldest day first.
     public var daily: [DayTotals]
-    /// Newest first.
+    /// Stopped attempts, newest first.
     public var recent: [StopEvent]
+    /// Browsers closed because they couldn't be read, newest first; `nil` from a daemon that keeps none.
+    public var browserCloses: [StopEvent]?
 
-    public init(at: Date, days: Int, blocks: [BlockTotals], daily: [DayTotals], recent: [StopEvent]) {
+    public init(at: Date, days: Int, blocks: [BlockTotals], daily: [DayTotals], recent: [StopEvent],
+                browserCloses: [StopEvent]? = nil) {
         self.at = at
         self.days = days
         self.blocks = blocks
         self.daily = daily
         self.recent = recent
+        self.browserCloses = browserCloses
+    }
+
+    enum CodingKeys: String, CodingKey { case at, days, blocks, daily, recent, browserCloses }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        at = try c.decode(Date.self, forKey: .at)
+        days = try c.decode(Int.self, forKey: .days)
+        blocks = try c.decode([BlockTotals].self, forKey: .blocks)
+        daily = try c.decode([DayTotals].self, forKey: .daily)
+        recent = try c.decodeStops(forKey: .recent)?.filter(\.isAttempt) ?? []
+        browserCloses = try c.decodeStops(forKey: .browserCloses)?.filter { !$0.isAttempt }
     }
 }
