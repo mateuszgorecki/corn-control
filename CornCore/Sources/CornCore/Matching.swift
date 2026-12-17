@@ -30,6 +30,19 @@ public struct NormalizedURL: Hashable, Sendable {
     static func stripWWW(_ host: String) -> String {
         host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
+
+    /// `url` as the agent's log names it: host without `www.` plus path, never the query or fragment;
+    /// only the scheme for anything that is not `http(s)`.
+    public static func logged(_ url: String) -> String {
+        guard let comps = URLComponents(string: url.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = comps.scheme?.lowercased()
+        else { return "an unparsable URL" }
+        guard scheme == "http" || scheme == "https", var host = comps.host?.lowercased(), !host.isEmpty else {
+            return "a \(scheme): URL"
+        }
+        if host.hasSuffix(".") { host.removeLast() }
+        return stripWWW(host) + (comps.percentEncodedPath.isEmpty ? "/" : comps.percentEncodedPath)
+    }
 }
 
 extension WebRule {
@@ -127,6 +140,12 @@ extension Block {
     /// Whether this block's rules catch the URL and its own exceptions don't let it through.
     public func catches(_ url: NormalizedURL) -> Bool {
         web.contains { $0.matches(url) } && !exceptions.contains { $0.matches(url) }
+    }
+
+    /// The first of this block's web rules that matches `url` (exceptions not consulted), for the log.
+    public func rule(matching url: String) -> WebRule? {
+        guard let u = NormalizedURL(url) else { return nil }
+        return web.first { $0.matches(u) }
     }
 }
 

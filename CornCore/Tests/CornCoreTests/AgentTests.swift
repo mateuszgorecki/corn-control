@@ -459,6 +459,19 @@ import Testing
         #expect(r.read(WindowSnapshot(window: 2, title: "Short", webArea: .withoutURL, addressBar: .init(focused: true, text: ""))) == .unreadable)
     }
 
+    /// The agent's log names a URL by host and path only, and the rule that caught it.
+    @Test func loggedURLsKeepNoQueryOrFragment() {
+        #expect(NormalizedURL.logged("https://www.Video.example/shorts/AbC?si=secret&t=1#frag") == "video.example/shorts/AbC")
+        #expect(NormalizedURL.logged("http://video.example") == "video.example/")
+        #expect(NormalizedURL.logged("file:///Applications/X.app/blocked.html?url=a") == "a file: URL")
+        let block = Block(name: "Video", web: ["other.example", "video.example/shorts"], exceptions: ["video.example/shorts/ok"])
+        #expect(block.rule(matching: "https://video.example/shorts/1?x=2")?.pattern == "video.example/shorts")
+        #expect(block.rule(matching: "https://video.example/") == nil)
+        var sweep = TabSweep()
+        sweep.left("https://video.example/shorts/1?x=2", to: .closed, block: block, tab: "9/focused", at: .now)
+        #expect(sweep.notes == [SweepNote(url: "video.example/shorts/1", rule: "video.example/shorts", block: "Video", tab: "9/focused", closed: true)])
+    }
+
     /// Regression: an address bar whose `AXValue` can't be read is no empty bar, so a run of such
     /// windows moves the browser to tier 4 instead of resetting the counter every poll.
     @Test func unavailableBarValueCountsTowardTier4() {

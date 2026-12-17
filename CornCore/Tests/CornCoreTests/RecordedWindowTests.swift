@@ -328,6 +328,40 @@ struct RecordedWindow: WindowTree {
         #expect(try RecordedWindow(overPage).read() == .present("https://video.example/shorts/1"))
     }
 
+    /// Regression (the owner's case): Yab showed a Short, then another page of the same site whose web
+    /// area isn't exposed after the tab switch, under the same window title, and the user typed the site's
+    /// home into the command bar. Tier 2 read the remembered Short, the path rule matched it, and the block
+    /// page was typed into the command bar instead of the home page. A remembered URL is now metered but
+    /// never redirected; a Short the window shows is still redirected.
+    @Test func rememberedShortBehindTheCommandBarIsNotRedirected() throws {
+        let shorts = "https://video.example/shorts/1"
+        let policy = EffectivePolicy(configuration: Configuration(blocks: [
+            Block(name: "Shorts", web: ["video.example/shorts"]),
+        ]), at: .now)
+        let redirector = Redirector(pages: [BlockPage(base: URL(string: "http://127.0.0.1:9/blocked.html")!)], policy: policy, settle: {})
+        var reader = FocusedTabReader()
+
+        let short = reader.read(try RecordedWindow(Self.page).snapshot(title: "Video"))
+        #expect(short == .present(shorts) && !reader.remembered)
+        #expect(redirector.block(for: short, remembered: reader.remembered)?.name == "Shorts")
+
+        let typingHome = Self.switched + "\n" + """
+            AXTextField value="video.example" FOCUSED
+            AXButton desc="Open in New Tab, ↩"
+        """
+        let reading = reader.read(try RecordedWindow(typingHome).snapshot(title: "Video"))
+        // What the window shows is unknown; the reader stands in the remembered Short, which the rule matches.
+        #expect(reading == .present(shorts) && reader.remembered)
+        #expect(policy.blockingBlock(for: shorts)?.name == "Shorts")
+        #expect(redirector.block(for: reading, remembered: reader.remembered) == nil)
+
+        // The home page itself, once the window shows it, is no rule's business.
+        let home = Self.page.replacingOccurrences(of: "/shorts/1", with: "/")
+        let shown = reader.read(try RecordedWindow(home).snapshot(title: "Video"))
+        #expect(shown == .present("https://video.example/") && !reader.remembered)
+        #expect(redirector.block(for: shown, remembered: reader.remembered) == nil)
+    }
+
     /// The settings window: a table and an unfocused, empty search field, no web area.
     @Test func settingsWindowIsEmpty() throws {
         let settings = """

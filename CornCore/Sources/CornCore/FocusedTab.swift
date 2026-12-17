@@ -75,6 +75,9 @@ public struct FocusedTabReader: Hashable, Sendable {
     }
 
     private(set) var seen: Seen?
+    /// The last `read` gave the remembered URL, not one the window shows now. Only the window and title
+    /// tie it to the page, and a title can stay the same on another page of the site.
+    public private(set) var remembered = false
 
     public init() {}
 
@@ -82,13 +85,17 @@ public struct FocusedTabReader: Hashable, Sendable {
     /// when it is known not to be focused); a missing window, bar or value is `unreadable` unless
     /// something proves there is no page.
     public mutating func read(_ s: WindowSnapshot) -> TabReading {
+        remembered = false
         guard let window = s.window else { return s.windowCount == 0 ? .absent : .unreadable }
         if case let .url(u) = s.webArea { return remember(u, in: s, window) }
         guard let bar = s.addressBar else {
             return s.webArea == .absent && s.otherWindowReadable ? .absent : .unreadable
         }
         if bar.focused != false {
-            if let seen, seen.window == window, seen.title == s.title { return .present(seen.url) }
+            if let seen, seen.window == window, seen.title == s.title {
+                remembered = true
+                return .present(seen.url)
+            }
             return s.webArea == .absent ? .absent : .unreadable
         }
         guard let text = bar.text else { return .unreadable }
@@ -99,5 +106,16 @@ public struct FocusedTabReader: Hashable, Sendable {
     private mutating func remember(_ url: String, in s: WindowSnapshot, _ window: Int) -> TabReading {
         seen = Seen(window: window, title: s.title, url: url)
         return .present(url)
+    }
+}
+
+extension Redirector {
+    /// The block a tier-2 scan redirects the focused window for: only a URL the window shows now. A
+    /// remembered URL behind a focused field still counts for the allowance meter but is never written
+    /// over. The page may have moved on under the same title (Yab after a tab switch), and the field may
+    /// be the one the user is typing a new address in, so the block page would replace what they typed.
+    public func block(for reading: TabReading, remembered: Bool) -> Block? {
+        guard case let .present(url) = reading, !remembered else { return nil }
+        return block(for: url)
     }
 }

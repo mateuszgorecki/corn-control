@@ -419,8 +419,10 @@ final class Agent {
             b.firstPage = page
         }
         if result.outcome == .timedOut { AgentLog.say("\(b.name) didn't answer on \(tier): \(result.detail ?? "")") }
-        for (from, to) in result.sweep.redirected { AgentLog.say("redirected \(b.name) via \(tier): \(from) -> \(to)") }
-        for url in result.sweep.closed { AgentLog.say("closed a tab of \(b.name) via \(tier): \(url) (no block page took)") }
+        // Host and path only, with the rule and block behind each: never a query string.
+        for note in result.sweep.notes {
+            AgentLog.say(note.closed ? "closed a tab of \(b.name) via \(tier): \(note) (no block page took)" : "redirected \(b.name) via \(tier): \(note)")
+        }
         // Stamped with the block that enforced them and when, even if the scan failed after them.
         for stop in result.sweep.stops(in: b.bundleID) { feed.noteStop(stop) }
         let after = b.tiers.active(accessibilityTrusted: trusted)

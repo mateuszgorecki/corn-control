@@ -97,7 +97,7 @@ final class BrowserSession: @unchecked Sendable {
                 }
             }
             try redirector.sweep(tabs, first: firstPage, now: now, into: &result.sweep)
-            if let original = result.sweep.refused { return failed(.refused, "kept \(original)") }
+            if let original = result.sweep.refused { return failed(.refused, "kept \(NormalizedURL.logged(original))") }
         } catch let failure as TabFailure {
             switch failure {
             case let .denied(why): return failed(.denied, why)

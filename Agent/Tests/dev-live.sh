@@ -104,7 +104,7 @@ await_tier() {
 # Opens a blocked page (the Short, or the live page); the browser must show the block page for it
 # within 2 s, logged by the agent via TIER.
 check_short() {
-  local name="$1" app="$2" bundle="$3" tier="$4" kind="${5:-short}" u="" took start pattern url tag blocked_short page
+  local name="$1" app="$2" bundle="$3" tier="$4" kind="${5:-short}" u="" took start pattern url tag blocked_short page shown
   page="$(page_url "$kind")"
   blocked_short="blocked.html?url=$(page_quoted "$kind")"
   own "$bundle"
@@ -121,7 +121,10 @@ check_short() {
   [[ "$u" =~ ^(file://.*/CornControlAgent\.app/Contents/Resources/blocked\.html|http://127\.0\.0\.1:[0-9]+/blocked\.html)\?url= ]] || fail "$name $tier: unexpected page $u"
   echo "$name $tier: showed the block page ${took} ms after $page was opened (${u%%\?*})"
   ((took <= 2000)) || fail "$name $tier took ${took} ms (more than 2 s)"
-  pattern="redirected ${bundle//./\\.} \(pid [0-9]+\) via $tier: ${page//./\\.}#$tag"
+  # The log names host and path only (no scheme, `www.`, query or fragment).
+  shown="${page#https://}"
+  shown="${shown#www.}"
+  pattern="redirected ${bundle//./\\.} \(pid [0-9]+\) via $tier: ${shown//./\\.} by rule "
   for _ in $(seq 30); do grep -qE "$pattern" "$store/agent.log" && break; sleep 0.1; done
   grep -E "$pattern" "$store/agent.log" || fail "$name: the block page was not reached via $tier"
   sleep 1
