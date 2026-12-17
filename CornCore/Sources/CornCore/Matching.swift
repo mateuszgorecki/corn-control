@@ -30,6 +30,19 @@ public struct NormalizedURL: Hashable, Sendable {
     static func stripWWW(_ host: String) -> String {
         host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
+
+    /// `url` as the agent's log names it: host without `www.` plus path, never the query or fragment;
+    /// only the scheme for anything that is not `http(s)`.
+    public static func logged(_ url: String) -> String {
+        guard let comps = URLComponents(string: url.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = comps.scheme?.lowercased()
+        else { return "an unparsable URL" }
+        guard scheme == "http" || scheme == "https", var host = comps.host?.lowercased(), !host.isEmpty else {
+            return "a \(scheme): URL"
+        }
+        if host.hasSuffix(".") { host.removeLast() }
+        return stripWWW(host) + (comps.percentEncodedPath.isEmpty ? "/" : comps.percentEncodedPath)
+    }
 }
 
 extension WebRule {
@@ -76,6 +89,17 @@ extension WebRule {
     public var isURLWide: Bool {
         let p = parts
         return p.path == nil && p.host.contains("*") && p.host.hasSuffix("*")
+    }
+
+    /// The pattern as the agent's log names it: never a query or fragment. A query-bearing pattern keeps
+    /// what comes before `?` or `#`, written out or percent-encoded (`%3F`, `%23`: matching decodes the
+    /// path); a whole-URL wildcard (`*item=42*`) may be all query, so it is not shown.
+    public var logged: String {
+        if isURLWide { return "a whole-URL pattern" }
+        let p = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cuts = ["?", "#", "%3f", "%23"].compactMap { p.range(of: $0, options: .caseInsensitive)?.lowerBound }
+        guard let cut = cuts.min() else { return p }
+        return String(p[..<cut]) + "?…"
     }
 
     public func matches(_ urlString: String) -> Bool {
@@ -127,6 +151,17 @@ extension Block {
     /// Whether this block's rules catch the URL and its own exceptions don't let it through.
     public func catches(_ url: NormalizedURL) -> Bool {
         web.contains { $0.matches(url) } && !exceptions.contains { $0.matches(url) }
+    }
+
+    /// The first of this block's web rules that matches `url` (exceptions not consulted), for the log.
+    public func rule(matching url: String) -> WebRule? {
+        guard let u = NormalizedURL(url) else { return nil }
+        return web.first { $0.matches(u) }
+    }
+
+    /// `rule(matching:)` as the agent's log names it (`WebRule.logged`), or `(none)`.
+    public func loggedRule(matching url: String) -> String {
+        rule(matching: url).map { "\"\($0.logged)\"" } ?? "(none)"
     }
 }
 

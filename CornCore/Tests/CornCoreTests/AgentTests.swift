@@ -459,6 +459,47 @@ import Testing
         #expect(r.read(WindowSnapshot(window: 2, title: "Short", webArea: .withoutURL, addressBar: .init(focused: true, text: ""))) == .unreadable)
     }
 
+    /// The agent's log names a URL by host and path only, and the rule that caught it.
+    @Test func loggedURLsKeepNoQueryOrFragment() {
+        #expect(NormalizedURL.logged("https://www.Video.example/shorts/AbC?si=secret&t=1#frag") == "video.example/shorts/AbC")
+        #expect(NormalizedURL.logged("http://video.example") == "video.example/")
+        #expect(NormalizedURL.logged("file:///Applications/X.app/blocked.html?url=a") == "a file: URL")
+        let block = Block(name: "Video", web: ["other.example", "video.example/shorts"], exceptions: ["video.example/shorts/ok"])
+        #expect(block.rule(matching: "https://video.example/shorts/1?x=2")?.pattern == "video.example/shorts")
+        #expect(block.rule(matching: "https://video.example/") == nil)
+        var sweep = TabSweep()
+        sweep.left("https://video.example/shorts/1?x=2", to: .closed, block: block, tab: "9/focused", at: .now)
+        #expect(sweep.notes == [SweepNote(url: "video.example/shorts/1", rule: "\"video.example/shorts\"", block: "Video", tab: "9/focused", closed: true)])
+    }
+
+    /// Rules can match a query, so the log names a rule without one: a query-bearing pattern keeps what comes
+    /// before `?` or `#`, a whole-URL wildcard is not shown at all.
+    @Test func loggedRulesKeepNoQuery() {
+        #expect(WebRule("video.example/watch?v=private-id").logged == "video.example/watch?…")
+        #expect(WebRule("https://video.example?v=private-id").logged == "https://video.example?…")
+        #expect(WebRule("video.example/watch#t=private").logged == "video.example/watch?…")
+        #expect(WebRule("*v=private-id*").logged == "a whole-URL pattern")
+        #expect(WebRule("video.example/shorts").logged == "video.example/shorts")
+        // Matching percent-decodes the path, so an encoded delimiter starts a query too.
+        #expect(WebRule("video.example/watch%3Fv=private-id").logged == "video.example/watch?…")
+        #expect(WebRule("video.example/watch%3fv=private-id").logged == "video.example/watch?…")
+        #expect(WebRule("video.example/watch%23t=private").logged == "video.example/watch?…")
+        #expect(WebRule("video.example/a%20b").logged == "video.example/a%20b")
+
+        let encoded = "video.example/play%3Flist=private-list"
+        let block = Block(name: "Video", web: ["video.example/watch?v=private-id", WebRule(encoded), "*list=private-list*"])
+        #expect(block.rule(matching: "https://video.example/play?list=private-list")?.pattern == encoded)
+        var sweep = TabSweep()
+        sweep.left("https://video.example/watch?v=private-id", to: .redirected(to: "x", page: 0), block: block, tab: "9/2", at: .now)
+        sweep.left("https://other.example/play?list=private-list", to: .redirected(to: "x", page: 0), block: block, tab: "9/3", at: .now)
+        sweep.left("https://video.example/play?list=private-list", to: .redirected(to: "x", page: 0), block: block, tab: "9/4", at: .now)
+        #expect(sweep.notes.map(\.rule) == ["\"video.example/watch?…\"", "\"a whole-URL pattern\"", "\"video.example/play?…\""])
+        let logged = sweep.notes.map(\.description).joined(separator: "\n")
+        #expect(!logged.contains("private"))
+        #expect(block.loggedRule(matching: "https://video.example/watch?v=private-id") == "\"video.example/watch?…\"")
+        #expect(block.loggedRule(matching: "https://video.example/") == "(none)")
+    }
+
     /// Regression: an address bar whose `AXValue` can't be read is no empty bar, so a run of such
     /// windows moves the browser to tier 4 instead of resetting the counter every poll.
     @Test func unavailableBarValueCountsTowardTier4() {

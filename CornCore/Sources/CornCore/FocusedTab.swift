@@ -75,6 +75,9 @@ public struct FocusedTabReader: Hashable, Sendable {
     }
 
     private(set) var seen: Seen?
+    /// The last `read` gave the remembered URL, not one the window shows now. Only the window and title
+    /// tie it to the page, and a title can stay the same on another page of the site.
+    public private(set) var remembered = false
 
     public init() {}
 
@@ -82,13 +85,17 @@ public struct FocusedTabReader: Hashable, Sendable {
     /// when it is known not to be focused); a missing window, bar or value is `unreadable` unless
     /// something proves there is no page.
     public mutating func read(_ s: WindowSnapshot) -> TabReading {
+        remembered = false
         guard let window = s.window else { return s.windowCount == 0 ? .absent : .unreadable }
         if case let .url(u) = s.webArea { return remember(u, in: s, window) }
         guard let bar = s.addressBar else {
             return s.webArea == .absent && s.otherWindowReadable ? .absent : .unreadable
         }
         if bar.focused != false {
-            if let seen, seen.window == window, seen.title == s.title { return .present(seen.url) }
+            if let seen, seen.window == window, seen.title == s.title {
+                remembered = true
+                return .present(seen.url)
+            }
             return s.webArea == .absent ? .absent : .unreadable
         }
         guard let text = bar.text else { return .unreadable }
@@ -99,5 +106,30 @@ public struct FocusedTabReader: Hashable, Sendable {
     private mutating func remember(_ url: String, in s: WindowSnapshot, _ window: Int) -> TabReading {
         seen = Seen(window: window, title: s.title, url: url)
         return .present(url)
+    }
+}
+
+/// What a tier-2 scan does with the focused window's reading.
+public enum FocusedTabStep: Equatable, Sendable {
+    /// No page, or a URL no block catches: the scan answered.
+    case leave
+    /// A blocked URL the window shows now: redirect it.
+    case redirect(Block)
+    /// A blocked URL only remembered behind a focused field. It is not written over: the page may have moved
+    /// on under the same title (Yab after a tab switch), and the field may be the one the user is typing a new
+    /// address in. It is no answer either: the scan counts as `unreadable`, so a field that stays focused over
+    /// it moves the browser on to tier 4 after `TierTracker.unreadableLimit` scans, like any other window
+    /// tier 2 can't read.
+    case holdBack(Block)
+
+    /// The outcome the scan reports to its tier's tracker (`redirect` reports what the redirect did).
+    public var outcome: TierTracker.Outcome { if case .holdBack = self { .unreadable } else { .answered } }
+}
+
+extension Redirector {
+    /// The step for `reading`; `remembered`: the reader gave the URL remembered behind a focused field.
+    public func step(for reading: TabReading, remembered: Bool) -> FocusedTabStep {
+        guard case let .present(url) = reading, let block = block(for: url) else { return .leave }
+        return remembered ? .holdBack(block) : .redirect(block)
     }
 }

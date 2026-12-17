@@ -328,6 +328,88 @@ struct RecordedWindow: WindowTree {
         #expect(try RecordedWindow(overPage).read() == .present("https://video.example/shorts/1"))
     }
 
+    /// Regression (the owner's case): Yab showed a Short, then another page of the same site whose web
+    /// area isn't exposed after the tab switch, under the same window title, and the user typed the site's
+    /// home into the command bar. Tier 2 read the remembered Short, the path rule matched it, and the block
+    /// page was typed into the command bar instead of the home page. A remembered URL is now metered but
+    /// never redirected (it counts as unreadable); a Short the window shows is still redirected.
+    @Test func rememberedShortBehindTheCommandBarIsNotRedirected() throws {
+        let shorts = "https://video.example/shorts/1"
+        let policy = EffectivePolicy(configuration: Configuration(blocks: [
+            Block(name: "Shorts", web: ["video.example/shorts"]),
+        ]), at: .now)
+        let redirector = Redirector(pages: [BlockPage(base: URL(string: "http://127.0.0.1:9/blocked.html")!)], policy: policy, settle: {})
+        var reader = FocusedTabReader()
+
+        let short = reader.read(try RecordedWindow(Self.page).snapshot(title: "Video"))
+        #expect(short == .present(shorts) && !reader.remembered)
+        guard case let .redirect(block) = redirector.step(for: short, remembered: reader.remembered) else {
+            Issue.record("a Short the window shows is redirected"); return
+        }
+        #expect(block.name == "Shorts")
+
+        let typingHome = Self.switched + "\n" + """
+            AXTextField value="video.example" FOCUSED
+            AXButton desc="Open in New Tab, ↩"
+        """
+        let reading = reader.read(try RecordedWindow(typingHome).snapshot(title: "Video"))
+        // What the window shows is unknown; the reader stands in the remembered Short, which the rule matches.
+        #expect(reading == .present(shorts) && reader.remembered)
+        #expect(policy.blockingBlock(for: shorts)?.name == "Shorts")
+        let held = redirector.step(for: reading, remembered: reader.remembered)
+        #expect(held == .holdBack(block) && held.outcome == .unreadable)
+
+        // The home page itself, once the window shows it, is no rule's business.
+        let home = Self.page.replacingOccurrences(of: "/shorts/1", with: "/")
+        let shown = reader.read(try RecordedWindow(home).snapshot(title: "Video"))
+        #expect(shown == .present("https://video.example/") && !reader.remembered)
+        #expect(redirector.step(for: shown, remembered: reader.remembered) == .leave)
+    }
+
+    /// Regression (no loosening): a page read while allowance was left, then the address bar focused without
+    /// navigating while the allowance runs out under the same title. Tier 2 only remembers the now-blocked
+    /// page, so it doesn't redirect, but every such scan is unreadable: a bar that stays focused moves the
+    /// browser to tier 4 (closed while the path rule blocks) instead of leaving the page for ever.
+    @Test func allowanceRunningOutBehindAFocusedBarEndsAtTier4() throws {
+        let shorts = "https://video.example/shorts/1"
+        let configuration = Configuration(blocks: [
+            Block(name: "Shorts", web: ["video.example/shorts"], continuousBreak: .allowance(minutes: 5, reset: .day)),
+        ])
+        let now = Date.now
+        let page = BlockPage(base: URL(string: "http://127.0.0.1:9/blocked.html")!)
+        let left = EffectivePolicy(configuration: configuration, at: now)
+        guard case let .metering(period, _) = left.active.first?.state else { Issue.record("the allowance is left"); return }
+        let usedUp = EffectivePolicy(configuration: configuration, at: now, usage: [period: 5 * 60])
+        var reader = FocusedTabReader()
+        var tiers = BrowserTiers(scriptable: false)
+
+        // The Short, read while allowance is left: metered, not blocked.
+        let read = reader.read(try RecordedWindow(Self.page).snapshot(title: "Video"))
+        let metering = Redirector(pages: [page], policy: left, settle: {}).step(for: read, remembered: reader.remembered)
+        #expect(read == .present(shorts) && metering == .leave)
+        tiers.record(metering.outcome, for: .accessibility)
+        #expect(tiers.active(accessibilityTrusted: true) == .accessibility)
+
+        // The bar is focused and stays so while the allowance is used up: same window, same title, no URL shown.
+        let blocking = Redirector(pages: [page], policy: usedUp, settle: {})
+        let focused = Self.switched + "\n" + """
+            AXTextField value="" FOCUSED
+        """
+        for scan in 1...TierTracker.unreadableLimit {
+            #expect(tiers.active(accessibilityTrusted: true) == .accessibility, "scan \(scan)")
+            let reading = reader.read(try RecordedWindow(focused).snapshot(title: "Video"))
+            let step = blocking.step(for: reading, remembered: reader.remembered)
+            #expect(reading == .present(shorts) && reader.remembered)
+            guard case let .holdBack(block) = step else { Issue.record("scan \(scan) holds the remembered page back"); return }
+            #expect(block.name == "Shorts" && step.outcome == .unreadable)
+            tiers.record(step.outcome, for: .accessibility)
+        }
+        #expect(tiers.active(accessibilityTrusted: true) == .close)
+        let browser = RunningProcess(pid: 42, name: "Yab", identity: AppIdentity(bundleID: "com.example.yab", path: "/Applications/Yab.app"),
+                                     browser: tiers.state(accessibilityTrusted: true))
+        #expect(ClosePlanner.orders(for: [browser], policy: usedUp).map(\.pid) == [42])
+    }
+
     /// The settings window: a table and an unfocused, empty search field, no web area.
     @Test func settingsWindowIsEmpty() throws {
         let settings = """

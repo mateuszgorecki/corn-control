@@ -388,6 +388,7 @@ import Testing
             try r.sweep([(first, "1/1/1"), (second, "1/1/2")], first: 0, now: { t0 + 7 }, into: &sweep)
         }
         #expect(sweep.redirected.map(\.original) == ["https://video.example/a"])
+        #expect(sweep.notes.map(\.description) == [#"video.example/a by rule "video.example" of "Video", tab 1/1/1"#])
         #expect(sweep.stops.map(\.target) == ["video.example"] && sweep.stops.first?.tab == "1/1/1")
         // The agent reports them as stops in the browser it scanned.
         #expect(sweep.stops(in: "com.example.fox").map(\.browser) == ["com.example.fox"])

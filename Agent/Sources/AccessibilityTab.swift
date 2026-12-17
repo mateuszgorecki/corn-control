@@ -13,6 +13,8 @@ final class AXSession: @unchecked Sendable {
     private var prepared = false
     /// Kept across scans, so a focused address bar the agent left behind still reads as the page.
     private let tab: AXTab
+    /// The blocked URL last left alone because it was only remembered (logged once). Touched on `queue` only.
+    private var heldBack: String?
 
     /// Set once for the whole process, before the first session makes a request.
     private static let bounded: Bool = AXClient.boundEveryRequest()
@@ -51,13 +53,28 @@ final class AXSession: @unchecked Sendable {
 
     private func scanNow(redirector: Redirector, firstPage: Int, now: () -> Date) -> ScanResult {
         do {
+            let reading = try tab.read()
             let original: String
-            switch try tab.read() {
+            switch reading {
             case let .present(u): original = u
             case .absent: return ScanResult(outcome: .answered, frontRead: true)
             case .unreadable: return ScanResult(outcome: .unreadable, detail: Self.unreadable)
             }
-            guard let block = redirector.block(for: original) else { return ScanResult(outcome: .answered, frontURL: original, frontRead: true) }
+            let block: Block
+            let step = redirector.step(for: reading, remembered: tab.lastReadRemembered)
+            switch step {
+            case .leave:
+                heldBack = nil
+                return ScanResult(outcome: .answered, frontURL: original, frontRead: true)
+            case let .holdBack(caught):
+                // Metered as the page, but no answer: a field that stays focused moves the browser on to tier 4.
+                noteHeldBack(original, block: caught)
+                return ScanResult(outcome: step.outcome, detail: "\(NormalizedURL.logged(original)) only remembered behind a focused field",
+                                  frontURL: original, frontRead: true)
+            case let .redirect(caught):
+                heldBack = nil
+                block = caught
+            }
             var result = ScanResult(outcome: .answered, frontURL: original, frontRead: true)
             let outcome = try redirector.redirectOrClose(tab, original: original, block: block, first: firstPage)
             switch outcome {
@@ -69,7 +86,7 @@ final class AXSession: @unchecked Sendable {
             case .unreadable:
                 return ScanResult(outcome: .unreadable, detail: Self.unreadable)
             case .refused:
-                return ScanResult(outcome: .refused, detail: "kept \(original) and its tab, or its close could not be confirmed")
+                return ScanResult(outcome: .refused, detail: "kept \(NormalizedURL.logged(original)) and its tab, or its close could not be confirmed")
             }
             return result
         } catch let failure as TabFailure {
@@ -81,6 +98,16 @@ final class AXSession: @unchecked Sendable {
         } catch {
             return ScanResult(outcome: .answered, detail: "\(error)")
         }
+    }
+
+    /// Logs once per URL that a blocked URL tier 2 only remembers (a focused field over a page that no
+    /// longer shows its URL) was left alone; a fresh reading of it is still redirected.
+    private func noteHeldBack(_ url: String, block: Block) {
+        guard heldBack != url else { return }
+        heldBack = url
+        AgentLog.say("pid \(pid) via accessibility: not redirecting \(NormalizedURL.logged(url)) (rule \(block.loggedRule(matching: url)) of \"\(block.name)\"): "
+            + "only remembered behind a focused field, the window doesn't show it now; counts as unreadable "
+            + "(tier 4 after \(TierTracker.unreadableLimit) in a row)")
     }
 }
 
@@ -108,6 +135,9 @@ final class AXTab: ClosableTab {
     }
 
     func read() throws -> TabReading { reader.read(try snapshot()) }
+
+    /// The last `read` gave the URL remembered behind a focused field, not one the window shows now.
+    var lastReadRemembered: Bool { reader.remembered }
 
     func snapshot() throws -> WindowSnapshot {
         guard let window = try AX.element(app, kAXFocusedWindowAttribute, top: true) else {

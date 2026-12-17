@@ -1,5 +1,22 @@
 import Foundation
 
+/// One tab sent away or closed, as the agent logs it: the URL as host and path (no query), the rule and
+/// block behind it, and which tab it was.
+public struct SweepNote: Hashable, Sendable, CustomStringConvertible {
+    /// `NormalizedURL.logged` of the URL the tab showed.
+    public var url: String
+    /// The block's rule that matched it, quoted and redacted (`Block.loggedRule`), or `(none)`.
+    public var rule: String
+    public var block: String
+    public var tab: String
+    /// The tab was closed (tier 2), not sent to a block page.
+    public var closed: Bool
+
+    public var description: String {
+        "\(url) by rule \(rule) of \"\(block)\", tab \(tab)"
+    }
+}
+
 /// What a scan did to a browser's blocked tabs, kept as it goes: a tab that fails later never takes back the
 /// stops of the tabs already sent away.
 public struct TabSweep: Sendable {
@@ -9,6 +26,8 @@ public struct TabSweep: Sendable {
     public var closed: [String] = []
     /// One stop per tab sent away or closed, with the block that enforced it and when.
     public var stops: [StopEvent] = []
+    /// One log note per tab sent away or closed.
+    public var notes: [SweepNote] = []
     /// The first block page this browser accepted.
     public var acceptedPage: Int?
     /// The URL a tab kept when the browser refused every block page; the sweep ends there.
@@ -36,6 +55,8 @@ public struct TabSweep: Sendable {
         case .moved, .unreadable, .refused:
             return
         }
+        notes.append(SweepNote(url: NormalizedURL.logged(original), rule: block.loggedRule(matching: original),
+                               block: block.name, tab: tab, closed: result == .closed))
         if let stop = StopEvent.site(original, block: block.id, at: at, tab: tab) { stops.append(stop) }
     }
 }
