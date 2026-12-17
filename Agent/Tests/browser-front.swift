@@ -22,8 +22,9 @@
 //   browser-front BUNDLE open-tab TEXT   the same with ⌘T: TEXT opened as a new tab the way a person does
 //   browser-front BUNDLE tab-titles      prints the title of each tab of the focused window, one a line:
 //                                        its tab buttons, else the rows of a sidebar like Yab's
-//   browser-front BUNDLE close-titled TEXT  presses the close button of each sidebar tab row (Yab) whose
-//                                        title starts with TEXT; prints how many closed
+//   browser-front BUNDLE close-titled TEXT  closes each sidebar tab (Yab) whose title starts with TEXT,
+//                                        reached with Tabs > Next Tab and closed with File > Close Tab;
+//                                        prints how many closed, and exits 1 when any is left
 //   browser-front BUNDLE window-list     one line per window of the app: subrole, title, web area URL
 //   browser-front BUNDLE dump [DEPTH]    prints the focused window's Accessibility tree (roles, titles,
 //                                        values, URLs), for finding out how a browser lays it out
@@ -66,6 +67,9 @@ func isOverlay(_ url: String) -> Bool {
     return host.hasSuffix(".top-chrome") || (["global", "browser"].contains(host) && u.path.hasPrefix("/content/"))
 }
 
+/// The URL of the window's web area. After a tab switch Yab lists the new tab's web area as nobody's
+/// child until the app's focused element is read, and that element is the web area: it is the answer
+/// for the focused window when the walk finds none.
 func frontURL(_ app: AXUIElement, window: AXUIElement? = nil) -> String {
     var page = ""
     walk(app, window: window) { e, role, _ in
@@ -74,6 +78,10 @@ func frontURL(_ app: AXUIElement, window: AXUIElement? = nil) -> String {
         guard role == "AXWebArea", let u = urlString(value(e, kAXURLAttribute)), !isOverlay(u) else { return false }
         page = u
         return true
+    }
+    if page.isEmpty, window == nil, let f = value(app, kAXFocusedUIElementAttribute).map({ $0 as! AXUIElement }),
+       value(f, kAXRoleAttribute) as? String == "AXWebArea", let u = urlString(value(f, kAXURLAttribute)), !isOverlay(u) {
+        page = u
     }
     return page
 }
@@ -108,21 +116,31 @@ func tabButtons(_ app: AXUIElement) -> [AXUIElement] {
     return tabs
 }
 
-/// Tab rows of a sidebar whose tabs are no tab buttons (Yab): a hosting view holding a favicon, the title
-/// (an AXUnknown's description) and, last, its close button (nil when the row shows none).
-func sidebarRows(_ app: AXUIElement) -> [(title: String, close: AXUIElement?)] {
-    var rows: [(title: String, close: AXUIElement?)] = []
+/// Tab rows of a sidebar whose tabs are no tab buttons (Yab): a hosting view holding a favicon (an image,
+/// or a static text "•" for a page without one, such as the file:// block page), the title (an
+/// AXUnknown's description) and its close button; returns the titles.
+func sidebarRows(_ app: AXUIElement) -> [String] {
+    var rows: [String] = []
     walk(app) { e, role, _ in
         guard role == kAXGroupRole, (value(e, kAXSubroleAttribute) as? String) == "AXHostingView" else { return false }
         let kids = children(e)
         func roleOf(_ k: AXUIElement) -> String? { value(k, kAXRoleAttribute) as? String }
-        guard kids.contains(where: { roleOf($0) == kAXImageRole }),
+        guard let first = kids.first, [kAXImageRole, kAXStaticTextRole].contains(roleOf(first)),
               let title = kids.first(where: { roleOf($0) == kAXUnknownRole }).flatMap({ value($0, kAXDescriptionAttribute) as? String })
         else { return false }
-        rows.append((title, kids.last(where: { roleOf($0) == kAXButtonRole })))
+        rows.append(title)
         return false
     }
     return rows
+}
+
+/// Presses item `item` of the app's menu `menu` (its menu bar title); false when there is no such item.
+func pressMenu(_ app: AXUIElement, _ menu: String, _ item: String) -> Bool {
+    guard let bar = value(app, kAXMenuBarAttribute).map({ $0 as! AXUIElement }),
+          let top = children(bar).first(where: { value($0, kAXTitleAttribute) as? String == menu }),
+          let entry = children(top).flatMap(children).first(where: { value($0, kAXTitleAttribute) as? String == item })
+    else { return false }
+    return AXUIElementPerformAction(entry, kAXPressAction as CFString) == .success
 }
 
 /// ⌘W to the browser; true once the focused window has one tab less (or, for its last tab, shows
@@ -257,19 +275,36 @@ case "tabs":
     print(tabCount(app))
 case "tab-titles":
     let buttons = tabButtons(app)
-    let titles = buttons.isEmpty ? sidebarRows(app).map(\.title) : buttons.map { value($0, kAXTitleAttribute) as? String ?? "" }
+    let titles = buttons.isEmpty ? sidebarRows(app) : buttons.map { value($0, kAXTitleAttribute) as? String ?? "" }
     for t in titles { print(t) }
 case "close-titled" where args.count > 3:
+    // A row's close button reacts only while the pointer is over it, so the tabs are walked with the
+    // Tabs menu's Next Tab instead; the selected tab's title is the window's, and one titled TEXT is
+    // closed with File > Close Tab. The tab selected before is selected again afterwards (by title).
+    func matching() -> Int { sidebarRows(app).filter { $0.hasPrefix(args[3]) }.count }
+    func windowTitle() -> String {
+        value(app, kAXFocusedWindowAttribute).flatMap { value($0 as! AXUIElement, kAXTitleAttribute) as? String } ?? ""
+    }
+    func nextTab() {
+        let before = windowTitle()
+        _ = pressMenu(app, "Tabs", "Next Tab")
+        for _ in 0 ..< 10 where windowTitle() == before { usleep(100_000) }
+        usleep(100_000)
+    }
+    let selected = windowTitle()
     var closed = 0
-    for _ in 0 ..< 20 {
-        let rows = sidebarRows(app)
-        guard let close = rows.first(where: { $0.title.hasPrefix(args[3]) })?.close else { break }
-        AXUIElementPerformAction(close, kAXPressAction as CFString)
-        for _ in 0 ..< 20 where sidebarRows(app).count >= rows.count { usleep(100_000) }
-        guard sidebarRows(app).count < rows.count else { break }
-        closed += 1
+    for _ in 0 ..< 2 * sidebarRows(app).count + 2 where matching() > 0 {
+        guard windowTitle().hasPrefix(args[3]) else { nextTab(); continue }
+        let rows = sidebarRows(app).count
+        guard pressMenu(app, "File", "Close Tab") else { break }
+        for _ in 0 ..< 20 where sidebarRows(app).count >= rows { usleep(100_000) }
+        if sidebarRows(app).count < rows { closed += 1 }
+    }
+    if !selected.hasPrefix(args[3]) {
+        for _ in 0 ..< sidebarRows(app).count where windowTitle() != selected { nextTab() }
     }
     print("closed \(closed) tab\(closed == 1 ? "" : "s")")
+    if matching() > 0 { print("\(matching()) left"); exit(1) }
 case "close-if" where args.count > 3:
     let before = frontURL(app)
     guard before.contains(args[3]) else { print("front tab is not \(args[3]): \(before)"); exit(1) }

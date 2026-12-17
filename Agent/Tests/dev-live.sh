@@ -24,9 +24,11 @@
 #      the block page's tab is still open (titled "Blocked") tells which of the two it was; a /watch tab
 #      stays;
 #   c. Yab is never closed during the run (same pid at the end, no "closing browser" line for it);
-#   d. XFAIL: a Short opened with `open -a` (a link from another app, which Yab shows in a Small Window
-#      its scripting leaves out) is not redirected on tier 1. Printed as XFAIL, or XPASS once it is;
-#      never fails the run.
+#   d. XFAIL on tier 1 (skipped on another tier): a Short opened with `open -a` (a link from another
+#      app, which Yab shows in a Small Window its scripting leaves out) is not redirected. XFAIL only
+#      when the Small Window shows the marked Short unredirected after 8 s and the agent did nothing to
+#      Yab meanwhile, XPASS once the block page shows instead; anything else fails, as does a Small
+#      Window that cannot be closed.
 # Safari is required; Chrome, Firefox, Zen and Yab are checked when they are in /Applications or
 # ~/Applications (each skipped one is printed). LIVE_BROWSERS="safari yab" limits the run to some of them.
 # What a browser shows is read through Accessibility by Agent/Tests/browser-front.swift, so the process
@@ -34,8 +36,8 @@
 # fragment unique to the run (#cornlive…), and only tabs carrying it are ever closed: by the check
 # itself, and by the EXIT trap when an assertion fails, which visits every tab of that browser's front
 # window to find them (tabs that were open before are never closed). Yab shows no tab buttons, so there
-# the EXIT trap closes the front tab when it carries the fragment and any tab titled "Blocked" (the run
-# starts with none, so those are the run's block pages).
+# the EXIT trap closes its Small Window and front tab while they carry the fragment, and any tab titled
+# "Blocked" (the run starts with none, so those are the run's block pages).
 # Needs Accessibility for CornControlAgent and the Automation grants "CornControlAgent -> Safari" and
 # "-> Google Chrome"; without them the agent falls back to another tier and the check fails
 # (ALLOW_TIER_FALLBACK=1 checks a browser whose Automation is denied on tier 2 instead, with a warning,
@@ -76,8 +78,12 @@ cleanup() {
     echo "cleanup: ${owned% *}: $("$work/browser-front" ${owned% *} close-marked "$mark") of this run" >&2
   fi
   if [[ ("$owned" == dev.serafim.fast* || -n "$small") && -x "$work/browser-front" ]]; then
-    "$work/browser-front" dev.serafim.fast close-if "$mark" >/dev/null || true
+    # The Small Window, then the marked tab, each in front once the one before is closed.
+    for _ in 1 2 3; do "$work/browser-front" dev.serafim.fast close-if "$mark" >/dev/null || break; sleep 0.3; done
     echo "cleanup: Yab: $("$work/browser-front" dev.serafim.fast close-titled Blocked) titled Blocked" >&2
+    if [[ -n "$small" ]] && "$work/browser-front" dev.serafim.fast window-list | grep -qF "$small"; then
+      echo "cleanup: Yab: could not close the Small Window ($small); close it before the next run" >&2
+    fi
   fi
   pkill -x Calculator 2>/dev/null || true
   # Keep the work dir only when the screenshots live in it.
@@ -193,7 +199,7 @@ check_short() {
 # and stay on that page 10 s, with no redirect or closed tab logged for the browser meanwhile. The front
 # tab is either the typed-in one on youtube.com's home page, or an open YouTube tab Yab's "Switch to Tab"
 # went to; only the front URL tells. Afterwards the tabs titled "Blocked" are counted (one, the block
-# page's, before typing): still one, it was a switch and that tab is closed by its sidebar row; none, the
+# page's, before typing): still one, it was a switch and that tab is closed by its title; none, the
 # front tab is the typed-in one and lost its marker, so it is sent back to a marked page before it is
 # closed (a failure on the way leaves it open).
 check_typed_home() {
@@ -228,7 +234,7 @@ check_typed_home() {
   if [[ "$(titled_blocked "$bundle")" != 0 ]]; then
     echo "$name $tier: Return switched to an open YouTube tab (\"Switch to Tab\"); the block page's tab stayed in the background"
     said="$(front "$bundle" close-titled Blocked)"
-    [[ "$said" == "closed 1 tab" ]] || fail "$name: could not close the block page's tab by its sidebar row ($said)"
+    [[ "$said" == "closed 1 tab" ]] || fail "$name: could not close the block page's tab by its title ($said)"
     owned=""
     return
   fi
@@ -258,11 +264,21 @@ yab_clean() {
   [[ "$u" != *"youtube.com/shorts/"* && "$u" != *"blocked.html"* ]] || fail "Yab's front tab shows $u; close it first"
 }
 
-# XFAIL until Yab's Small Window is read: a Short opened with `open -a` lands in a Small Window, which
-# Yab's scripting leaves out of its windows, so tier 1 never sees it. Waits 8 s and reports what the
-# Small Window shows and what the agent logged; never fails. The Small Window is closed afterwards.
+# XFAIL until Yab's Small Window is read on tier 1: a Short opened with `open -a` lands in a Small
+# Window, which Yab's scripting leaves out of its windows, so tier 1 never sees it. On another tier the
+# step is skipped (the known gap is tier 1's). XFAIL only when the gap is all there is: 8 s after
+# opening, Yab has its main window plus one more, that window shows the marked Short, the agent logged
+# no redirect, closed tab or closing for Yab meanwhile, and the main window keeps its tabs. XPASS when
+# the Small Window shows the block page of the marked Short (and only that redirect is logged). Any
+# other outcome fails, as does a Small Window that cannot be closed (`small` stays set, so the EXIT
+# trap tries again).
 xfail_small_window() {
-  local name="$1" app="$2" bundle="$3" tier="$4" u="" lines start url
+  local name="$1" app="$2" bundle="$3" tier="$4" u="" lines start url windows rows took acted verdict
+  if [[ "$tier" != "tier 1" ]]; then
+    echo "skipped: $name $tier: the Small Window step checks tier 1's known gap only"
+    return
+  fi
+  rows="$(front "$bundle" tab-titles | grep -c . || true)"
   lines=$(wc -l <"$store/agent.log")
   serial=$((serial + 1))
   small="$mark$serial"
@@ -274,15 +290,28 @@ xfail_small_window() {
     [[ "$u" == *"blocked.html?url="*"$small"* ]] && break
     sleep 0.1
   done
+  took=$(($(now_ms) - start))
+  windows="$(front "$bundle" window-list)"
   shoot "$app" "$out/$name-${tier// /}-small-window.png"
-  if [[ "$u" == *"blocked.html?url="*"$small"* ]]; then
-    echo "XPASS: $name $tier: a Short opened with open -a (Small Window) showed the block page $(($(now_ms) - start)) ms later; the Small Window gap looks fixed, make this step a real check"
-  else
-    echo "XFAIL: $name $tier: a Short opened with open -a (Small Window) still shows '$u' 8 s later; the agent does not see Yab's Small Window"
-  fi
   tail -n +$((lines + 1)) "$store/agent.log" | grep -E "dev\.serafim\.fast|pid $yab_pid " | sed 's/^/yab small window log: /' || echo "yab small window log: (none)"
-  front "$bundle" close-if "$small" >/dev/null || echo "WARN: $name: could not close the Small Window ($small); close it before the next run" >&2
+  acted="$(tail -n +$((lines + 1)) "$store/agent.log" | grep -E "(redirected|closed a tab of|closing browser) dev\.serafim\.fast " || true)"
+  (($(grep -c . <<<"$windows") == 2)) && [[ "$(grep -c -F "$small" <<<"$windows")" == 1 ]] \
+    || fail "$name $tier: no Small Window with the marked page next to the main window after open -a; Yab's windows:"$'\n'"$windows"
+  if [[ "$u" == *"blocked.html?url="*"$small"* ]]; then
+    [[ "$(grep -c . <<<"$acted")" == 1 && "$acted" == *"redirected dev.serafim.fast "*" youtube.com/shorts/$short by rule "* ]] \
+      || fail "$name $tier: the Small Window shows the block page, but the agent logged for Yab:"$'\n'"${acted:-(nothing)}"
+    verdict="XPASS: $name $tier: a Short opened with open -a (Small Window) showed the block page $took ms later; the Small Window gap looks fixed, make this step a real check"
+  else
+    [[ "$u" == "$(page_url short)"*"#$small" ]] || fail "$name $tier: the Small Window shows '$u' 8 s after open -a, neither the marked Short nor its block page"
+    [[ -z "$acted" ]] || fail "$name $tier: the agent acted on Yab while the Small Window showed the Short:"$'\n'"$acted"
+    verdict="XFAIL: $name $tier: a Short opened with open -a stayed unredirected in a Small Window for 8 s; tier 1 does not see Yab's Small Window"
+  fi
+  front "$bundle" close-if "$small" >/dev/null || fail "$name: could not close the Small Window ($small)"
+  for _ in $(seq 20); do (($(front "$bundle" window-list | grep -c .) == 1)) && break; sleep 0.1; done
+  (($(front "$bundle" window-list | grep -c .) == 1)) || fail "$name: the Small Window ($small) is still open after ⌘W"
   small=""
+  [[ "$(front "$bundle" tab-titles | grep -c . || true)" == "$rows" ]] || fail "$name: Yab's main window had $rows tabs before the Small Window step and has $(front "$bundle" tab-titles | grep -c . || true) after it"
+  echo "$verdict"
 }
 
 # Every line the agent logged about Yab (its pid is in the held-back lines, its bundle ID elsewhere).
