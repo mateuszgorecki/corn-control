@@ -92,11 +92,13 @@ extension WebRule {
     }
 
     /// The pattern as the agent's log names it: never a query or fragment. A query-bearing pattern keeps
-    /// what comes before `?` or `#`; a whole-URL wildcard (`*item=42*`) may be all query, so it is not shown.
+    /// what comes before `?` or `#`, written out or percent-encoded (`%3F`, `%23`: matching decodes the
+    /// path); a whole-URL wildcard (`*item=42*`) may be all query, so it is not shown.
     public var logged: String {
         if isURLWide { return "a whole-URL pattern" }
         let p = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let cut = p.firstIndex(where: { $0 == "?" || $0 == "#" }) else { return p }
+        let cuts = ["?", "#", "%3f", "%23"].compactMap { p.range(of: $0, options: .caseInsensitive)?.lowerBound }
+        guard let cut = cuts.min() else { return p }
         return String(p[..<cut]) + "?…"
     }
 

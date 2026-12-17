@@ -480,12 +480,20 @@ import Testing
         #expect(WebRule("video.example/watch#t=private").logged == "video.example/watch?…")
         #expect(WebRule("*v=private-id*").logged == "a whole-URL pattern")
         #expect(WebRule("video.example/shorts").logged == "video.example/shorts")
+        // Matching percent-decodes the path, so an encoded delimiter starts a query too.
+        #expect(WebRule("video.example/watch%3Fv=private-id").logged == "video.example/watch?…")
+        #expect(WebRule("video.example/watch%3fv=private-id").logged == "video.example/watch?…")
+        #expect(WebRule("video.example/watch%23t=private").logged == "video.example/watch?…")
+        #expect(WebRule("video.example/a%20b").logged == "video.example/a%20b")
 
-        let block = Block(name: "Video", web: ["video.example/watch?v=private-id", "*list=private-list*"])
+        let encoded = "video.example/play%3Flist=private-list"
+        let block = Block(name: "Video", web: ["video.example/watch?v=private-id", WebRule(encoded), "*list=private-list*"])
+        #expect(block.rule(matching: "https://video.example/play?list=private-list")?.pattern == encoded)
         var sweep = TabSweep()
         sweep.left("https://video.example/watch?v=private-id", to: .redirected(to: "x", page: 0), block: block, tab: "9/2", at: .now)
         sweep.left("https://other.example/play?list=private-list", to: .redirected(to: "x", page: 0), block: block, tab: "9/3", at: .now)
-        #expect(sweep.notes.map(\.rule) == ["\"video.example/watch?…\"", "\"a whole-URL pattern\""])
+        sweep.left("https://video.example/play?list=private-list", to: .redirected(to: "x", page: 0), block: block, tab: "9/4", at: .now)
+        #expect(sweep.notes.map(\.rule) == ["\"video.example/watch?…\"", "\"a whole-URL pattern\"", "\"video.example/play?…\""])
         let logged = sweep.notes.map(\.description).joined(separator: "\n")
         #expect(!logged.contains("private"))
         #expect(block.loggedRule(matching: "https://video.example/watch?v=private-id") == "\"video.example/watch?…\"")

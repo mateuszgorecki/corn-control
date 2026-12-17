@@ -14,6 +14,8 @@
 //                                        has made sure it is its own tab); waits like close-if
 //   browser-front BUNDLE new-tab         ⌘T to the browser (made active first); waits until the
 //                                        focused window has one tab more and prints the count before
+//   browser-front BUNDLE type TEXT       ⌘L to the browser (made active first), then TEXT typed key by
+//                                        key and Return: what a person does in the address/command bar
 //   browser-front BUNDLE dump [DEPTH]    prints the focused window's Accessibility tree (roles, titles,
 //                                        values, URLs), for finding out how a browser lays it out
 //   browser-front BUNDLE windows [DEPTH] prints every window's tree, web areas not entered, the app's
@@ -110,6 +112,17 @@ func closeFront(_ app: AXUIElement, pid: pid_t, before: String) -> Bool {
     return closed()
 }
 
+/// Posts one key (down and up) to `pid`: a virtual key, or a character typed as Unicode on key 0.
+func press(_ pid: pid_t, key: CGKeyCode = 0, char: Character? = nil, flags: CGEventFlags = []) {
+    for down in [true, false] {
+        let e = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down)!
+        e.flags = flags
+        if let char { e.keyboardSetUnicodeString(stringLength: char.utf16.count, unicodeString: Array(char.utf16)) }
+        e.postToPid(pid)
+        usleep(15_000)
+    }
+}
+
 /// One node per line, two spaces of indent per level. `appFocus` (the app's focused element) is marked
 /// APPFOCUS; `intoWebAreas` false stops at web areas (the format `RecordedWindowTests` reads).
 func dump(_ e: AXUIElement, depth: Int, max: Int, appFocus: AXUIElement? = nil, intoWebAreas: Bool = true, prefix: String = "") {
@@ -153,7 +166,7 @@ guard AXIsProcessTrusted() else {
 }
 let args = CommandLine.arguments
 guard args.count > 2 else {
-    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | close-front | close-marked TEXT | new-tab | dump [DEPTH] | windows [DEPTH]\n".utf8))
+    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | close-front | close-marked TEXT | new-tab | type TEXT | dump [DEPTH] | windows [DEPTH]\n".utf8))
     exit(64)
 }
 guard let browser = NSRunningApplication.runningApplications(withBundleIdentifier: args[1]).first else { exit(1) }
@@ -207,12 +220,21 @@ case "new-tab":
     for _ in 0 ..< 30 where tabCount(app) <= before { usleep(100_000) }
     guard tabCount(app) == before + 1 else { print("no new tab"); exit(1) }
     print(before)
+case "type" where args.count > 3:
+    browser.activate()
+    usleep(300_000)
+    let pid = browser.processIdentifier
+    press(pid, key: 0x25, flags: .maskCommand)  // ⌘L
+    usleep(500_000)  // the bar or command bar opens
+    for c in args[3] { press(pid, char: c) }
+    usleep(200_000)
+    press(pid, key: 0x24)  // Return
 case "dump":
     guard let w = value(app, kAXFocusedWindowAttribute) else { print("no focused window"); exit(1) }
     dump(w as! AXUIElement, depth: 0, max: args.count > 3 ? Int(args[3]) ?? 12 : 12)
 case "windows":
     dumpWindows(app, max: args.count > 3 ? Int(args[3]) ?? 40 : 40)
 default:
-    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | close-front | close-marked TEXT | new-tab | dump [DEPTH] | windows [DEPTH]\n".utf8))
+    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | close-front | close-marked TEXT | new-tab | type TEXT | dump [DEPTH] | windows [DEPTH]\n".utf8))
     exit(64)
 }

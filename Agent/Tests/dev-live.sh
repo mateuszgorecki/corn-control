@@ -8,8 +8,14 @@
 #   2. Calculator (in the "Calculator" block) is closed within 3 s of launch, and launches normally
 #      once the block is disabled;
 #   3. Safari on tier 2, forced by the agent's test switch `--tier2 com.apple.Safari`.
-# Safari is required; Chrome, Firefox and Zen are checked when they are in /Applications (each skipped
-# one is printed). LIVE_BROWSERS="safari firefox" limits the run to some of them.
+# Yab (dev.serafim.fast) runs in 1. on whatever tier the agent picks for it; the tier and every line the
+# agent logs about Yab (tier, redirects, held-back readings) are printed. Its checks:
+#   a. a youtube.com/shorts tab shows the block page within 2 s of being opened;
+#   b. in that same tab, ⌘L, `youtube.com` and Return (keys sent by browser-front): youtube.com's home
+#      page loads within 10 s and stays for 10 s, no block page and no redirect logged; a /watch tab stays;
+#   c. Yab is never closed during the run (same pid at the end, no "closing browser" line for it).
+# Safari is required; Chrome, Firefox, Zen and Yab are checked when they are in /Applications or
+# ~/Applications (each skipped one is printed). LIVE_BROWSERS="safari yab" limits the run to some of them.
 # What a browser shows is read through Accessibility by Agent/Tests/browser-front.swift, so the process
 # running this check needs the Accessibility permission too. Every tab the check opens carries a
 # fragment unique to the run (#cornlive…), and only tabs carrying it are ever closed: by the check
@@ -24,6 +30,7 @@
 # Leaves screenshots in OUT (default: a temp dir, printed at the end).
 #
 #   Agent/Tests/dev-live.sh [OUT]
+#   LIVE_BROWSERS=yab Agent/Tests/dev-live.sh [OUT]    Safari's tier 2 step and Calculator still run
 #
 # Run checks.sh (or xcodebuild) and `swift build --product cornctl` in CornCore first.
 set -euo pipefail
@@ -71,11 +78,20 @@ all=(
   "chrome|Google Chrome|com.google.Chrome|Google Chrome|tier 1|live-page"
   "firefox|Firefox|org.mozilla.firefox|firefox|tier 2|short"
   "zen|Zen|app.zen-browser.zen|zen|tier 2|short"
+  "yab|Yab|dev.serafim.fast|yab|any|short"
 )
 # The URL of a blocked page kind, and how it shows up inside the block page's URL.
 page_url() { if [[ "$1" == short ]]; then echo "https://www.youtube.com/shorts/$short"; else echo "https://example.com/cornlive-blocked"; fi; }
 page_quoted() { page_url "$1" | sed -e 's/:/%3A/g' -e 's#/#%2F#g'; }
-wanted="${LIVE_BROWSERS:-safari chrome firefox zen}"
+wanted="${LIVE_BROWSERS:-safari chrome firefox zen yab}"
+yab_pid=""
+# Where app $1 is installed: /Applications, else ~/Applications ("" when in neither). `open -a` gets
+# this path, so a copy of the same name elsewhere is never the one launched.
+path_of() {
+  local d
+  for d in /Applications "$HOME/Applications"; do [[ -d "$d/$1.app" ]] && { echo "$d/$1.app"; return; }; done
+  echo ""
+}
 
 # Takes the next fragment of this run for a tab of bundle $1: sets `tag` and `owned`.
 own() {
@@ -85,7 +101,8 @@ own() {
 }
 
 # Waits until the agent settled on a tier for `bundle` and sets `tier` to it; another tier than `want`
-# fails, unless ALLOW_TIER_FALLBACK=1 and the browser fell from tier 1 to tier 2 for want of Automation.
+# ("any": whichever it picks) fails, unless ALLOW_TIER_FALLBACK=1 and the browser fell from tier 1 to
+# tier 2 for want of Automation.
 await_tier() {
   local bundle="$1" want="$2" line pattern
   pattern="${bundle//./\\.} \(pid [0-9]+\) uses tier"
@@ -93,7 +110,7 @@ await_tier() {
   sleep 1.5  # a tier 1 refusal comes back with the first scan
   line="$(grep -E "$pattern" "$store/agent.log" | tail -1)"
   tier="$(grep -oE "uses tier [0-9]" <<<"$line" | cut -c6-)"
-  [[ "$tier" == "$want" ]] && return
+  [[ "$tier" == "$want" || ("$want" == any && -n "$tier") ]] && return
   if [[ "$want" == "tier 1" && "$tier" == "tier 2" && "$line" == *"Automation denied"* && "${ALLOW_TIER_FALLBACK:-}" == 1 ]]; then
     echo "WARN: $bundle has no Automation grant for CornControlAgent, so tier 1 is NOT checked; checking tier 2 instead" >&2
     return
@@ -102,15 +119,16 @@ await_tier() {
 }
 
 # Opens a blocked page (the Short, or the live page); the browser must show the block page for it
-# within 2 s, logged by the agent via TIER.
+# within 2 s, logged by the agent via TIER. With KEEP (6th argument) the block page's tab stays open
+# and `owned` keeps naming it.
 check_short() {
-  local name="$1" app="$2" bundle="$3" tier="$4" kind="${5:-short}" u="" took start pattern url tag blocked_short page shown
+  local name="$1" app="$2" bundle="$3" tier="$4" kind="${5:-short}" keep="${6:-}" u="" took start pattern url tag blocked_short page shown
   page="$(page_url "$kind")"
   blocked_short="blocked.html?url=$(page_quoted "$kind")"
   own "$bundle"
   url="$page#$tag"
   start=$(now_ms)
-  open -a "$app" "$url"
+  open -a "$(path_of "$app")" "$url"
   while (($(now_ms) - start < 5000)); do
     u="$(front "$bundle" url)"
     [[ "$u" == *"$blocked_short"*"$tag"* ]] && break
@@ -129,8 +147,56 @@ check_short() {
   grep -E "$pattern" "$store/agent.log" || fail "$name: the block page was not reached via $tier"
   sleep 1
   shoot "$app" "$out/$name-${tier// /}-blocked.png"
+  [[ -n "$keep" ]] && return
   front "$bundle" close-if "$tag" >/dev/null || fail "$name: could not close the block page tab"
   owned=""
+}
+
+# The case reported in Yab: in the tab check_short kept open on the block page of a Short, ⌘L,
+# `youtube.com` and Return. youtube.com's home page must load within 10 s and stay 10 s, with no
+# redirect or closed tab logged for the browser meanwhile. The tab then loses its marker, so it is sent
+# back to a marked page before it is closed (a failure on the way leaves it open).
+check_typed_home() {
+  local name="$1" app="$2" bundle="$3" tier="$4" u="" start lines tag="${owned#* }"
+  local home='^https://(www\.)?youtube\.com/?([?#].*)?$'
+  lines=$(wc -l <"$store/agent.log")
+  front "$bundle" type youtube.com || fail "$name: could not type youtube.com into the bar"
+  start=$(now_ms)
+  while (($(now_ms) - start < 10000)); do
+    u="$(front "$bundle" url)"
+    [[ "$u" =~ $home ]] && break
+    sleep 0.1
+  done
+  [[ "$u" =~ $home ]] || fail "$name $tier: shows '$u', not youtube.com's home page, 10 s after youtube.com was typed in the block page's tab"
+  echo "$name $tier: youtube.com's home page loaded $(($(now_ms) - start)) ms after youtube.com was typed in the block page's tab"
+  start=$(now_ms)
+  while (($(now_ms) - start < 10000)); do
+    u="$(front "$bundle" url)"
+    # An empty reading is no answer (Accessibility mid-update); anything else must still be the home page.
+    [[ -z "$u" || "$u" =~ $home ]] || fail "$name $tier: youtube.com's home page turned into '$u' $(($(now_ms) - start)) ms after it loaded"
+    sleep 0.25
+  done
+  if tail -n +$((lines + 1)) "$store/agent.log" | grep -E "(redirected|closed a tab of) ${bundle//./\\.} "; then
+    fail "$name: $tier redirected or closed a tab after youtube.com was typed"
+  fi
+  echo "$name $tier: youtube.com's home page stayed 10 s, no redirect logged"
+  shoot "$app" "$out/$name-${tier// /}-home-stays.png"
+  front "$bundle" type "https://example.com/#$tag" || fail "$name: could not type into the bar"
+  for _ in $(seq 40); do [[ "$(front "$bundle" url)" == *"$tag" ]] && break; sleep 0.25; done
+  front "$bundle" close-if "$tag" >/dev/null || fail "$name: could not close the typed-in tab"
+  owned=""
+}
+
+# Every line the agent logged about Yab (its pid is in the held-back lines, its bundle ID elsewhere).
+yab_log() {
+  grep -E "dev\.serafim\.fast|pid $yab_pid " "$store/agent.log" | sed 's/^/yab log: /' || echo "yab log: (none)"
+}
+
+# Yab was never closed: the pid from before the agent started still runs, and no tier 4 closing is logged.
+yab_kept() {
+  [[ -z "$yab_pid" ]] && return
+  kill -0 "$yab_pid" 2>/dev/null || { yab_log; fail "Yab (pid $yab_pid) was closed during the run ($1)"; }
+  if grep -E "closing browser dev\.serafim\.fast" "$store/agent.log"; then fail "the agent closed Yab ($1)"; fi
 }
 
 # Opens the watch page; 3 s after it loaded (10 s at most) the browser must still show it.
@@ -138,7 +204,7 @@ check_watch() {
   local name="$1" app="$2" bundle="$3" tier="$4" process="$5" u url tag
   own "$bundle"
   url="https://www.youtube.com/watch?v=$watch_id#$tag"
-  open -a "$app" "$url"
+  open -a "$(path_of "$app")" "$url"
   for _ in $(seq 40); do
     u="$(front "$bundle" url)"
     [[ "$u" == "https://www.youtube.com/watch?v=$watch_id"*"$tag" ]] && break
@@ -165,7 +231,7 @@ last_answer() {
 probe_getter() {
   local name="$1" app="$2" bundle="$3" tag loaded blank before u
   own "$bundle"
-  open -a "$app" "https://example.com/#$tag"
+  open -a "$(path_of "$app")" "https://example.com/#$tag"
   for _ in $(seq 40); do [[ "$(front "$bundle" url)" == *"$tag" ]] && break; sleep 0.25; done
   sleep 2.5
   loaded="$(last_answer "$bundle")"
@@ -200,18 +266,23 @@ browsers=()
 for b in "${all[@]}"; do
   IFS='|' read -r name app _ _ _ _ <<<"$b"
   [[ " $wanted " == *" $name "* ]] || continue
-  if [[ ! -d "/Applications/$app.app" ]]; then
+  if [[ -z "$(path_of "$app")" ]]; then
     [[ "$name" == safari ]] && fail "Safari is not installed"
-    echo "skipped: $app is not in /Applications"
+    echo "skipped: $app is in neither /Applications nor ~/Applications"
     continue
   fi
   browsers+=("$b")
 done
 for b in "${browsers[@]}"; do
-  IFS='|' read -r name app bundle _ _ _ <<<"$b"
-  open -a "$app"
+  IFS='|' read -r name app bundle process _ _ <<<"$b"
+  open -a "$(path_of "$app")"
   for _ in $(seq 40); do [[ -n "$(front "$bundle" url 2>/dev/null; front "$bundle" bar 2>/dev/null)" ]] && break; sleep 0.25; done
   front "$bundle" tabs >/dev/null || fail "can't read $app through Accessibility from this process"
+  if [[ "$name" == yab ]]; then
+    yab_pid="$(pgrep -x "$process" | head -1)"
+    [[ -n "$yab_pid" ]] || fail "Yab does not run after open -a $(path_of "$app")"
+    echo "yab: $(path_of "$app"), pid $yab_pid"
+  fi
 done
 
 "$daemon" --dev "$store" >"$work/daemon.out" 2>&1 &
@@ -236,8 +307,18 @@ curl -fsS "$local_page?url=x&block=y" | grep -q "<title>Blocked</title>" || fail
 # 1. Each browser on the tier it picks.
 for b in "${browsers[@]}"; do
   IFS='|' read -r name app bundle process tier kind <<<"$b"
-  open -a "$app"  # make its window the focused one before the poll reads it
+  open -a "$(path_of "$app")"  # make its window the focused one before the poll reads it
   await_tier "$bundle" "$tier"
+  if [[ "$name" == yab ]]; then
+    echo "yab: the agent picked $(grep -oE "dev\.serafim\.fast \(pid [0-9]+\) uses tier.*" "$store/agent.log" | tail -1 | sed -E 's/.*uses //')"
+    check_short "$name" "$app" "$bundle" "$tier" "$kind" keep
+    check_typed_home "$name" "$app" "$bundle" "$tier"
+    check_watch "$name" "$app" "$bundle" "$tier" "$process"
+    [[ "$tier" == "tier 1" ]] && echo "yab tier 1 URL getter: last answer $(last_answer "$bundle")"
+    yab_kept "after its checks"
+    yab_log
+    continue
+  fi
   check_short "$name" "$app" "$bundle" "$tier" "$kind"
   check_watch "$name" "$app" "$bundle" "$tier" "$process"
   if [[ "$tier" == "tier 1" ]]; then probe_getter "$name" "$app" "$bundle"
@@ -274,5 +355,6 @@ if [[ " $wanted " == *" safari "* ]]; then
   check_watch safari Safari com.apple.Safari "tier 2" Safari
 fi
 
+yab_kept "at the end of the run"
 echo "screenshots: ${shots[*]}"
 echo "dev-live: ok"
