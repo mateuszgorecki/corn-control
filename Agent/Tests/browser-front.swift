@@ -15,7 +15,16 @@
 //   browser-front BUNDLE new-tab         ⌘T to the browser (made active first); waits until the
 //                                        focused window has one tab more and prints the count before
 //   browser-front BUNDLE type TEXT       ⌘L to the browser (made active first), then TEXT typed key by
-//                                        key and Return: what a person does in the address/command bar
+//                                        key; when the field shows more than TEXT (an inline completion,
+//                                        e.g. Yab's command bar completing youtube.com to a page from its
+//                                        history), Backspace drops it; Return only once the field holds
+//                                        TEXT (case aside), else Escape and exit 1: what a person does
+//   browser-front BUNDLE open-tab TEXT   the same with ⌘T: TEXT opened as a new tab the way a person does
+//   browser-front BUNDLE tab-titles      prints the title of each tab of the focused window, one a line:
+//                                        its tab buttons, else the rows of a sidebar like Yab's
+//   browser-front BUNDLE close-titled TEXT  presses the close button of each sidebar tab row (Yab) whose
+//                                        title starts with TEXT; prints how many closed
+//   browser-front BUNDLE window-list     one line per window of the app: subrole, title, web area URL
 //   browser-front BUNDLE dump [DEPTH]    prints the focused window's Accessibility tree (roles, titles,
 //                                        values, URLs), for finding out how a browser lays it out
 //   browser-front BUNDLE windows [DEPTH] prints every window's tree, web areas not entered, the app's
@@ -36,10 +45,11 @@ func urlString(_ v: CFTypeRef?) -> String? {
     return v as? String
 }
 
-/// Breadth-first over the focused window, web areas not entered; `visit` returns true to stop.
-func walk(_ app: AXUIElement, _ visit: (AXUIElement, String?, _ inToolbar: Bool) -> Bool) {
-    guard let w = value(app, kAXFocusedWindowAttribute) else { return }
-    var queue = [(w as! AXUIElement, false)]
+/// Breadth-first over `window` (the focused one when nil), web areas not entered; `visit` returns true
+/// to stop.
+func walk(_ app: AXUIElement, window: AXUIElement? = nil, _ visit: (AXUIElement, String?, _ inToolbar: Bool) -> Bool) {
+    guard let w = window ?? value(app, kAXFocusedWindowAttribute).map({ $0 as! AXUIElement }) else { return }
+    var queue = [(w, false)]
     var visited = 0
     while !queue.isEmpty, visited < 3000 {
         let (e, inToolbar) = queue.removeFirst()
@@ -56,9 +66,9 @@ func isOverlay(_ url: String) -> Bool {
     return host.hasSuffix(".top-chrome") || (["global", "browser"].contains(host) && u.path.hasPrefix("/content/"))
 }
 
-func frontURL(_ app: AXUIElement) -> String {
+func frontURL(_ app: AXUIElement, window: AXUIElement? = nil) -> String {
     var page = ""
-    walk(app) { e, role, _ in
+    walk(app, window: window) { e, role, _ in
         // Browser overlays (Chromium's chrome://*.top-chrome/, Gecko's chrome://global|browser/content/)
         // are no page, as in WindowSearch.isBrowserUI.
         guard role == "AXWebArea", let u = urlString(value(e, kAXURLAttribute)), !isOverlay(u) else { return false }
@@ -98,6 +108,23 @@ func tabButtons(_ app: AXUIElement) -> [AXUIElement] {
     return tabs
 }
 
+/// Tab rows of a sidebar whose tabs are no tab buttons (Yab): a hosting view holding a favicon, the title
+/// (an AXUnknown's description) and, last, its close button (nil when the row shows none).
+func sidebarRows(_ app: AXUIElement) -> [(title: String, close: AXUIElement?)] {
+    var rows: [(title: String, close: AXUIElement?)] = []
+    walk(app) { e, role, _ in
+        guard role == kAXGroupRole, (value(e, kAXSubroleAttribute) as? String) == "AXHostingView" else { return false }
+        let kids = children(e)
+        func roleOf(_ k: AXUIElement) -> String? { value(k, kAXRoleAttribute) as? String }
+        guard kids.contains(where: { roleOf($0) == kAXImageRole }),
+              let title = kids.first(where: { roleOf($0) == kAXUnknownRole }).flatMap({ value($0, kAXDescriptionAttribute) as? String })
+        else { return false }
+        rows.append((title, kids.last(where: { roleOf($0) == kAXButtonRole })))
+        return false
+    }
+    return rows
+}
+
 /// ⌘W to the browser; true once the focused window has one tab less (or, for its last tab, shows
 /// something else than `before`).
 func closeFront(_ app: AXUIElement, pid: pid_t, before: String) -> Bool {
@@ -121,6 +148,53 @@ func press(_ pid: pid_t, key: CGKeyCode = 0, char: Character? = nil, flags: CGEv
         e.postToPid(pid)
         usleep(15_000)
     }
+}
+
+/// The text of the field the app's keyboard focus is in (the address or command bar right after ⌘L or
+/// ⌘T), else the address bar of the focused window.
+func typedField(_ app: AXUIElement) -> String {
+    if let f = value(app, kAXFocusedUIElementAttribute) {
+        let e = f as! AXUIElement
+        let role = value(e, kAXRoleAttribute) as? String
+        if role == kAXTextFieldRole || role == kAXComboBoxRole, let v = value(e, kAXValueAttribute) as? String { return v }
+    }
+    return barText(app)
+}
+
+/// ⌘ + `shortcut` (L: the bar of this tab, T: a new tab) to the active browser, `text` key by key, then
+/// Return once the field holds exactly `text`: an inline completion after it (selected, so Backspace
+/// removes it) is dropped first. Letter case is not compared, as a bar may show a completion's case.
+/// Returns what the field showed when it did not hold `text`, after Escape; nil once Return was sent.
+func typeInBar(_ app: AXUIElement, pid: pid_t, shortcut: CGKeyCode, _ text: String) -> String? {
+    press(pid, key: shortcut, flags: .maskCommand)
+    usleep(500_000)  // the bar or command bar opens
+    for c in text { press(pid, char: c) }
+    let want = text.lowercased()
+    var shown = ""
+    var settled = 0
+    // A completion shows up a moment after the last key: the field must hold `text` on two readings in
+    // a row before Return.
+    for _ in 0 ..< 12 where settled < 2 {
+        usleep(250_000)
+        shown = typedField(app)
+        let low = shown.lowercased()
+        if low == want {
+            settled += 1
+        } else if low.isEmpty {
+            settled = 0  // no reading yet (Accessibility mid-update)
+        } else if low.hasPrefix(want) {
+            settled = 0
+            press(pid, key: 0x33)  // Backspace
+        } else {
+            break
+        }
+    }
+    guard settled == 2 else {
+        press(pid, key: 0x35)  // Escape
+        return shown
+    }
+    press(pid, key: 0x24)  // Return
+    return nil
 }
 
 /// One node per line, two spaces of indent per level. `appFocus` (the app's focused element) is marked
@@ -166,7 +240,7 @@ guard AXIsProcessTrusted() else {
 }
 let args = CommandLine.arguments
 guard args.count > 2 else {
-    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | close-front | close-marked TEXT | new-tab | type TEXT | dump [DEPTH] | windows [DEPTH]\n".utf8))
+    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | tab-titles | close-if TEXT | close-front | close-marked TEXT | close-titled TEXT | new-tab | type TEXT | open-tab TEXT | dump [DEPTH] | windows [DEPTH] | window-list\n".utf8))
     exit(64)
 }
 guard let browser = NSRunningApplication.runningApplications(withBundleIdentifier: args[1]).first else { exit(1) }
@@ -181,6 +255,21 @@ case "bar":
     print(barText(app))
 case "tabs":
     print(tabCount(app))
+case "tab-titles":
+    let buttons = tabButtons(app)
+    let titles = buttons.isEmpty ? sidebarRows(app).map(\.title) : buttons.map { value($0, kAXTitleAttribute) as? String ?? "" }
+    for t in titles { print(t) }
+case "close-titled" where args.count > 3:
+    var closed = 0
+    for _ in 0 ..< 20 {
+        let rows = sidebarRows(app)
+        guard let close = rows.first(where: { $0.title.hasPrefix(args[3]) })?.close else { break }
+        AXUIElementPerformAction(close, kAXPressAction as CFString)
+        for _ in 0 ..< 20 where sidebarRows(app).count >= rows.count { usleep(100_000) }
+        guard sidebarRows(app).count < rows.count else { break }
+        closed += 1
+    }
+    print("closed \(closed) tab\(closed == 1 ? "" : "s")")
 case "close-if" where args.count > 3:
     let before = frontURL(app)
     guard before.contains(args[3]) else { print("front tab is not \(args[3]): \(before)"); exit(1) }
@@ -220,21 +309,25 @@ case "new-tab":
     for _ in 0 ..< 30 where tabCount(app) <= before { usleep(100_000) }
     guard tabCount(app) == before + 1 else { print("no new tab"); exit(1) }
     print(before)
-case "type" where args.count > 3:
+case "type" where args.count > 3, "open-tab" where args.count > 3:
     browser.activate()
     usleep(300_000)
-    let pid = browser.processIdentifier
-    press(pid, key: 0x25, flags: .maskCommand)  // ⌘L
-    usleep(500_000)  // the bar or command bar opens
-    for c in args[3] { press(pid, char: c) }
-    usleep(200_000)
-    press(pid, key: 0x24)  // Return
+    if let shown = typeInBar(app, pid: browser.processIdentifier, shortcut: args[2] == "type" ? 0x25 : 0x11, args[3]) {
+        print("the bar shows \(shown.debugDescription), not \(args[3].debugDescription); no Return sent")
+        exit(1)
+    }
 case "dump":
     guard let w = value(app, kAXFocusedWindowAttribute) else { print("no focused window"); exit(1) }
     dump(w as! AXUIElement, depth: 0, max: args.count > 3 ? Int(args[3]) ?? 12 : 12)
 case "windows":
     dumpWindows(app, max: args.count > 3 ? Int(args[3]) ?? 40 : 40)
+case "window-list":
+    for w in (value(app, kAXWindowsAttribute) as? [AXUIElement]) ?? [] {
+        let subrole = value(w, kAXSubroleAttribute) as? String ?? "-"
+        let title = value(w, kAXTitleAttribute) as? String ?? ""
+        print("\(subrole) \(title.prefix(60).debugDescription) \(frontURL(app, window: w))")
+    }
 default:
-    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | close-if TEXT | close-front | close-marked TEXT | new-tab | type TEXT | dump [DEPTH] | windows [DEPTH]\n".utf8))
+    FileHandle.standardError.write(Data("usage: browser-front BUNDLE url | bar | tabs | tab-titles | close-if TEXT | close-front | close-marked TEXT | close-titled TEXT | new-tab | type TEXT | open-tab TEXT | dump [DEPTH] | windows [DEPTH] | window-list\n".utf8))
     exit(64)
 }
