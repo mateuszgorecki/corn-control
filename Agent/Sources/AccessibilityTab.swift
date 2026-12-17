@@ -60,11 +60,21 @@ final class AXSession: @unchecked Sendable {
             case .absent: return ScanResult(outcome: .answered, frontRead: true)
             case .unreadable: return ScanResult(outcome: .unreadable, detail: Self.unreadable)
             }
-            guard let block = redirector.block(for: reading, remembered: tab.lastReadRemembered) else {
-                noteRememberedBlock(original, redirector: redirector)
+            let block: Block
+            let step = redirector.step(for: reading, remembered: tab.lastReadRemembered)
+            switch step {
+            case .leave:
+                heldBack = nil
                 return ScanResult(outcome: .answered, frontURL: original, frontRead: true)
+            case let .holdBack(caught):
+                // Metered as the page, but no answer: a field that stays focused moves the browser on to tier 4.
+                noteHeldBack(original, block: caught)
+                return ScanResult(outcome: step.outcome, detail: "\(NormalizedURL.logged(original)) only remembered behind a focused field",
+                                  frontURL: original, frontRead: true)
+            case let .redirect(caught):
+                heldBack = nil
+                block = caught
             }
-            heldBack = nil
             var result = ScanResult(outcome: .answered, frontURL: original, frontRead: true)
             let outcome = try redirector.redirectOrClose(tab, original: original, block: block, first: firstPage)
             switch outcome {
@@ -92,16 +102,12 @@ final class AXSession: @unchecked Sendable {
 
     /// Logs once per URL that a blocked URL tier 2 only remembers (a focused field over a page that no
     /// longer shows its URL) was left alone; a fresh reading of it is still redirected.
-    private func noteRememberedBlock(_ url: String, redirector: Redirector) {
-        guard tab.lastReadRemembered, let block = redirector.block(for: url) else {
-            heldBack = nil
-            return
-        }
+    private func noteHeldBack(_ url: String, block: Block) {
         guard heldBack != url else { return }
         heldBack = url
-        let rule = block.rule(matching: url)?.pattern ?? "(none)"
-        AgentLog.say("pid \(pid) via accessibility: not redirecting \(NormalizedURL.logged(url)) (rule \"\(rule)\" of \"\(block.name)\"): "
-            + "only remembered behind a focused field, the window doesn't show it now")
+        AgentLog.say("pid \(pid) via accessibility: not redirecting \(NormalizedURL.logged(url)) (rule \(block.loggedRule(matching: url)) of \"\(block.name)\"): "
+            + "only remembered behind a focused field, the window doesn't show it now; counts as unreadable "
+            + "(tier 4 after \(TierTracker.unreadableLimit) in a row)")
     }
 }
 

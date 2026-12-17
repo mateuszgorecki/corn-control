@@ -109,13 +109,27 @@ public struct FocusedTabReader: Hashable, Sendable {
     }
 }
 
+/// What a tier-2 scan does with the focused window's reading.
+public enum FocusedTabStep: Equatable, Sendable {
+    /// No page, or a URL no block catches: the scan answered.
+    case leave
+    /// A blocked URL the window shows now: redirect it.
+    case redirect(Block)
+    /// A blocked URL only remembered behind a focused field. It is not written over: the page may have moved
+    /// on under the same title (Yab after a tab switch), and the field may be the one the user is typing a new
+    /// address in. It is no answer either: the scan counts as `unreadable`, so a field that stays focused over
+    /// it moves the browser on to tier 4 after `TierTracker.unreadableLimit` scans, like any other window
+    /// tier 2 can't read.
+    case holdBack(Block)
+
+    /// The outcome the scan reports to its tier's tracker (`redirect` reports what the redirect did).
+    public var outcome: TierTracker.Outcome { if case .holdBack = self { .unreadable } else { .answered } }
+}
+
 extension Redirector {
-    /// The block a tier-2 scan redirects the focused window for: only a URL the window shows now. A
-    /// remembered URL behind a focused field still counts for the allowance meter but is never written
-    /// over. The page may have moved on under the same title (Yab after a tab switch), and the field may
-    /// be the one the user is typing a new address in, so the block page would replace what they typed.
-    public func block(for reading: TabReading, remembered: Bool) -> Block? {
-        guard case let .present(url) = reading, !remembered else { return nil }
-        return block(for: url)
+    /// The step for `reading`; `remembered`: the reader gave the URL remembered behind a focused field.
+    public func step(for reading: TabReading, remembered: Bool) -> FocusedTabStep {
+        guard case let .present(url) = reading, let block = block(for: url) else { return .leave }
+        return remembered ? .holdBack(block) : .redirect(block)
     }
 }

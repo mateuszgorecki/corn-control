@@ -5,15 +5,15 @@ import Foundation
 public struct SweepNote: Hashable, Sendable, CustomStringConvertible {
     /// `NormalizedURL.logged` of the URL the tab showed.
     public var url: String
-    /// The pattern of the block's rule that matched it.
-    public var rule: String?
+    /// The block's rule that matched it, quoted and redacted (`Block.loggedRule`), or `(none)`.
+    public var rule: String
     public var block: String
     public var tab: String
     /// The tab was closed (tier 2), not sent to a block page.
     public var closed: Bool
 
     public var description: String {
-        "\(url) by rule \(rule.map { "\"\($0)\"" } ?? "(none)") of \"\(block)\", tab \(tab)"
+        "\(url) by rule \(rule) of \"\(block)\", tab \(tab)"
     }
 }
 
@@ -55,7 +55,7 @@ public struct TabSweep: Sendable {
         case .moved, .unreadable, .refused:
             return
         }
-        notes.append(SweepNote(url: NormalizedURL.logged(original), rule: block.rule(matching: original)?.pattern,
+        notes.append(SweepNote(url: NormalizedURL.logged(original), rule: block.loggedRule(matching: original),
                                block: block.name, tab: tab, closed: result == .closed))
         if let stop = StopEvent.site(original, block: block.id, at: at, tab: tab) { stops.append(stop) }
     }

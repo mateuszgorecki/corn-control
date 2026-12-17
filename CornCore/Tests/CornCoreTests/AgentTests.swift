@@ -469,7 +469,27 @@ import Testing
         #expect(block.rule(matching: "https://video.example/") == nil)
         var sweep = TabSweep()
         sweep.left("https://video.example/shorts/1?x=2", to: .closed, block: block, tab: "9/focused", at: .now)
-        #expect(sweep.notes == [SweepNote(url: "video.example/shorts/1", rule: "video.example/shorts", block: "Video", tab: "9/focused", closed: true)])
+        #expect(sweep.notes == [SweepNote(url: "video.example/shorts/1", rule: "\"video.example/shorts\"", block: "Video", tab: "9/focused", closed: true)])
+    }
+
+    /// Rules can match a query, so the log names a rule without one: a query-bearing pattern keeps what comes
+    /// before `?` or `#`, a whole-URL wildcard is not shown at all.
+    @Test func loggedRulesKeepNoQuery() {
+        #expect(WebRule("video.example/watch?v=private-id").logged == "video.example/watch?…")
+        #expect(WebRule("https://video.example?v=private-id").logged == "https://video.example?…")
+        #expect(WebRule("video.example/watch#t=private").logged == "video.example/watch?…")
+        #expect(WebRule("*v=private-id*").logged == "a whole-URL pattern")
+        #expect(WebRule("video.example/shorts").logged == "video.example/shorts")
+
+        let block = Block(name: "Video", web: ["video.example/watch?v=private-id", "*list=private-list*"])
+        var sweep = TabSweep()
+        sweep.left("https://video.example/watch?v=private-id", to: .redirected(to: "x", page: 0), block: block, tab: "9/2", at: .now)
+        sweep.left("https://other.example/play?list=private-list", to: .redirected(to: "x", page: 0), block: block, tab: "9/3", at: .now)
+        #expect(sweep.notes.map(\.rule) == ["\"video.example/watch?…\"", "\"a whole-URL pattern\""])
+        let logged = sweep.notes.map(\.description).joined(separator: "\n")
+        #expect(!logged.contains("private"))
+        #expect(block.loggedRule(matching: "https://video.example/watch?v=private-id") == "\"video.example/watch?…\"")
+        #expect(block.loggedRule(matching: "https://video.example/") == "(none)")
     }
 
     /// Regression: an address bar whose `AXValue` can't be read is no empty bar, so a run of such

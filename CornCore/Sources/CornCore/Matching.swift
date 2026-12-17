@@ -91,6 +91,15 @@ extension WebRule {
         return p.path == nil && p.host.contains("*") && p.host.hasSuffix("*")
     }
 
+    /// The pattern as the agent's log names it: never a query or fragment. A query-bearing pattern keeps
+    /// what comes before `?` or `#`; a whole-URL wildcard (`*item=42*`) may be all query, so it is not shown.
+    public var logged: String {
+        if isURLWide { return "a whole-URL pattern" }
+        let p = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let cut = p.firstIndex(where: { $0 == "?" || $0 == "#" }) else { return p }
+        return String(p[..<cut]) + "?…"
+    }
+
     public func matches(_ urlString: String) -> Bool {
         NormalizedURL(urlString).map(matches) ?? false
     }
@@ -146,6 +155,11 @@ extension Block {
     public func rule(matching url: String) -> WebRule? {
         guard let u = NormalizedURL(url) else { return nil }
         return web.first { $0.matches(u) }
+    }
+
+    /// `rule(matching:)` as the agent's log names it (`WebRule.logged`), or `(none)`.
+    public func loggedRule(matching url: String) -> String {
+        rule(matching: url).map { "\"\($0.logged)\"" } ?? "(none)"
     }
 }
 
