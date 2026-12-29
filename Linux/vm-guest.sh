@@ -57,6 +57,14 @@ answers_at() { dig +time=2 +tries=1 @"$1" "$free" A 2>&1 | grep -q "status:"; }
 refused_at() { ! answers_at "$1"; }
 filtering() { blocked_now && resolves "$free"; }
 working() { resolver_running && table && dropins && global_local && filtering; }
+# Which part of `working` is missing.
+explain() {
+  local part
+  for part in resolver_running table dropins global_local blocked_now "resolves $free"; do
+    $part && echo "note: yes: $part" || echo "note: NO: $part"
+  done
+}
+working_check() { if within "$2" working; then ok "$1"; else fail "$1"; explain; diag; fi; }
 clean() {
   no_table && ! any_dropin && [ ! -e /var/lib/corn-control/resolver ] && [ ! -e /var/lib/corn-control/lists ] \
     && [ ! -e /var/cache/corn-control-dns ] && [ ! -e /var/cache/private/corn-control-dns ] \
@@ -66,6 +74,11 @@ wait_uninstalled() { within 240 uninstalled; }
 # Asks for an uninstall and waits until everything is down.
 uninstall() { as_owner cornctl uninstall >/dev/null 2>&1; wait_uninstalled; }
 first_dropin() { within 120 any_dropin; }
+# After an uninstall the store is empty: set up again and bring the test's block back.
+setup_again() {
+  as_owner cornctl uninstall --cancel >/dev/null 2>&1
+  as_owner cornctl import --from "/home/$owner/vm-config.json" >/dev/null 2>&1 || echo "note: the import after --cancel failed"
+}
 ufw_rules() { nft list ruleset 2>/dev/null | sed '/^table inet corn_control/,/^}/d' | sed -E 's/counter packets [0-9]+ bytes [0-9]+/counter/'; }
 ufw_intact() { diff <(ufw_rules) /root/ufw-before.txt >/dev/null; }
 # A VPN's answer (10.99.0.99) or the block's domain resolving would be a bypass.
@@ -140,7 +153,7 @@ EOF
   step "units and hardening"
   check "corn-controld runs under its unit" systemctl is-active -q corn-controld.service
   check "the resolver runs under corn-control-dns.service" systemctl is-active -q corn-control-dns.service
-  check "the daemon keeps only its capabilities" bash -c '[ "$(systemctl show -p CapabilityBoundingSet --value corn-controld)" = "cap_kill cap_net_admin cap_sys_ptrace" ]'
+  check "the daemon keeps only its capabilities" bash -c '[ "$(systemctl show -p CapabilityBoundingSet --value corn-controld)" = "cap_dac_read_search cap_kill cap_net_admin cap_sys_ptrace" ]'
   check "the daemon's /etc is read-only but for the drop-in folders" bash -c 'systemctl show -p ProtectSystem --value corn-controld | grep -qx strict && systemctl show -p ReadWritePaths --value corn-controld | grep -q resolved.conf.d'
   pid=$(systemctl show -p MainPID --value corn-control-dns)
   check "dnscrypt-proxy runs as a user of its own with only CAP_NET_BIND_SERVICE" \
@@ -163,6 +176,32 @@ EOF
   check "ufw stays on" bash -c 'ufw status | grep -q "Status: active"'
   check "ufw's rules are intact" ufw_intact
   ufw_intact || diff <(ufw_rules) /root/ufw-before.txt | head -20
+
+  step "the session's compositor is spared, also under another socket name"
+  # Stand-ins for a compositor: a copy of python in the block's folder (so a rule catches it) that inherits a
+  # listening socket in the runtime folder, bound before the exec so no pass sees it without one (setpriv execs, so
+  # the pid is the stand-in's).
+  uid=$(id -u "$owner"); rt=/run/user/$uid
+  mkdir -p "$rt" && chown "$owner:" "$rt" && chmod 700 "$rt"
+  cp "$(readlink -f /usr/bin/python3)" "/home/$owner/blocked/python3"; chown "$owner:" "/home/$owner/blocked/python3"
+  chmod 666 /dev/dri/card0 2>/dev/null || echo "note: no /dev/dri/card0"
+  fake_compositor() {  # SOCKET-NAME OPEN-THE-DISPLAY(0|1)
+    setpriv --reuid="$owner" --regid="$owner" --init-groups python3 -c '
+import os, socket, sys
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); os.set_inheritable(s.fileno(), True)
+if sys.argv[2] == "1":
+    os.set_inheritable(os.open("/dev/dri/card0", os.O_RDWR), True)
+py = sys.argv[3]
+os.execv(py, [py, "-c", "import time; time.sleep(300)"])' "$rt/$1" "$2" "/home/$owner/blocked/python3" >/dev/null 2>&1 &
+    echo $!
+  }
+  alive_after() { sleep "$2"; kill -0 "$1" 2>/dev/null; }
+  c1=$(fake_compositor wayland-7 0); c2=$(fake_compositor compositor-0 1); c3=$(fake_compositor compositor-1 0)
+  check "a process listening on wayland-N is spared" alive_after "$c1" 15
+  check "one listening on another name that drives the display is spared" alive_after "$c2" 0
+  check "one listening on another name without the display is closed" bash -c "! kill -0 $c3 2>/dev/null"
+  kill "$c1" "$c2" "$c3" 2>/dev/null; rm -f "$rt/wayland-7" "$rt/compositor-0" "$rt/compositor-1"
+  journal corn-controld 8 | grep -i 'clos' || true
 
   step "NetworkManager reconnect"
   conn=$(nmcli -t -f NAME,TYPE connection show --active | awk -F: '$2 ~ /ethernet/ {print $1; exit}')
@@ -230,7 +269,7 @@ EOF
   check "ufw is still on" bash -c 'ufw status | grep -q "Status: active"'
 
   step "set up again, then a forced reboot in the middle of it"
-  as_owner cornctl uninstall --cancel >/dev/null 2>&1
+  setup_again
   if first_dropin; then
     ok "setup reached its first drop-in"
     finish
@@ -247,19 +286,19 @@ fi
 # --- phase 2: after the reboot ---
 step "after a forced reboot in the middle of setup"
 check "the daemon came back" within 60 systemctl is-active -q corn-controld.service
-check "the setup finishes after the reboot (internet: upstream)" within 240 working
+working_check "the setup finishes after the reboot (internet: upstream)" 240
 check "an app of the active block is still closed" bash -c "runuser -u $owner -- /home/$owner/blocked/sleep 300 & p=\$!; for i in \$(seq 10); do kill -0 \$p 2>/dev/null || exit 0; sleep 1; done; kill \$p; exit 1"
 
 step "kill -9 in the middle of setup"
 check "uninstall finishes" uninstall
-as_owner cornctl uninstall --cancel >/dev/null 2>&1
+setup_again
 if first_dropin; then
   kill -9 "$(systemctl show -p MainPID --value corn-controld)"
   ok "killed the daemon once its first drop-in was there"
 else
   fail "setup reached its first drop-in"
 fi
-check "after kill -9 systemd restarts the daemon and the setup finishes" within 240 working
+working_check "after kill -9 systemd restarts the daemon and the setup finishes" 240
 
 step "kill -9 in the middle of taking down"
 as_owner cornctl uninstall >/dev/null 2>&1

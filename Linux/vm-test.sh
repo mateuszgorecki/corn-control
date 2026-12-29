@@ -6,8 +6,9 @@
 #
 #   Linux/vm-test.sh ISO [OUT]        OUT (default: a new temporary folder) gets console.log and the guest's logs
 #
-# Needs Docker, /dev/kvm and a QEMU image (CORN_QEMU_IMAGE, default x220-setup-qemu:0f64ea48: Arch with
-# qemu-system-x86, edk2-ovmf, python). The VM gets 4 GB and 4 CPUs, user-mode networking and no published port.
+# Needs Docker, /dev/kvm and a container image with QEMU, named in CORN_QEMU_IMAGE: Arch-based, with qemu-system-x86,
+# edk2-ovmf (OVMF in /usr/share/edk2/x64), e2fsprogs and python. The VM gets 4 GB and 4 CPUs, user-mode networking
+# and no published port.
 # The guest needs the internet: pacman installs dnscrypt-proxy, nftables, ufw, wireguard-tools, bind and dnsmasq,
 # and the resolver reaches its encrypted upstream. Everything that changes DNS or the firewall happens in the guest.
 # The container and the overlay disk are removed afterwards.
@@ -16,7 +17,7 @@ iso=$(readlink -f "${1:?usage: Linux/vm-test.sh ISO [OUT]}")
 [ -f "$iso" ] || { echo "vm-test: no ISO at $iso" >&2; exit 2; }
 here=$(dirname "$(readlink -f "$0")")
 top=$(git -C "$here" rev-parse --show-toplevel)
-image=${CORN_QEMU_IMAGE:-x220-setup-qemu:0f64ea48}
+image=${CORN_QEMU_IMAGE:?set CORN_QEMU_IMAGE to a container image with QEMU and OVMF (see the top of this script)}
 swift_image=${CORN_SWIFT_IMAGE:-swift:6.4}
 name=corn-control-vm-$$
 out=${2:-$(mktemp -d "${TMPDIR:-/tmp}/corn-control-vm.XXXXXX")}

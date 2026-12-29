@@ -120,5 +120,5 @@ session.
   an Arch-based live ISO (CachyOS) in QEMU/KVM inside a Docker container, installs the daemon and both units in the
   guest and checks blocking, refusals, repairs, ufw, NetworkManager, a WireGuard VPN with its own DNS server,
   uninstalling, a forced reboot and a `kill -9` in the middle of a setup (`Linux/vm-guest.sh` lists every check).
-  Nothing changes on the machine that runs it. Checks marked "internet" need the guest's network (packages, the
-  encrypted upstream).
+  Nothing changes on the machine that runs it. `CORN_QEMU_IMAGE` names the container image with QEMU and OVMF.
+  Checks marked "internet" need the guest's network (packages, the encrypted upstream).

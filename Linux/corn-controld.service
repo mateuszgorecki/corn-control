@@ -26,9 +26,11 @@ RuntimeDirectoryMode=0755
 ExecStartPre=+/usr/bin/install -d -m 0755 /etc/systemd/resolved.conf.d
 
 # Hardening. The daemon must still see every process in /proc and signal other users' processes: it keeps
-# CAP_KILL and CAP_SYS_PTRACE (reading another user's /proc/PID/exe and fd needs it; `ss -p` too) and leaves /proc
-# visible. CAP_NET_ADMIN loads and removes its nftables table (inet corn_control).
-CapabilityBoundingSet=CAP_KILL CAP_SYS_PTRACE CAP_NET_ADMIN
+# CAP_KILL and CAP_SYS_PTRACE (reading another user's /proc/PID/exe and fd links needs it) and leaves /proc
+# visible. CAP_DAC_READ_SEARCH lists another user's /proc/PID/fd, which is that user's and mode 0500: without it
+# the session guard can't see which process listens on the session's sockets, and `ss -p` can't name what holds
+# port 53. CAP_NET_ADMIN loads and removes its nftables table (inet corn_control).
+CapabilityBoundingSet=CAP_KILL CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_NET_ADMIN
 AmbientCapabilities=
 NoNewPrivileges=yes
 ProtectSystem=strict
