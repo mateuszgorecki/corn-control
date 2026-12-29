@@ -144,21 +144,17 @@ try:
     if mode == "agent":
         m = run_phase("A", 3600, "vm-agent.sh")
         results.append((int(m.group(1)), int(m.group(2))))
-        raise SystemExit(0)
-    m = run_phase(1, 3600)
-    results.append((int(m.group(1)), int(m.group(2))))
-    # Phase 1 ends with a forced reboot in the middle of a setup, unless it stopped early.
-    if "ok: setup reached its first drop-in" not in NOISE.sub("", buf.replace("\r", "")):
-        raise SystemExit("phase 1 stopped before the reboot")
-    boot()
-    m = run_phase(2, 3600)
-    results.append((int(m.group(1)), int(m.group(2))))
+    else:
+        m = run_phase(1, 3600)
+        results.append((int(m.group(1)), int(m.group(2))))
+        # Phase 1 ends with a forced reboot in the middle of a setup, unless it stopped early.
+        if "ok: setup reached its first drop-in" not in NOISE.sub("", buf.replace("\r", "")):
+            raise SystemExit("phase 1 stopped before the reboot")
+        boot()
+        m = run_phase(2, 3600)
+        results.append((int(m.group(1)), int(m.group(2))))
     send("poweroff\n"); read(5)
-except SystemExit as e:
-    if e.code not in (0, None):
-        raise
 finally:
-    send("poweroff\n") if mode == "agent" else None
     qemu.terminate()
     try:
         qemu.wait(15)
