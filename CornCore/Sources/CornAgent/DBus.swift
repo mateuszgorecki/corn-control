@@ -80,6 +80,10 @@ public enum DBusArgument: Sendable {
     case variantString(String)
     case variantBool(Bool)
     case uint32(UInt32)
+    /// An array of strings (`as`).
+    case strings([String])
+    /// An empty dictionary of the entry signature given (`{sv}`).
+    case emptyDictionary(String)
     /// An AT-SPI `Collection` match rule, `(aiia{ss}iaiiasib)`: states and roles as bit sets (words of 32 bits)
     /// with their match types; no attributes or interfaces asked for; not inverted.
     case matchRule(states: [Int32], stateMatch: Int32, roles: [Int32], roleMatch: Int32)
@@ -322,6 +326,10 @@ public final class DBusConnection: DBusLink, @unchecked Sendable {
         case let .uint32(n):
             var v = n
             _ = dbus_message_iter_append_basic(&iter, type("u"), &v)
+        case let .strings(items):
+            appendArray("s", items.map { .string($0) }, to: &iter)
+        case let .emptyDictionary(signature):
+            appendArray(signature, [], to: &iter)
         case let .matchRule(states, stateMatch, roles, roleMatch):
             var rule = DBusMessageIter()
             _ = dbus_message_iter_open_container(&iter, type("r"), nil, &rule)

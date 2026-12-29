@@ -36,10 +36,16 @@ final class LinuxAgent {
     /// Whether the user is there (the compositor's idle notification, logind), for the meter.
     private var presence = Presence()
     private var loggedPresence: String?
+    /// Block notices (as on macOS) and what the agent closed, as desktop notifications.
+    private let notices: AgentNotices
 
-    init(feed: PolicyFeed, compositor: HyprlandSockets?) {
+    init(feed: PolicyFeed, compositor: HyprlandSockets?, noticeFile: URL, noticeLeadMinutes: Int,
+         notifier: NotificationPoster = DesktopNotifications()) {
         self.feed = feed
         self.compositor = compositor
+        notices = AgentNotices(file: noticeFile, leadMinutes: noticeLeadMinutes, poster: notifier, log: { say($0) }) { work in
+            DispatchQueue.main.async { MainActor.assumeIsolated { work() } }
+        }
         terminator = Terminator(control: SignalControl()) { delay, work in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { work() } }
         }
@@ -61,6 +67,7 @@ final class LinuxAgent {
             say("no compositor the agent knows: blocked pages close their browser")
         }
         watchPresence()
+        say("notices \(Int(notices.lead / 60)) min ahead, posted ones kept in \(notices.file.path)")
         say("agent started")
     }
 
@@ -115,6 +122,7 @@ final class LinuxAgent {
         closeUnreadable(policy)
         scanAll(policy)
         meter(policy, at: now)
+        notices.post(policy: policy, clock: feed.clock(), now: feed.now())
         report()
     }
 
@@ -168,8 +176,10 @@ final class LinuxAgent {
             case let .closedTab(window):
                 say("closed a tab of \(b.process.name) (pid \(pid), window \(window)): \(note.url) by rule \(note.rule) of \"\(note.block)\", "
                     + "\(Self.ms(note.took)) after the read began (read \(Self.ms(result.readTime)))")
+                notices.close(CloseNotice.tab(browser: b.process.name, page: note.url, block: note.block), now: feed.now())
             case let .closeBrowser(why):
                 say("closing \(b.process.name) (pid \(pid)): \(note.url) by rule \(note.rule) of \"\(note.block)\" didn't go (\(why))")
+                notices.close(CloseNotice.browserClosed(browser: b.process.name, page: note.url, block: note.block), now: feed.now())
             }
         }
         for stop in result.stops { feed.noteStop(stop) }
@@ -205,6 +215,8 @@ final class LinuxAgent {
         for order in ClosePlanner.orders(for: processes, policy: policy) {
             guard case let .unreadableBrowser(why) = order.reason, terminator.close(pid: order.pid) else { continue }
             say("closing browser \(order.name) (pid \(order.pid)): can't read its pages (\(why)) while a block with paths or exceptions is active")
+            notices.close(CloseNotice.unreadable(browser: order.name, message: order.message, missing: browsers[order.pid]?.process.missingSettings,
+                                               engine: browsers[order.pid]?.process.engine), now: feed.now())
             if let b = browsers[order.pid],
                let stop = order.stop(identity: AppIdentity(bundleID: nil, path: b.process.executable, executablePath: b.process.executable),
                                      policy: policy, at: feed.now()) {
@@ -346,3 +358,4 @@ enum OwnExecutable {
         ((try? FileManager.default.destinationOfSymbolicLink(atPath: "/proc/self/exe")) ?? "").hasSuffix(" (deleted)")
     }
 }
+
