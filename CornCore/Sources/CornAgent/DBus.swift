@@ -114,6 +114,21 @@ public protocol DBusLink: DBusCaller {
     var connected: Bool { get }
 }
 
+/// A signal received on a connection.
+public struct DBusSignal: Hashable, Sendable {
+    public var path: String
+    public var interface: String
+    public var member: String
+    public var arguments: [DBusValue]
+
+    public init(path: String, interface: String, member: String, arguments: [DBusValue]) {
+        self.path = path
+        self.interface = interface
+        self.member = member
+        self.arguments = arguments
+    }
+}
+
 /// One private connection to a D-Bus bus (libdbus, safe to use from any thread, but each connection here is used
 /// from one queue). Every call blocks for at most its time limit.
 public final class DBusConnection: DBusLink, @unchecked Sendable {
@@ -247,6 +262,32 @@ public final class DBusConnection: DBusLink, @unchecked Sendable {
         guard dbus_message_iter_init(reply, &r) != 0 else { return [] }
         repeat { out.append(Self.read(&r)) } while dbus_message_iter_next(&r) != 0
         return out
+    }
+
+    /// The next signal that arrives within `timeout` seconds (the match rules added decide which come), `nil`
+    /// when none did; other messages are dropped. Throws when the connection closes.
+    public func nextSignal(timeout: TimeInterval) throws -> DBusSignal? {
+        let end = Date().addingTimeInterval(timeout)
+        while true {
+            while let message = dbus_connection_pop_message(raw) {
+                defer { dbus_message_unref(message) }
+                guard dbus_message_get_type(message) == 4 else { continue } // DBUS_MESSAGE_TYPE_SIGNAL
+                let string = { (p: UnsafePointer<CChar>?) in p.map { String(cString: $0) } ?? "" }
+                var args: [DBusValue] = []
+                var r = DBusMessageIter()
+                if dbus_message_iter_init(message, &r) != 0 {
+                    repeat { args.append(Self.read(&r)) } while dbus_message_iter_next(&r) != 0
+                }
+                return DBusSignal(path: string(dbus_message_get_path(message)), interface: string(dbus_message_get_interface(message)),
+                                  member: string(dbus_message_get_member(message)), arguments: args)
+            }
+            guard connected else { throw DBusFailure.gone("connection closed") }
+            let left = end.timeIntervalSinceNow
+            guard left > 0 else { return nil }
+            guard dbus_connection_read_write(raw, Int32(max(1, min(Double(Int32.max), left * 1000)))) != 0 else {
+                throw DBusFailure.gone("connection closed")
+            }
+        }
     }
 
     private static func text(_ error: DBusError, _ fallback: String) -> String {

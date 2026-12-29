@@ -33,6 +33,9 @@ final class LinuxAgent {
     private var timers: [DispatchSourceTimer] = []
     private var wakePending = false
     private var notBrowsers: [String] = []
+    /// Whether the user is there (the compositor's idle notification, logind), for the meter.
+    private var presence = Presence()
+    private var loggedPresence: String?
 
     init(feed: PolicyFeed, compositor: HyprlandSockets?) {
         self.feed = feed
@@ -57,6 +60,7 @@ final class LinuxAgent {
         } else {
             say("no compositor the agent knows: blocked pages close their browser")
         }
+        watchPresence()
         say("agent started")
     }
 
@@ -219,8 +223,54 @@ final class LinuxAgent {
 
     // MARK: Metering and reports
 
-    /// Counts allowances for the focused window's program or page. Idle time comes with the next stage: until then
-    /// the user always counts as active, which counts more, never less.
+    /// Starts watching the compositor's input idle (`IdleWatch`, the socket of the Hyprland instance in use) and the
+    /// logind session (`LoginWatch`).
+    private func watchPresence() {
+        let environment = ProcessInfo.processInfo.environment
+        let runtime = environment["XDG_RUNTIME_DIR"] ?? "/run/user/\(getuid())"
+        let compositor = compositor
+        IdleWatch(locate: {
+            WaylandSocket.path(runtime: runtime, hyprlandFolder: compositor?.folder(), environment: environment) {
+                try? String(contentsOfFile: $0, encoding: .utf8)
+            }
+        }).start { reading in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    switch reading {
+                    case let .input(input, ignoresInhibitors):
+                        self.presence.input = input
+                        self.presence.ignoresInhibitors = ignoresInhibitors
+                        self.presence.unknownWhy = nil
+                    case let .unknown(why):
+                        self.presence.input = nil
+                        self.presence.unknownWhy = why
+                    }
+                    self.presenceChanged()
+                }
+            }
+        }
+        LoginWatch().start { state in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.presence.login = state
+                    self.presenceChanged()
+                }
+            }
+        }
+        presenceChanged()
+    }
+
+    private func presenceChanged() {
+        let summary = presence.summary
+        feed.setPresence(summary)
+        guard summary != loggedPresence else { return }
+        loggedPresence = summary
+        say("user: \(summary)")
+    }
+
+    /// Counts allowances for the focused window's program or page while the user is there (`Presence`): not after
+    /// `Metering.idleLimit` without input, nor while the screen is locked or the system sleeps. When idle can't be
+    /// known, the user counts as active, which counts more, never less.
     private func meter(_ policy: EffectivePolicy, at now: Date) {
         if !enforced, browsers.isEmpty { markEnforcedOnce() }
         let elapsed = lastMeter.map { now.timeIntervalSince($0) } ?? 0
@@ -238,7 +288,7 @@ final class LinuxAgent {
                 }
             }
         }
-        let counted = feed.meter(elapsed: elapsed, idle: 0, app: app, url: url, tabUnreadable: unreadable, policy: policy)
+        let counted = feed.meter(elapsed: elapsed, idle: presence.idle, app: app, url: url, tabUnreadable: unreadable, policy: policy)
         guard counted != counting else { return }
         counting = counted
         let names = policy.active.filter { counted.contains($0.block.id) }.map(\.block.name)

@@ -30,6 +30,12 @@ public final class PolicyFeed: @unchecked Sendable {
     private var browsers: [String]?
     /// The browsers the agent sees and how it reads them, sent with every report once set; every access holds `lock`.
     private var seen: [AgentBrowser]?
+    private var presence: String?
+    /// Whether the user is there, for the next reports (`UsageReport.presence`).
+    public func setPresence(_ text: String) {
+        lock.withLock { presence = text }
+    }
+
     /// The agent has enforced once (`markEnforced`); every access holds `lock`.
     private var enforced = false
     /// The agent is terminating (a final flush was asked for): every report from then on is final, the periodic
@@ -170,13 +176,14 @@ public final class PolicyFeed: @unchecked Sendable {
             reportsFailing = true
             return false
         }
-        let (seconds, stops, browsers, enforced, final, seen) = lock.withLock {
-            (account.takeReport(), account.stopsInFlight, browsers, enforced, terminating, seen)
+        let (seconds, stops, browsers, enforced, final, seen, presence) = lock.withLock {
+            (account.takeReport(), account.stopsInFlight, browsers, enforced, terminating, seen, presence)
         }
         do {
             var usage = UsageReport(seconds: seconds, at: now(), browsers: browsers, stops: stops.isEmpty ? nil : stops,
                                     agent: version, final: final ? true : nil, enforcing: enforced)
             usage.seen = seen
+            usage.presence = presence
             let reply = try client.send(.reportUsage(usage))
             if case let .failed(why) = reply {
                 // Not recorded: read the daemon's time again before the next try.

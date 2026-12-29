@@ -26,6 +26,9 @@ public struct UsageReport: Codable, Hashable, Sendable {
     /// The browsers the agent reads and how (the Linux agent, for `cornctl status`); `nil` from an agent that
     /// doesn't say.
     public var seen: [AgentBrowser]?
+    /// Whether the user is there and where the agent's idle time comes from (the Linux agent, for `cornctl status`);
+    /// `nil` from an agent that doesn't say.
+    public var presence: String?
 
     public init(seconds: [AllowancePeriod: TimeInterval], at: Date, browsers: [String]? = nil, stops: [StopEvent]? = nil,
                 agent: ComponentVersion? = nil, final: Bool? = nil, enforcing: Bool? = nil) {
@@ -40,7 +43,7 @@ public struct UsageReport: Codable, Hashable, Sendable {
         self.enforcing = enforcing
     }
 
-    enum CodingKeys: String, CodingKey { case seconds, at, browsers, stops, browserCloses, agent, final, enforcing, seen }
+    enum CodingKeys: String, CodingKey { case seconds, at, browsers, stops, browserCloses, agent, final, enforcing, seen, presence }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -53,6 +56,7 @@ public struct UsageReport: Codable, Hashable, Sendable {
         final = try c.decodeIfPresent(Bool.self, forKey: .final)
         enforcing = try c.decodeIfPresent(Bool.self, forKey: .enforcing)
         seen = try c.decodeIfPresent([AgentBrowser].self, forKey: .seen)
+        presence = try c.decodeIfPresent(String.self, forKey: .presence)
     }
 
     /// Every stop and closed browser the report brings.
