@@ -1,3 +1,4 @@
+// macOS only: these build, sign and run app bundles; `PlatformTests` covers `RunningCode` on Linux.
 #if canImport(Security)
 import Foundation
 import Testing

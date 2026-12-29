@@ -224,7 +224,7 @@ import Testing
         #expect(!StaleAgents.unlinkedPath(name: "CornControlAgent").hasPrefix("/"))
     }
 
-    // The Security status codes are macOS-only; `RunningCodeLinuxTests` covers Linux's reading of a deleted file.
+    // The Security status codes are macOS-only; `PlatformTests` covers Linux's reading of a deleted file.
     #if canImport(Security)
     @Test func runningCodeCountsAMissingFileAsChanged() {
         #expect(RunningCode.changed(copied: errSecSuccess, validity: errSecCSStaticCodeChanged))
