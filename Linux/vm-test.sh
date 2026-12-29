@@ -47,15 +47,20 @@ if [ "${CORN_VM_NO_BUILD:-}" != 1 ]; then
       mkdir -p "$work/before"
       git -C "$top" archive "$CORN_VM_BEFORE" CornCore | tar -x -C "$work/before"
       docker run --rm --name "$name-build" --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$work/before:/before" -w /before/CornCore \
-        "$swift_image" swift build -c release --static-swift-stdlib --product corn-control-agent | tail -1
+        "$swift_image" bash -c 'swift build -c release --static-swift-stdlib --product corn-control-agent | tail -1 &&
+                                cp "$(swift build -c release --show-bin-path)/corn-control-agent" /before/corn-control-agent-before'
     fi
   fi
 fi
 bin=$(docker run --rm --name "$name-build" --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$top:$top" -w "$top/CornCore" \
   "$swift_image" swift build --scratch-path .build/vm --show-bin-path)
 case "$bin" in "$top"/*) ;; *) echo "vm-test: unexpected build folder $bin" >&2; exit 1 ;; esac
-# The agent as users build it (Linux/README.md), so its CPU is what they get.
-release=$(dirname "$bin")/release
+if [ "$mode" = agent ]; then
+  # The agent as users build it (Linux/README.md), so its CPU is what they get.
+  release=$(docker run --rm --name "$name-build" --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$top:$top" -w "$top/CornCore" \
+    "$swift_image" swift build -c release --scratch-path .build/vm --show-bin-path)
+  case "$release" in "$top"/*) ;; *) echo "vm-test: unexpected build folder $release" >&2; exit 1 ;; esac
+fi
 
 # What the guest downloads: the executables, the units and its script.
 mkdir -p "$work/payload"
@@ -63,7 +68,7 @@ cp "$bin/corn-controld" "$bin/cornctl" "$here/corn-controld.service" "$here/corn
   "$here/vm-guest.sh" "$here/vm-policies.py" "$work/payload/"
 if [ "$mode" = agent ]; then
   cp "$release/corn-control-agent" "$here/corn-control-agent.service" "$here/60-corn-control.conf" "$here/vm-agent.sh" "$work/payload/"
-  if [ -n "${CORN_VM_BEFORE:-}" ]; then cp "$work/before/CornCore/.build/release/corn-control-agent" "$work/payload/corn-control-agent-before"; fi
+  if [ -n "${CORN_VM_BEFORE:-}" ]; then cp "$work/before/corn-control-agent-before" "$work/payload/"; fi
 fi
 # The persistent overlay of the live session (sparse; archiso finds it by its label). The agent's test installs
 # Hyprland and two browsers into it.
