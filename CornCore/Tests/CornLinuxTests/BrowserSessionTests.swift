@@ -174,6 +174,33 @@ final class FakeBus: DBusLink, @unchecked Sendable {
         #expect(Date().timeIntervalSince(started) < 1.5)
     }
 
+    @Test func connectionsToTheSameBusMayBeUnderWaySideBySide() throws {
+        // A socket that accepts and never answers: both handshakes are under way at once, and both end by the
+        // deadline for that reason (no handshake), not because one was refused as still hanging.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-bus-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("bus").path
+        let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+        defer { close(fd) }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &address.sun_path) { raw in for (i, b) in path.utf8.enumerated() { raw[i] = b } }
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        #expect(bound == 0 && listen(fd, 8) == 0)
+        let errors = Locked<[String]>([])
+        DispatchQueue.concurrentPerform(iterations: 4) { _ in
+            do { _ = try DBusConnection.open(address: "unix:path=\(path)", until: Date().addingTimeInterval(0.5)) } catch {
+                errors.withLock { $0.append("\(error)") }
+            }
+        }
+        let got = errors.withLock { $0 }
+        #expect(got.count == 4)
+        #expect(!got.contains { $0.contains("still hangs") })
+    }
+
     @Test func aBusWhoseSocketDoesntTakeTheConnectionGivesUpAtTheDeadline() throws {
         // A socket that never accepts, its listen queue full: libdbus's connect itself blocks.
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-bus-\(UUID().uuidString)")

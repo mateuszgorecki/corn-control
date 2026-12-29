@@ -173,15 +173,16 @@ public final class DBusConnection: DBusLink, @unchecked Sendable {
         return connection
     }
 
-    /// Addresses whose socket connection is still under way on an abandoned thread (`connect`).
+    /// Addresses whose socket connection was given up at its deadline and still hangs on its thread (`connect`).
     private static let stuck = Locked<Set<String>>([])
 
     /// libdbus's own connection to `address` (`dbus_connection_open_private`), by `deadline`. libdbus connects a Unix
     /// socket blocking, without a time limit: a bus whose listen queue is full holds the caller as long as it likes.
     /// So the connection is made on a thread of its own, and given up at the deadline; that thread ends with the
-    /// connect (the connection it gets then is closed). While one is stuck on an address, no other is started there.
+    /// connect (the connection it gets then is closed). While one given up still hangs on an address, no other is
+    /// started there; connections under way side by side (browsers read at once) are fine.
     static func connect(_ address: String, until deadline: Date) throws -> OpaquePointer {
-        guard stuck.withLock({ $0.insert(address).inserted }) else {
+        guard !stuck.withLock({ $0.contains(address) }) else {
             throw DBusFailure.timedOut("an earlier connection to the bus at \(address) still hangs")
         }
         final class Attempt: @unchecked Sendable {
@@ -198,22 +199,28 @@ public final class DBusConnection: DBusLink, @unchecked Sendable {
             let raw = dbus_connection_open_private(address, &error)
             let failure = raw == nil ? text(error, "can't connect") : nil
             dbus_error_free(&error)
-            stuck.withLock { _ = $0.remove(address) }
             let late = attempt.lock.withLock {
                 attempt.raw = raw
                 attempt.failure = failure
                 return attempt.abandoned
             }
-            if late, let raw {
-                dbus_connection_close(raw)
-                dbus_connection_unref(raw)
+            if late {
+                stuck.withLock { _ = $0.remove(address) }
+                if let raw {
+                    dbus_connection_close(raw)
+                    dbus_connection_unref(raw)
+                }
             }
             attempt.done.signal()
         }
         let left = max(0, deadline.timeIntervalSinceNow)
         if attempt.done.wait(timeout: .now() + left) == .timedOut {
             let finished = attempt.lock.withLock {
-                if attempt.raw == nil, attempt.failure == nil { attempt.abandoned = true; return false }
+                if attempt.raw == nil, attempt.failure == nil {
+                    attempt.abandoned = true
+                    stuck.withLock { _ = $0.insert(address) }
+                    return false
+                }
                 return true
             }
             if !finished { throw DBusFailure.timedOut("no connection to the bus at \(address) in time") }
