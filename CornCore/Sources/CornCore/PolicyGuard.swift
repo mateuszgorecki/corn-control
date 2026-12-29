@@ -8,6 +8,24 @@ public protocol PolicySystem: AnyObject {
     var flags: any FileFlags { get }
     /// Makes the preferences cache drop what it holds (`killall cfprefsd`), so browsers read the new files.
     func reloadPreferences()
+    /// JSON targets: makes the missing `folders` (outermost first), each readable to everyone.
+    func makeFolders(_ folders: [URL]) throws
+    /// JSON targets: makes an existing `folder` writable to the daemon (Linux: binds it into the sandbox when it came
+    /// after the daemon started).
+    func makeWritable(_ folder: URL) throws
+    /// JSON targets: removes the empty `folder`.
+    func removeFolder(_ folder: URL) throws
+}
+
+extension PolicySystem {
+    public func makeFolders(_ folders: [URL]) throws {
+        for f in folders {
+            try FileManager.default.createDirectory(at: f, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o755])
+        }
+    }
+
+    public func makeWritable(_ folder: URL) throws {}
+    public func removeFolder(_ folder: URL) throws { try FileManager.default.removeItem(at: folder) }
 }
 
 /// Where the policies go and where the daemon keeps what it needs to put things back.
@@ -21,17 +39,26 @@ public struct PolicyPaths: Hashable, Sendable {
     /// `<store>/policies/originals`: per domain the daemon took over, `<domain>.plist.orig` (the file that
     /// was there before) or `<domain>.none` (there was none).
     public var originals: URL
+    /// `plist`, or `json` for JSON targets (`PolicyTarget`).
+    public var fileExtension: String
 
-    public init(store: URL, managed: URL = PolicyPaths.managedPreferences) {
+    public init(store: URL, managed: URL = PolicyPaths.managedPreferences, fileExtension: String = "plist") {
         self.managed = managed
+        self.fileExtension = fileExtension
         directory = store.appendingPathComponent("policies", isDirectory: true)
         originals = directory.appendingPathComponent("originals", isDirectory: true)
     }
 
     public func managedFile(_ domain: String) -> URL { managed.appendingPathComponent("\(domain).plist") }
-    public func copy(_ domain: String) -> URL { directory.appendingPathComponent("\(domain).plist") }
-    public func original(_ domain: String) -> URL { originals.appendingPathComponent("\(domain).plist.orig") }
+    public func copy(_ domain: String) -> URL { directory.appendingPathComponent("\(domain).\(fileExtension)") }
+    public func original(_ domain: String) -> URL { originals.appendingPathComponent("\(domain).\(fileExtension).orig") }
     public func noOriginal(_ domain: String) -> URL { originals.appendingPathComponent("\(domain).none") }
+    /// JSON targets: the user's own file under ours (what was there before, or what was written over ours since).
+    public func userLayer(_ domain: String) -> URL { directory.appendingPathComponent("\(domain).user.json") }
+    /// JSON targets: the path of the file the daemon took over, so it is restored also once it is no target.
+    public func targetFile(_ domain: String) -> URL { originals.appendingPathComponent("\(domain).file") }
+    /// JSON targets: the folders the daemon made, removed when empty once nothing is taken over.
+    public var createdFolders: URL { directory.appendingPathComponent("folders.json") }
 }
 
 /// Keeps the browser policies in Managed Preferences while Protection is on: merges the keys into each
@@ -52,7 +79,11 @@ public final class PolicyGuard {
             switch self {
             case .applied: "written"
             case .off: "off (Protection is not on)"
+            #if os(Linux)
+            case let .scriptInstall(why): "left to corn-control-arch.sh (\(why))"
+            #else
             case let .scriptInstall(why): "left to corn-control-macos.sh (\(why))"
+            #endif
             case let .failed(why): "failed: \(why)"
             }
         }
@@ -60,12 +91,24 @@ public final class PolicyGuard {
 
     public let paths: PolicyPaths
     public let targets: [DomainPolicy]
+    /// JSON targets (Linux), one per policy in `targets`; empty for property lists in `paths.managed` (macOS).
+    public let files: [PolicyTarget]
     let system: any PolicySystem
     public private(set) var state: State = .off
 
+    /// Property lists, one per preference domain, in `paths.managed` (macOS).
     public init(paths: PolicyPaths, targets: [DomainPolicy], system: any PolicySystem) {
         self.paths = paths
         self.targets = targets
+        files = []
+        self.system = system
+    }
+
+    /// JSON files where each target says (Linux); `paths` should name the `json` extension.
+    public init(paths: PolicyPaths, files: [PolicyTarget], system: any PolicySystem) {
+        self.paths = paths
+        targets = files.map(\.policy)
+        self.files = files
         self.system = system
     }
 
@@ -81,7 +124,8 @@ public final class PolicyGuard {
         case .apply:
             for policy in targets {
                 do {
-                    if try apply(policy) { changed.append(policy.domain) }
+                    let wrote = try files.isEmpty ? apply(policy) : applyFile(files.first { $0.policy == policy }!)
+                    if wrote { changed.append(policy.domain) }
                 } catch {
                     problems.append("\(policy.domain): \(error)")
                 }
@@ -94,6 +138,10 @@ public final class PolicyGuard {
         case .restore:
             for domain in takenOver() {
                 do { try restore(domain); changed.append(domain) } catch { problems.append("\(domain): \(error)") }
+            }
+            // The folders the daemon made go once nothing of it is left in them.
+            if !files.isEmpty, takenOver().isEmpty {
+                do { if try removeCreatedFolders() { changed.append("folders") } } catch { problems.append("folders: \(error)") }
             }
         }
         if !changed.isEmpty {
@@ -148,6 +196,7 @@ public final class PolicyGuard {
 
     /// Puts back the file that was there before the daemon took the domain over, or removes it.
     private func restore(_ domain: String) throws {
+        if !files.isEmpty { return try restoreFile(domain) }
         let fm = FileManager.default
         let dst = paths.managedFile(domain)
         try system.flags.setImmutable(dst, false)
@@ -165,7 +214,7 @@ public final class PolicyGuard {
         try? fm.removeItem(at: paths.copy(domain))
     }
 
-    private func isTakenOver(_ domain: String) -> Bool {
+    func isTakenOver(_ domain: String) -> Bool {
         let fm = FileManager.default
         return fm.fileExists(atPath: paths.original(domain).path) || fm.fileExists(atPath: paths.noOriginal(domain).path)
     }
@@ -173,8 +222,9 @@ public final class PolicyGuard {
     /// The domains with an `.orig` or `.none` in the store.
     func takenOver() -> [String] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: paths.originals.path)) ?? []
+        let orig = ".\(paths.fileExtension).orig"
         let domains = names.compactMap { name -> String? in
-            if name.hasSuffix(".plist.orig") { return String(name.dropLast(".plist.orig".count)) }
+            if name.hasSuffix(orig) { return String(name.dropLast(orig.count)) }
             if name.hasSuffix(".none") { return String(name.dropLast(".none".count)) }
             return nil
         }
@@ -182,11 +232,23 @@ public final class PolicyGuard {
     }
 
     /// Whether two property list dictionaries hold the same values. Where `NSDictionary.isEqual` can't compare
-    /// Swift values (Linux), they are compared as sorted JSON, which tells a boolean from a number.
+    /// Swift values (Linux), they are compared as sorted JSON, which tells a boolean from a number; dates and data,
+    /// which JSON doesn't hold, are compared as tagged values first.
     static func sameValues(_ a: [String: Any], _ b: [String: Any]) -> Bool {
-        guard let x = try? JSONSerialization.data(withJSONObject: a, options: .sortedKeys),
-              let y = try? JSONSerialization.data(withJSONObject: b, options: .sortedKeys) else { return false }
+        guard let x = try? JSONSerialization.data(withJSONObject: jsonSafe(a), options: .sortedKeys),
+              let y = try? JSONSerialization.data(withJSONObject: jsonSafe(b), options: .sortedKeys) else { return false }
         return x == y
+    }
+
+    /// `value` with every date and data replaced by a one-key dictionary no property list key can clash with.
+    private static func jsonSafe(_ value: Any) -> Any {
+        switch value {
+        case let d as [String: Any]: d.mapValues(jsonSafe)
+        case let a as [Any]: a.map(jsonSafe)
+        case let date as Date: ["\u{0}date": date.timeIntervalSinceReferenceDate]
+        case let data as Data: ["\u{0}data": data.base64EncodedString()]
+        default: value
+        }
     }
 
     /// A property list file's top-level dictionary, or `nil` when it isn't one.

@@ -104,6 +104,11 @@ public enum BrowserPolicies {
     /// `ForceYouTubeRestrict` is set to 0, not left out: the merge keeps keys, so a 1 written earlier
     /// would otherwise stay (Restricted Mode hides comments and posts).
     public static func chromium(_ domain: String) -> DomainPolicy {
+        DomainPolicy(domain: domain, settings: chromiumSettings(brave: domain == braveDomain))
+    }
+
+    /// A Chromium browser's settings; `brave`: with Brave's VPN and Tor windows off.
+    static func chromiumSettings(brave: Bool) -> [PolicySetting] {
         var settings = [
             PolicySetting(["DnsOverHttpsMode"], .string("off")),
             PolicySetting(["BuiltInDnsClientEnabled"], .bool(false)),
@@ -112,10 +117,10 @@ public enum BrowserPolicies {
             PolicySetting(["ExtensionSettings", "*", "blocked_permissions"], .array([.string("proxy"), .string("vpnProvider")])),
             PolicySetting(["ProxySettings"], .dict(["ProxyMode": .string("direct")])),
         ]
-        if domain == braveDomain {
+        if brave {
             settings += [PolicySetting(["BraveVPNDisabled"], .bool(true)), PolicySetting(["TorDisabled"], .bool(true))]
         }
-        return DomainPolicy(domain: domain, settings: settings)
+        return settings
     }
 
     /// What a pass does with the policies.
