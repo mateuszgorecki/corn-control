@@ -41,6 +41,19 @@ public struct AccessibleStates: Hashable, Sendable {
 
     public static let showing = 25
     public static let defunct = 6
+
+    /// `values` (states or roles) as a bit set of `words` 32-bit words, as a `Collection` match rule takes it.
+    public static func bits(_ values: [some BinaryInteger], words: Int = 2) -> [Int32] {
+        var w = [UInt32](repeating: 0, count: words)
+        for v in values.map(Int.init) where v / 32 < words { w[v / 32] |= 1 << UInt32(v % 32) }
+        return w.map { Int32(bitPattern: $0) }
+    }
+}
+
+/// How a `Collection` match rule compares a set (`AtspiCollectionMatchType`).
+public enum CollectionMatch {
+    public static let all: Int32 = 1
+    public static let any: Int32 = 2
 }
 
 /// The AT-SPI reads the tab reader makes of one browser. Each call throws `DBusFailure` when the browser doesn't
@@ -54,6 +67,15 @@ public protocol AccessibleTree {
     /// The attributes of the `Document` interface (`DocURL`, `URI`, `MimeType`, …), which the browser sets from
     /// the loaded document, never from its content.
     func documentAttributes(_ node: AccessibleRef) throws -> [String: String]
+    func parent(_ node: AccessibleRef) throws -> AccessibleRef?
+    /// The web documents below `frame` (only those showing, if `showing`; at most `limit`, 0 = all) in one request
+    /// (`Collection.GetMatches`), iframes' included; `nil` when the browser doesn't offer that search.
+    func documents(in frame: AccessibleRef, showing: Bool, limit: Int32) throws -> [AccessibleRef]?
+}
+
+public extension AccessibleTree {
+    func parent(_ node: AccessibleRef) throws -> AccessibleRef? { nil }
+    func documents(in frame: AccessibleRef, showing: Bool, limit: Int32) throws -> [AccessibleRef]? { nil }
 }
 
 /// A page a browser window shows (the active tab's top-level document).
@@ -124,6 +146,49 @@ public enum TabReader {
 
     /// One window: a breadth-first walk from the frame that stops at documents.
     public static func window(_ frame: AccessibleRef, engine: LinuxBrowserEngine?, in tree: AccessibleTree) throws -> WindowReading {
+        if let showing = try tree.documents(in: frame, showing: true, limit: 0) {
+            var pages: [PageReading] = []
+            var complete = true
+            for document in showing {
+                switch try placement(of: document, in: frame, tree: tree) {
+                case .topLevel?: break
+                case .nested?: continue
+                case nil:
+                    complete = false
+                    continue
+                }
+                if try tree.states(document).contains(AccessibleStates.defunct) { continue }
+                pages.append(PageReading(document: document, url: address(try tree.documentAttributes(document), engine: engine)))
+            }
+            // Background tabs only matter when nothing shows (a window that shows no page at all is unreadable).
+            let hidden = pages.isEmpty ? (try tree.documents(in: frame, showing: false, limit: 1)?.count ?? 0) : 0
+            return WindowReading(frame: frame, title: try tree.name(frame), pages: pages, hiddenPages: hidden, complete: complete)
+        }
+        return try search(frame, engine: engine, in: tree)
+    }
+
+    enum Placement { case topLevel, nested }
+
+    /// Whether `document` is a tab's own document in `frame` (no web document between them) or one inside another
+    /// (an iframe: the address of the page around it decides); `nil` when the way up doesn't reach the frame
+    /// within `depthLimit` steps.
+    static func placement(of document: AccessibleRef, in frame: AccessibleRef, tree: AccessibleTree) throws -> Placement? {
+        var node = document
+        for _ in 0 ..< depthLimit {
+            guard let up = try tree.parent(node) else { return nil }
+            if up == frame { return .topLevel }
+            if try tree.role(up) == AccessibleRole.documentWeb { return .nested }
+            node = up
+        }
+        return nil
+    }
+
+    /// How far up from a document the reader looks for its window.
+    public static let depthLimit = 64
+
+    /// Reads a window by walking its tree breadth-first, for a browser without `Collection`: the first web
+    /// document on each branch is a tab's (what is inside it, iframes included, is never visited).
+    static func search(_ frame: AccessibleRef, engine: LinuxBrowserEngine?, in tree: AccessibleTree) throws -> WindowReading {
         var queue = try tree.children(frame)[...]
         var seen: Set<AccessibleRef> = [frame]
         var pages: [PageReading] = []

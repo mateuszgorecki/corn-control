@@ -23,6 +23,8 @@ public struct BrowserScan: Sendable {
     public var closeBrowser: String?
     /// How long the read took (without the actions).
     public var readTime: TimeInterval = 0
+    /// A blocked page waits for its window (`PageAction.notYet`): read again soon.
+    public var again = false
 
     public init(outcome: TierTracker.Outcome?, detail: String? = nil) {
         self.outcome = outcome
@@ -38,6 +40,8 @@ public final class BrowserSession: @unchecked Sendable {
     /// Touched on `queue` only.
     private var bus: DBusConnection?
     private var app: String?
+    /// Reads in a row that found a window's blocked page but couldn't act yet (`PageAction.notYet`), by window.
+    private var waiting: [AccessibleRef: Int] = [:]
 
     /// The longest a whole read may take, and a single request within it.
     public static let readLimit: TimeInterval = 2
@@ -92,7 +96,7 @@ public final class BrowserSession: @unchecked Sendable {
             let windows = try TabReader.windows(app: .root(of: app), engine: process.engine, in: tree)
             result.windows = windows
             result.readTime = Date().timeIntervalSince(started)
-            if let why = try unreadable(windows, compositor: compositor) {
+            if let why = try unreadable(windows, compositor: compositor, tree: tree) {
                 result.outcome = .unreadable
                 result.detail = why
             }
@@ -100,14 +104,25 @@ public final class BrowserSession: @unchecked Sendable {
                 tree.begin(limit: Self.readLimit)
                 return try TabReader.reread(frame, engine: self.process.engine, in: tree)
             }, blocked: { policy.blockingBlock(for: $0) != nil })
+            let waited = waiting
+            waiting = [:]
             for window in windows {
                 guard let page = window.pages.first(where: { $0.url.map { policy.blockingBlock(for: $0) != nil } ?? false }),
                       let url = page.url, let block = policy.blockingBlock(for: url) else { continue }
-                let action = try guardian.act(window: window, pid: process.pid, frames: windows.count)
+                var action = try guardian.act(window: window, pid: process.pid)
+                if case let .notYet(why) = action {
+                    let count = (waited[window.frame] ?? 0) + 1
+                    if count < PageGuard.patience {
+                        waiting[window.frame] = count
+                        result.again = true
+                        continue
+                    }
+                    action = .closeBrowser("\(why), \(count) reads in a row")
+                }
                 result.notes.append(PageNote(url: NormalizedURL.logged(url), rule: block.loggedRule(matching: url), block: block.name,
                                              action: action, took: Date().timeIntervalSince(started)))
                 switch action {
-                case .moved:
+                case .moved, .notYet:
                     continue
                 case let .closedTab(address):
                     if let stop = StopEvent.site(url, block: block.id, at: now(), tab: "\(process.pid)/\(address)", browser: process.executable) {
@@ -143,13 +158,16 @@ public final class BrowserSession: @unchecked Sendable {
     /// Why the windows read don't show what the browser shows, `nil` when they do: a window whose page address
     /// can't be read or that wasn't searched to the end, windows without any document at all, or no window while
     /// the compositor lists one of this process.
-    func unreadable(_ windows: [WindowReading], compositor: Compositor?) throws -> String? {
+    func unreadable(_ windows: [WindowReading], compositor: Compositor?, tree: AccessibleTree? = nil) throws -> String? {
         if windows.isEmpty {
             let listed = (try? compositor?.windows().contains { $0.pid == process.pid }) ?? nil
             return listed == false ? nil : "no window on the accessibility bus"
         }
         if let w = windows.first(where: { !$0.readable }) {
-            return w.complete ? "a page without a readable address" : "a window too large to search"
+            guard w.complete else { return "a window too large to search" }
+            // Which attributes the document has instead (names only: never what they hold).
+            let keys = w.pages.first { $0.url == nil }.flatMap { try? tree?.documentAttributes($0.document).keys.sorted() }
+            return "a page without a readable address" + (keys.map { " (its document has \($0.isEmpty ? "no attributes" : $0.joined(separator: ", ")))" } ?? "")
         }
         if windows.allSatisfy({ $0.pages.isEmpty && $0.hiddenPages == 0 }) { return "no page in any window" }
         return nil

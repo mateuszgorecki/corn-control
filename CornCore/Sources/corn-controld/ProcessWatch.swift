@@ -4,11 +4,44 @@ import Foundation
 import Glibc
 #endif
 
-/// The browser part of the backstop: on macOS the daemon closes browsers while the agent is silent and a blocking
-/// block needs to see URLs. Linux has no agent yet (stage 3), so it would close every browser all the time; it is
-/// off here, and this is the one switch that turns it on.
-enum LinuxBrowserBackstop {
-    static let enabled = false
+/// The browser part of the backstop on Linux: while the agent is silent and a block needs to see paths or
+/// exceptions (`BrowserBackstop`), the daemon closes browsers. A browser here is the main process of an executable
+/// with a browser engine beside it (`LinuxBrowsers`), or one the agent last reported, unless the user listed it as not
+/// a browser; it is named by its executable's path, the code identity the core's backstop matches. Helper processes
+/// (content processes, renderers) are left alone: they end with the browser.
+struct LinuxBrowserBackstop {
+    private var engines: [String: LinuxBrowserEngine?] = [:]
+    var exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    var arguments: (Int32) -> [String] = { pid in
+        guard let data = FileManager.default.contents(atPath: "/proc/\(pid)/cmdline") else { return [] }
+        return data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    /// `browsers` with the browsers among `processes` added to the reported ones, and the code identity of each
+    /// browser's main process.
+    mutating func prepare(_ browsers: BrowserBackstop, processes: [ProcessEntry], notBrowsers: [String])
+        -> (BrowserBackstop, [Int32: CodeIdentity]) {
+        var browsers = browsers
+        var mains: [Int32: CodeIdentity] = [:]
+        for p in processes where !p.isUnlinked {
+            let engine = engine(p.path)
+            let reported = browsers.reportedIDs.contains(p.path)
+            guard reported || LinuxBrowsers.isBrowser(executable: p.path, engine: engine, desktop: [:], notBrowsers: notBrowsers)
+            else { continue }
+            let args = arguments(p.pid)
+            guard !args.isEmpty, !LinuxBrowsers.isHelper(arguments: args) else { continue }
+            browsers.reportedIDs.insert(p.path)
+            mains[p.pid] = CodeIdentity(identifier: p.path)
+        }
+        return (browsers, mains)
+    }
+
+    private mutating func engine(_ path: String) -> LinuxBrowserEngine? {
+        if let known = engines[path] { return known }
+        let found = LinuxBrowsers.engine(executable: path, exists: exists)
+        engines[path] = found
+        return found
+    }
 }
 
 /// The Linux process backstop (the counterpart of `Daemon/Sources/ProcessWatch.swift`): every `interval` seconds,
@@ -23,6 +56,7 @@ final class ProcessWatch: @unchecked Sendable {
     private var backstop: ProcessBackstop
     private let session: SessionGuardCache
     private let proc = ProcFS()
+    private var linuxBrowsers = LinuxBrowserBackstop()
     private var timer: DispatchSourceTimer?
 
     init(queue: DispatchQueue, backstop: ProcessBackstop, session: SessionGuardCache, interval: TimeInterval = 2,
@@ -50,21 +84,27 @@ final class ProcessWatch: @unchecked Sendable {
         let (configured, offered) = inputs()
         // Rules that close nothing here (a macOS app, a folder the whole system shares) are not enforced at all.
         let policy = LinuxAppRules.enforced(configured)
-        let browsers = LinuxBrowserBackstop.enabled ? offered : nil
         session.reset()
-        let processes = ProcessBackstop.needsProcesses(policy: policy, browsers: browsers) ? proc.all() : []
+        let processes = ProcessBackstop.needsProcesses(policy: policy, browsers: offered) ? proc.all() : []
+        var browsers = offered
+        var mains: [Int32: CodeIdentity] = [:]
+        if let offered { (browsers, mains) = linuxBrowsers.prepare(offered, processes: processes, notBrowsers: configured.configuration.notBrowsers) }
+        // The pid of a browser's main process names it only while the same executable runs there.
+        let code: (ProcessEntry) -> CodeIdentity? = { p in mains[p.pid].flatMap { $0.identifier == p.path ? $0 : nil } }
         let noBundleID: (String) -> String? = { _ in nil }
-        let actions = backstop.step(processes: processes, policy: policy, browsers: browsers, bundleID: noBundleID, at: now())
+        let actions = backstop.step(processes: processes, policy: policy, browsers: browsers, bundleID: noBundleID,
+                                    codeIdentity: code, at: now())
         for action in actions {
             let p = action.process
             // A handle on the process before it is read again: if the read shows the same process, the signal
             // reaches that process even if it exits and its pid is reused right after.
             let handle = ProcessHandle(pid: p.pid)
-            guard backstop.confirm(action, current: proc.entry(p.pid), policy: policy, browsers: browsers, bundleID: noBundleID)
+            guard backstop.confirm(action, current: proc.entry(p.pid), policy: policy, browsers: browsers, bundleID: noBundleID,
+                                   codeIdentity: code)
             else { continue }
             switch action {
             case let .terminate(p, block):
-                let stop = backstop.stop(for: p, policy: policy, browsers: browsers, bundleID: noBundleID, at: now())
+                let stop = backstop.stop(for: p, policy: policy, browsers: browsers, bundleID: noBundleID, codeIdentity: code, at: now())
                 send(SIGTERM, handle, "closing \(Self.name(p.path)) (pid \(p.pid), \(p.path)): blocked by \(block)")
                 if let stop { stopped(stop) }
             case let .kill(p, block):

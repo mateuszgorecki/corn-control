@@ -213,6 +213,8 @@ import Testing
         #expect(SessionSockets.isSessionSocket("/run/user/1000/wayland-0"))
         #expect(SessionSockets.isSessionSocket("/run/user/1000/wayland-1"))
         #expect(!SessionSockets.isSessionSocket("/run/user/1000/wayland-0.lock"))
+        // A Gecko browser's own Wayland proxy doesn't make the browser part of the session.
+        #expect(!SessionSockets.isSessionSocket("/run/user/1000/wayland-proxy-28110"))
         #expect(SessionSockets.isSessionSocket("/run/user/1000/bus"))
         #expect(SessionSockets.isSessionSocket("/tmp/.X11-unix/X0"))
         #expect(SessionSockets.isSessionSocket("@/tmp/.X11-unix/X1"))

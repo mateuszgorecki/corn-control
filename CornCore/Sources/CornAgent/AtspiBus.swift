@@ -75,6 +75,32 @@ public final class AtspiTree: AccessibleTree, @unchecked Sendable {
         try call(node, "org.freedesktop.DBus.Properties", "Get", [.string("org.a11y.atspi.Accessible"), .string("Name")]).first?.string ?? ""
     }
 
+    public func parent(_ node: AccessibleRef) throws -> AccessibleRef? {
+        let value = try call(node, "org.freedesktop.DBus.Properties", "Get", [.string("org.a11y.atspi.Accessible"), .string("Parent")]).first
+        guard let pair = value?.items, pair.count == 2, let bus = pair[0].string, let path = pair[1].string,
+              path != "/org/a11y/atspi/null" else { return nil }
+        return AccessibleRef(bus: bus.isEmpty ? node.bus : bus, path: path)
+    }
+
+    public func documents(in frame: AccessibleRef, showing: Bool, limit: Int32) throws -> [AccessibleRef]? {
+        let rule = DBusArgument.matchRule(states: AccessibleStates.bits(showing ? [AccessibleStates.showing] : []),
+                                          stateMatch: CollectionMatch.all,
+                                          roles: AccessibleStates.bits([AccessibleRole.documentWeb], words: 4),
+                                          roleMatch: CollectionMatch.any)
+        let list: [DBusValue]
+        do {
+            // Canonical order (1), every object below the frame searched.
+            list = try call(frame, "org.a11y.atspi.Collection", "GetMatches", [rule, .uint32(1), .int32(limit), .bool(true)]).first?.items ?? []
+        } catch let DBusFailure.rejected(why) where why.contains("UnknownMethod") || why.contains("UnknownInterface") || why.contains("NotSupported") {
+            return nil
+        }
+        return list.compactMap { item in
+            guard let pair = item.items, pair.count == 2, let bus = pair[0].string, let path = pair[1].string,
+                  path != "/org/a11y/atspi/null" else { return nil }
+            return AccessibleRef(bus: bus.isEmpty ? frame.bus : bus, path: path)
+        }
+    }
+
     public func documentAttributes(_ node: AccessibleRef) throws -> [String: String] {
         try call(node, "org.a11y.atspi.Document", "GetAttributes").first?.stringDictionary ?? [:]
     }

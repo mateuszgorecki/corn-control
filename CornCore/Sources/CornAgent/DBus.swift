@@ -79,6 +79,10 @@ public enum DBusArgument: Sendable {
     /// A string in a variant (`Properties.Set`).
     case variantString(String)
     case variantBool(Bool)
+    case uint32(UInt32)
+    /// An AT-SPI `Collection` match rule, `(aiia{ss}iaiiasib)`: states and roles as bit sets (words of 32 bits)
+    /// with their match types; no attributes or interfaces asked for; not inverted.
+    case matchRule(states: [Int32], stateMatch: Int32, roles: [Int32], roleMatch: Int32)
 }
 
 /// Why a D-Bus call gave no answer.
@@ -165,7 +169,7 @@ public final class DBusConnection: @unchecked Sendable {
                  "org.freedesktop.DBus.Error.Disconnected", "org.freedesktop.DBus.Error.NoServer":
                 throw DBusFailure.gone(text)
             default:
-                throw connected ? DBusFailure.rejected(text) : DBusFailure.gone(text)
+                throw connected ? DBusFailure.rejected(name.isEmpty ? text : "\(name): \(text)") : DBusFailure.gone(text)
             }
         }
         defer { dbus_message_unref(reply) }
@@ -205,7 +209,32 @@ public final class DBusConnection: @unchecked Sendable {
             _ = dbus_message_iter_open_container(&iter, type("v"), "b", &sub)
             append(.bool(b), to: &sub)
             _ = dbus_message_iter_close_container(&iter, &sub)
+        case let .uint32(n):
+            var v = n
+            _ = dbus_message_iter_append_basic(&iter, type("u"), &v)
+        case let .matchRule(states, stateMatch, roles, roleMatch):
+            var rule = DBusMessageIter()
+            _ = dbus_message_iter_open_container(&iter, type("r"), nil, &rule)
+            appendArray("i", states.map { .int32($0) }, to: &rule)
+            append(.int32(stateMatch), to: &rule)
+            // No attributes and no interfaces, matched with ALL (1): every object has all of none. INVALID (0)
+            // would match nothing.
+            appendArray("{ss}", [], to: &rule)
+            append(.int32(1), to: &rule)
+            appendArray("i", roles.map { .int32($0) }, to: &rule)
+            append(.int32(roleMatch), to: &rule)
+            appendArray("s", [], to: &rule)
+            append(.int32(1), to: &rule)
+            append(.bool(false), to: &rule)
+            _ = dbus_message_iter_close_container(&iter, &rule)
         }
+    }
+
+    private static func appendArray(_ signature: String, _ items: [DBusArgument], to iter: inout DBusMessageIter) {
+        var array = DBusMessageIter()
+        _ = dbus_message_iter_open_container(&iter, type("a"), signature, &array)
+        for item in items { append(item, to: &array) }
+        _ = dbus_message_iter_close_container(&iter, &array)
     }
 
     private static func read(_ iter: inout DBusMessageIter) -> DBusValue {

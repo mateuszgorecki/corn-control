@@ -74,6 +74,25 @@ final class LinuxAgent {
         }
     }
 
+    /// The settings browsers need to show their pages over AT-SPI (`AccessibilitySettings`); the Chromium switch
+    /// can't be given this way (see `Linux/README.md`).
+    static let accessibilityEnvironment: KeyValuePairs = ["GNOME_ACCESSIBILITY": "1", "ACCESSIBILITY_ENABLED": "1"]
+    private var environmentGiven: String?
+
+    /// Gives a Hyprland instance the accessibility settings once (again after it restarted), for the browsers it
+    /// starts from then on. `environment.d` gives them to the programs the user's systemd starts.
+    private func giveEnvironment() {
+        guard let compositor, let folder = compositor.folder(), folder != environmentGiven else { return }
+        do {
+            try compositor.setEnvironment(Self.accessibilityEnvironment)
+            environmentGiven = folder
+            say("\(compositor.name) starts programs with GNOME_ACCESSIBILITY=1 and ACCESSIBILITY_ENABLED=1 from now on")
+        } catch {
+            environmentGiven = folder
+            say("can't give \(compositor.name) the accessibility settings: \(error)")
+        }
+    }
+
     private func refreshActive() {
         active = try? compositor?.activeWindow()
     }
@@ -84,6 +103,7 @@ final class LinuxAgent {
             feed.flush(final: true) { _ in exit(0) }
             return
         }
+        giveEnvironment()
         let now = feed.now()
         guard let policy = feed.policy(at: now) else { return }
         refreshActive()
@@ -140,7 +160,7 @@ final class LinuxAgent {
         recordFront(&b, result)
         for note in result.notes {
             switch note.action {
-            case .moved: continue
+            case .moved, .notYet: continue
             case let .closedTab(window):
                 say("closed a tab of \(b.process.name) (pid \(pid), window \(window)): \(note.url) by rule \(note.rule) of \"\(note.block)\", "
                     + "\(Self.ms(note.took)) after the read began (read \(Self.ms(result.readTime)))")
@@ -151,6 +171,14 @@ final class LinuxAgent {
         for stop in result.stops { feed.noteStop(stop) }
         browsers[pid] = b
         if result.closeBrowser != nil { terminator.close(pid: pid) }
+        if result.again {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                MainActor.assumeIsolated {
+                    guard let policy = self.feed.policy(at: self.feed.now()) else { return }
+                    self.scanAll(policy)
+                }
+            }
+        }
         markEnforcedOnce()
     }
 
@@ -219,8 +247,12 @@ final class LinuxAgent {
 
     private func report() {
         feed.setSeen(browsers.values.sorted { $0.process.pid < $1.process.pid }.map { b in
-            AgentBrowser(name: b.process.name, pid: b.process.pid, reading: Self.reading(b.tracker.state),
-                         unreadable: b.tracker.state.isUnavailable)
+            // A browser not read yet (no block with web rules) that lacks the settings says so already.
+            if case .pending = b.tracker.state, let missing = b.process.missingSettings {
+                return AgentBrowser(name: b.process.name, pid: b.process.pid, reading: "unreadable: \(missing)", unreadable: true)
+            }
+            return AgentBrowser(name: b.process.name, pid: b.process.pid, reading: Self.reading(b.tracker.state),
+                                unreadable: b.tracker.state.isUnavailable)
         })
     }
 

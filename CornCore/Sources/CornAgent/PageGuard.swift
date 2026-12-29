@@ -9,6 +9,9 @@ public enum PageAction: Hashable, Sendable {
     case closedTab(window: String)
     /// The page couldn't be made to go without closing the browser (why).
     case closeBrowser(String)
+    /// Nothing was sent yet: the compositor doesn't show the window with the page's title yet (the browser is
+    /// still switching to that tab), so a key now might reach the tab before it. The next read tries again.
+    case notYet(String)
 }
 
 /// Makes a blocked page go away, in order, each step read back: (1) the block page in the tab is not offered on
@@ -41,19 +44,24 @@ public struct PageGuard {
         return w.pages.allSatisfy { $0.url != nil } ? false : nil
     }
 
-    /// Acts on the blocked page shown in `window` of process `pid`, whose AT-SPI tree lists `frames` windows.
-    public func act(window: WindowReading, pid: Int32, frames: Int) throws -> PageAction {
+    /// How many reads in a row a window may stay `notYet` before the browser is closed instead.
+    public static let patience = 3
+
+    /// Acts on the blocked page shown in `window` of process `pid`.
+    public func act(window: WindowReading, pid: Int32) throws -> PageAction {
         guard let compositor else { return .closeBrowser("no compositor to send Ctrl+W to its window") }
         let target: CompositorWindow
         do {
+            // The compositor's window is the one whose title is the AT-SPI window's name (both are the title the
+            // browser sets). Until it shows that title, the browser hasn't switched the window to that tab yet.
             let mine = try compositor.windows().filter { $0.pid == pid }
             let titled = mine.filter { $0.title == window.title }
             if titled.count == 1 {
                 target = titled[0]
-            } else if titled.isEmpty, mine.count == 1, frames == 1 {
-                target = mine[0]
+            } else if titled.isEmpty {
+                return .notYet("none of its \(mine.count) \(compositor.name) windows has the title of the window that shows it yet")
             } else {
-                return .closeBrowser("\(titled.count) of its \(mine.count) \(compositor.name) windows match the window that shows it")
+                return .closeBrowser("\(titled.count) of its \(compositor.name) windows have the title of the window that shows it")
             }
         } catch {
             return .closeBrowser("\(compositor.name) didn't list the windows: \(error)")

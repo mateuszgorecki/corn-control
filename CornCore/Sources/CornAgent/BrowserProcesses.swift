@@ -19,18 +19,21 @@ public struct BrowserProcess: Hashable, Sendable {
     public var name: String { (executable as NSString).lastPathComponent }
 }
 
-/// What a browser needs at its start to show its pages over AT-SPI (measured with Zen and a Chromium browser).
+/// What a browser needs at its start to show its pages over AT-SPI (measured with Zen and Chromium): Gecko
+/// `GNOME_ACCESSIBILITY=1` (or the accessibility bus's `IsEnabled`); Chromium `ACCESSIBILITY_ENABLED=1` (or
+/// `IsEnabled`) to come onto the bus at all, and `--force-renderer-accessibility` to show its pages there.
 public enum AccessibilitySettings {
-    /// The settings `environment` and `arguments` lack for `engine`, `nil` when it has them.
-    public static func missing(engine: LinuxBrowserEngine?, environment: [String: String], arguments: [String]) -> String? {
+    /// The settings `environment` and `arguments` lack for `engine`, `nil` when it has them (or `environment` is
+    /// `nil`: not readable). Chromium rewrites its environment and command line in place (its process titles), so
+    /// for it only the switch is looked for, in any word of the command line.
+    public static func missing(engine: LinuxBrowserEngine?, environment: [String: String]?, arguments: [String]) -> String? {
         switch engine {
         case .gecko:
+            guard let environment else { return nil }
             return environment["GNOME_ACCESSIBILITY"] == "1" ? nil : "started without GNOME_ACCESSIBILITY=1"
         case .chromium:
-            var lacks: [String] = []
-            if environment["ACCESSIBILITY_ENABLED"] != "1" { lacks.append("ACCESSIBILITY_ENABLED=1") }
-            if !arguments.contains("--force-renderer-accessibility") { lacks.append("--force-renderer-accessibility") }
-            return lacks.isEmpty ? nil : "started without \(lacks.joined(separator: " and "))"
+            let words = arguments.flatMap { $0.split(separator: " ") }
+            return words.contains("--force-renderer-accessibility") ? nil : "started without --force-renderer-accessibility"
         case nil:
             return nil
         }
@@ -88,10 +91,8 @@ public final class BrowserScanner {
             guard engine != nil || desktop[executable] != nil else { continue }
             guard LinuxBrowsers.isBrowser(executable: executable, engine: engine, desktop: desktop, notBrowsers: notBrowsers) else { continue }
             guard let started = ProcessStart.ticks(pid) else { continue }
-            let environ = try? Data(contentsOf: URL(fileURLWithPath: "/proc/\(pid)/environ"))
-            let missing = environ.flatMap {
-                AccessibilitySettings.missing(engine: engine, environment: AccessibilitySettings.environment($0), arguments: arguments)
-            }
+            let environ = (try? Data(contentsOf: URL(fileURLWithPath: "/proc/\(pid)/environ"))).map(AccessibilitySettings.environment)
+            let missing = AccessibilitySettings.missing(engine: engine, environment: environ, arguments: arguments)
             out.append(BrowserProcess(pid: pid, started: started, executable: executable, engine: engine, missingSettings: missing))
         }
         return out

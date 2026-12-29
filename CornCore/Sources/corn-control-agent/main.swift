@@ -45,9 +45,6 @@ while let a = arguments.first {
         socket = DaemonSocket.dev(directory: URL(fileURLWithPath: dir, isDirectory: true))
     case "--dump":
         dump = true
-    case "--dump-process":
-        Dump.process(Int32(arguments.first ?? "") ?? 0)
-        exit(0)
     default:
         fail("unknown argument \(a); usage: corn-control-agent [--dev DIR] [--dump]")
     }

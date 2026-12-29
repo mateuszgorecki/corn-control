@@ -66,6 +66,14 @@ public enum Hyprland {
                 "dispatch sendshortcut \(mods),\(key),address:\(address)"]
     }
 
+    /// The requests that set `key` to `value` in Hyprland's environment: Lua's `hl.env`, then the classic keyword.
+    /// Only names and values of plain characters are put into them.
+    public static func environmentRequests(_ key: String, _ value: String) -> [String] {
+        guard !key.isEmpty, key.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }),
+              value.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "_-.:/=".contains($0)) }) else { return [] }
+        return ["eval hl.env(\"\(key)\", \"\(value)\")", "keyword env \(key),\(value)"]
+    }
+
     /// Hyprland's events name a window without `0x`, its JSON with it.
     public static func address(_ s: String) -> String { s.hasPrefix("0x") ? s : "0x" + s }
 
@@ -139,6 +147,20 @@ public final class HyprlandSockets: Compositor, @unchecked Sendable {
             replies.append(reply)
         }
         throw HyprlandError("sendshortcut: \(replies.joined(separator: " / "))")
+    }
+
+    /// Sets environment variables in Hyprland itself, so the programs it starts from now on (a browser from a
+    /// keybinding or a launcher) get them: Lua's `hl.env`, else the classic `env` keyword.
+    public func setEnvironment(_ variables: KeyValuePairs<String, String>) throws {
+        for (key, value) in variables {
+            var replies: [String] = []
+            for r in Hyprland.environmentRequests(key, value) {
+                let reply = String(decoding: try request(r), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                if reply == "ok" { break }
+                replies.append(reply)
+            }
+            if replies.count == 2 { throw HyprlandError("env \(key): \(replies.joined(separator: " / "))") }
+        }
     }
 
     /// Sends one request on `.socket.sock` and reads the reply to the end.

@@ -29,8 +29,10 @@ public enum LinuxBrowsers {
     /// Chromium's renderers and zygotes), not to the browser process that owns its windows. Gecko's content
     /// processes rewrite their command line into one string, so the words of every argument count.
     public static func isHelper(arguments: [String]) -> Bool {
-        let words = arguments.flatMap { $0.split(separator: " ") }.dropFirst()
-        return words.contains { $0 == "-contentproc" || $0.hasPrefix("--type=") }
+        let words = arguments.flatMap { $0.split(separator: " ") }
+        // Chromium's crash reporter is a program of its own next to the browser, and outlives it.
+        if let program = words.first, program.hasSuffix("crashpad_handler") { return true }
+        return words.dropFirst().contains { $0 == "-contentproc" || $0.hasPrefix("--type=") }
     }
 
     /// Whether the user listed the browser as not a browser (`Configuration.notBrowsers`): by its executable's
