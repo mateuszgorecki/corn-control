@@ -6,12 +6,12 @@ rules are the macOS daemon's (`CornCore`); the Linux parts live in `CornCore/Sou
 `CornCore/Sources/CornSocket`, which the package declares on Linux only.
 
 It also runs the DNS filters with the macOS presets, through the distribution's `dnscrypt-proxy`, and keeps the
-browsers' policies while DNS protection is on (see below). The agent (browsers, allowances, notifications) and a
+browsers' policies while DNS protection is on (see below). The agent `corn-control-agent` reads the browsers' tabs in
+a Hyprland session and makes blocked pages go away (see "The agent"). Allowances, idle time, notifications and a
 package come later. Until then:
 
 - migration from the macOS script answers that it is not available on Linux;
-- there is no agent, so the daemon always sees it as silent: a block with an allowance blocks as if the allowance
-  were used up, and the browser part of the backstop is off (`LinuxBrowserBackstop`).
+- the agent meters nothing, so a block with an allowance blocks as if the allowance were used up.
 
 ## Build and install
 
@@ -44,10 +44,121 @@ Configurations exported on macOS import here (`cornctl import --from FILE`).
 ## Who may connect
 
 The kernel's credentials of each client (`SO_PEERCRED`): root and the owner are served, anyone else is refused.
-Requests only the agent sends (usage reports) are refused until there is a Linux agent; then they are taken only
-from its root-owned installed executable. Unlike the macOS code-signature check, any program the owner runs can
+Requests only the agent sends (usage reports) are taken only from the installed agent (see "The agent"). Unlike the macOS code-signature check, any program the owner runs can
 send what `cornctl` sends; the lock rules apply to all of it. One user's clients hold at most 16 connections at
 once, and the last 8 of the 64 are kept for root, so idle clients never lock root out.
+
+## The agent
+
+`corn-control-agent` runs as a systemd user unit in the owner's graphical session. It reads the address of the page
+every browser window shows, from outside the browser, over the accessibility bus (AT-SPI), and makes a page an active
+block catches go away, also one caught only by its path or by "everything except". It gets the configuration from the
+daemon (`PolicyFeed`) and reports to it regularly; those reports are the agent's heartbeat and say which
+browsers it sees.
+
+### Install
+
+```sh
+cd CornCore && swift build -c release --product corn-control-agent
+sudo install -o root -g root -m 755 .build/release/corn-control-agent /usr/local/bin/   # next to corn-controld
+sudo install -m 644 ../Linux/corn-control-agent.service /etc/systemd/user/
+sudo install -m 644 ../Linux/60-corn-control.conf /etc/environment.d/
+systemctl --user daemon-reload && systemctl --user enable --now corn-control-agent
+cornctl status
+```
+
+`60-corn-control.conf` gives the session `GNOME_ACCESSIBILITY=1` (Gecko browsers show their pages over AT-SPI only
+with it) and `ACCESSIBILITY_ENABLED=1` (Chromium comes onto the accessibility bus only with it) from the next login.
+For the session already running, the agent sets both in Hyprland itself (`hl.env`, or the `env` keyword of a classic
+configuration), so a browser Hyprland starts from then on has them; a browser started earlier is read only after a
+restart. Chromium shows its pages only with `--force-renderer-accessibility` on its command line; on Arch its launcher
+reads that from `~/.config/chromium-flags.conf` (one switch per line). The agent never changes a browser's files or a
+package's: a browser started without what it needs counts as unreadable (below), and `cornctl status` and the log say
+what it lacks.
+
+The unit restarts the agent a second after it ends (`Restart=always`). It runs with `CAP_WAKE_ALARM` as an ambient
+capability: the processes of a systemd session carry it, and the kernel hides a process's executable and environment
+from a process that lacks a capability it has.
+
+### Reading
+
+- **Browsers.** A process of the owner is a browser when its executable has a browser engine beside it (Gecko's
+  `libxul.so`; Chromium's resource packs without Electron's or CEF's files) or a `.desktop` file registers it for both
+  `http` and `https`; mail clients on Gecko and the user's not-a-browser list are left out. Helper processes (content
+  processes, renderers, the crash reporter) are not browsers. The daemon's backstop uses the same test.
+- **Windows.** Each browser gets its own connection to the accessibility bus and its own queue, so a hung browser holds
+  up only its own reads. A read of a browser may take 2 s in all and 0.75 s per request; a browser that doesn't answer
+  in time counts as timed out, and after the tier tracker's limit as unreadable.
+- **Pages.** For every window the agent asks for its showing web documents in one request (`Collection.GetMatches`)
+  and keeps those with no web document between them and the window: the tabs' own documents. A document inside
+  another one (an iframe) is never taken for the tab. The address is the attribute the engine sets from the loaded
+  document, never from its content: Gecko's `DocURL`, Chromium's `URI`. A page's text, its fields and its links are
+  never read, so a field holding a blocked address in an allowed page changes nothing. A browser without `Collection`
+  is walked breadth first, stopping at each web document (1500 objects per window at most).
+- **When it reads.** On every focus or title change Hyprland reports (`.socket2.sock`), and every second. Hyprland is
+  asked over its sockets (`$XDG_RUNTIME_DIR/hypr/<instance>/`), never through `hyprctl`; after a restart under a new
+  instance it is found again. Every window of every browser is read, not only the focused one.
+- **Unreadable.** A browser whose window shows a page without a readable address, a window too large to search, or a
+  browser not on the accessibility bus is unreadable. It is closed only while a block needs to see paths or
+  exceptions; with no such block it stays open. `cornctl status` names each browser with why.
+
+### Acting
+
+In order, each step read back:
+
+1. The block page in the tab: not offered. No browser lets the agent set the address bar and then confirm over AT-SPI
+   that the tab loaded what it set without typing into the window, so this step is skipped.
+2. `Ctrl+W` to exactly the window that shows the page (Hyprland's `send_shortcut` with the window's address, which
+   doesn't move the focus), and only while that window still shows the blocked address when read again right before.
+   The window is the browser's compositor window with the title of the AT-SPI window; until the compositor shows that
+   title (the browser is still switching tabs), nothing is sent and the agent reads again 0.15 s later, closing the
+   browser after three such reads. Afterwards the window is read until the page is gone, for at most 1.5 s.
+3. Otherwise the browser is closed (`SIGTERM`, then `SIGKILL`).
+
+Nothing is typed into whatever has focus, and no window of another program is touched. The log names a page by host
+and path only, never its query string.
+
+### When the agent is silent
+
+Without a report from the agent for 60 s, while a block needs to see paths or exceptions, the daemon closes every
+browser it finds (the browser part of the backstop, `LinuxBrowserBackstop`), as on macOS. A browser's process counts
+whether or not it serves a Wayland socket of its own (Gecko's `wayland-proxy-PID`); only the compositor's `wayland-N`
+spares a process.
+
+### Who counts as the agent
+
+The daemon takes usage reports only from a process running the installed agent: the executable `corn-control-agent`
+next to `corn-controld`, a regular file owned by root that no one else may write. It reads the peer by pid from the
+kernel and checks that the process started before the connection was accepted (so a process that took over the pid
+later isn't taken for it), that no one traces it, and that every file it maps executable is root's, which shuts out
+`LD_PRELOAD`, `LD_AUDIT`, a library path into the home folder and a `memfd`. The agent makes itself undumpable, so
+the owner can't attach to it or write its memory. A dev daemon (`--dev`) takes reports from any client it serves.
+
+What this leaves open: a process that connects and then `exec`s the real agent; a pid that comes round to the agent
+between a client's `connect` and the daemon's `accept`; and the session the agent is started in, which it trusts (an
+accessibility bus or a Hyprland socket faked by the owner could show it other windows than the real ones).
+
+### Findings
+
+- AT-SPI needs the settings at the browser's start; neither Zen nor Chromium picks them up later.
+- Walking Zen's tree object by object took about 1.2 s per read and kept the idle agent at about 7% of a CPU;
+  `Collection.GetMatches` reads the same in 10–200 ms. Its match rule needs the attribute and interface match types
+  set to "all" with empty sets: "invalid" matches nothing.
+- Zen opens a link from another program in a window of its own, and a page's `window.open` in a background tab of the
+  same window.
+- Chromium ignores keys sent to a very small window (a tile of about 140×70 pixels): `Ctrl+W` then doesn't take and
+  the agent closes the browser.
+- Chromium rewrites its command line and environment (process titles), so only its accessibility switch is checked,
+  in any word of its command line.
+- Measured in the VM test (software rendering): from a blocked page showing to its tab gone, Zen 0.2–0.5 s and
+  Chromium under 0.1 s; the idle agent about 1.5% of a CPU.
+
+Limitations:
+
+- Hyprland is the only compositor the agent knows; in another session it reads tabs but closes the browser instead
+  of a tab.
+- A browser engine other than Gecko or Chromium is read only if a `.desktop` file names it as a browser and its
+  documents carry `DocURL` or `URI`.
 
 ## DNS filters and the firewall
 
@@ -179,7 +290,8 @@ session.
 - `swift test` in `CornCore` runs the unit tests (`CornLinuxTests` on Linux).
 - `Linux/live-test.sh` builds both executables and runs the daemon as root in a throwaway, unprivileged Docker
   container with an owner and a third user.
-- `Linux/verify-unit.sh` checks both units with `systemd-analyze verify` without installing them.
+- `Linux/verify-unit.sh` checks the units (the agent's as a user unit) with `systemd-analyze verify` without
+  installing them, and the environment file's lines.
 - `Linux/vm-test.sh ISO [OUT]` is the live test of DNS filters and the firewall on a real systemd system: it boots
   an Arch-based live ISO (CachyOS) in QEMU/KVM inside a Docker container, installs the daemon and both units in the
   guest and checks blocking, refusals, repairs, ufw, NetworkManager, a WireGuard VPN with its own DNS server,
@@ -187,4 +299,11 @@ session.
   real Firefox and Zen started headless (`Linux/vm-policies.py`, through Marionette) (`Linux/vm-guest.sh` lists every
   check).
   Nothing changes on the machine that runs it. `CORN_QEMU_IMAGE` names the container image with QEMU and OVMF.
+- `Linux/vm-test.sh --agent ISO [OUT]` is the agent's live test in the same ISO (`Linux/vm-agent.sh`): Hyprland with
+  software rendering, real Zen and Chromium, a local web server and a terminal window of another program. It checks
+  that a blocked path goes while an allowed one stays, an exception, a background tab switched to, a field and an
+  iframe holding a blocked address, two windows, a Chromium without its accessibility switch (closed only while a block
+  needs it, and status says why), the agent coming back after `kill -9`, the daemon closing both browsers while the
+  agent is held stopped, a copy of the agent refused, and the other program's window untouched; it prints the time
+  from a page showing to its tab gone and the idle agent's CPU.
   Checks marked "internet" need the guest's network (packages, Zen, the encrypted upstream).

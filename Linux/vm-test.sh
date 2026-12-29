@@ -55,8 +55,9 @@ cp "$bin/corn-controld" "$bin/cornctl" "$here/corn-controld.service" "$here/corn
 if [ "$mode" = agent ]; then
   cp "$bin/corn-control-agent" "$here/corn-control-agent.service" "$here/60-corn-control.conf" "$here/vm-agent.sh" "$work/payload/"
 fi
-# The persistent overlay of the live session (sparse; archiso finds it by its label).
-truncate -s 6G "$work/overlay.img"
+# The persistent overlay of the live session (sparse; archiso finds it by its label). The agent's test installs
+# Hyprland and two browsers into it.
+truncate -s "$([ "$mode" = agent ] && echo 10G || echo 6G)" "$work/overlay.img"
 docker run --rm --name "$name" --device /dev/kvm --cpus 4 --memory 5g \
   -v "$here:/test:ro" -v "$(dirname "$iso"):/iso:ro" -v "$work:/work" -v "$out:/out" "$image" \
   bash -c "mkfs.ext4 -q -L CORNVM /work/overlay.img && python3 /test/vm-test.py '/iso/$(basename "$iso")' /work /out $mode"
