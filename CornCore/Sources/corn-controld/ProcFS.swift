@@ -74,9 +74,24 @@ struct ProcFS {
     /// Read once: the boot time doesn't change while the daemon runs.
     static let bootTime = ProcFS.read("/proc/stat").flatMap(parseBootTime) ?? 0
 
+    /// The whole text of a file read to its end (`/proc` files report no size). Opening a FIFO waits for a writer:
+    /// callers outside `/proc` check that the file is a regular one first.
     static func read(_ path: String) -> String? {
-        guard let data = FileManager.default.contents(atPath: path) else { return nil }
-        return String(decoding: data, as: UTF8.self)
+        let fd = open(path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var out: [UInt8] = []
+        var buffer = [UInt8](repeating: 0, count: 16384)
+        while true {
+            let n = Glibc.read(fd, &buffer, buffer.count)
+            if n > 0 {
+                out += buffer[..<n]
+            } else if n == 0 {
+                return String(decoding: out, as: UTF8.self)
+            } else if errno != EINTR {
+                return nil
+            }
+        }
     }
 
     static func readLink(_ path: String) -> String? {

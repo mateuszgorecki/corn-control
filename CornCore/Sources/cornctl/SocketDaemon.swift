@@ -31,6 +31,8 @@ struct DaemonClient: DaemonConnection {
 
 /// App rules `list` must not present as enforced here (`LinuxAppRules`).
 func linuxRuleNotes(_ block: Block) -> [String] {
-    LinuxAppRules.unenforced(block.apps).map { "  not enforced on Linux: \(Describe.app($0)) (a macOS app rule)" }
+    block.apps.compactMap { rule in
+        LinuxAppRules.notEnforced(rule).map { "  not enforced on Linux: \(Describe.app(rule)) (\($0))" }
+    }
 }
 #endif

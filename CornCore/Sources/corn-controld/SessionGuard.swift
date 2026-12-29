@@ -4,23 +4,24 @@ import Foundation
 import Glibc
 #endif
 
-/// What the Linux backstop never closes on top of the core's `ProtectedProcesses` (the daemon's own pid, PID 1,
-/// root and accounts below 500, the system's folders): whatever a rule says, closing these would take the
-/// session or the machine down. Recognized by what the process is to the system, not by a list of names:
+/// What the Linux backstop never closes on top of the core's `ProtectedProcesses` (the daemon's own pid and
+/// executables, PID 1, root and accounts below 500): whatever a rule says, closing these would take the session or
+/// the machine down. Recognized by what the process is to the system, not by a list of names:
 ///
 /// - system accounts as real or effective user: below 1000 (Linux's `SYS_UID_MAX` is 999; login managers and
 ///   their greeters run as root or as such an account) and `nobody`;
 /// - PID 1 and every process running PID 1's executable (`systemd --user`);
-/// - session leaders (`setsid`): the login shell, the session a display manager starts, a terminal's shell;
 /// - the processes listening on the session's sockets (`SessionSockets`: the compositor or X server, the session
-///   bus) and every process above them up to PID 1, the shell or wrapper that runs the compositor included.
+///   bus) and every process above them up to PID 1, the shell or wrapper that runs the compositor included;
+/// - the package manager while it runs (`packageManagers`).
 ///
+/// Leading a session (`setsid`) spares nothing by itself: anyone can start a program that way. A rule that names a
+/// shell can close a terminal's shell, which ends that terminal; the shell that runs the compositor stays.
 /// A process it can't place (started after the table was read) is spared until the next pass.
 struct SessionGuard {
     struct Process: Hashable {
         var pid: Int32
         var ppid: Int32
-        var session: Int32
         var uid: UInt32
         var euid: UInt32
         var path: String?
@@ -37,6 +38,14 @@ struct SessionGuard {
     static let nobody: UInt32 = 65534
 
     static func isSystemAccount(_ uid: UInt32) -> Bool { uid <= systemAccountMax || uid == nobody }
+
+    /// Package managers by their real path: closing one in the middle of a transaction can leave the system
+    /// half updated. They run as root, which is spared anyway; the helpers among them run as the user.
+    static let packageManagers: Set<String> = [
+        "/usr/bin/pacman", "/usr/bin/paru", "/usr/bin/yay", "/usr/bin/pamac",
+        "/usr/bin/apt", "/usr/bin/apt-get", "/usr/bin/dpkg", "/usr/bin/dnf", "/usr/bin/rpm", "/usr/bin/zypper",
+        "/usr/bin/flatpak",
+    ]
 
     init(processes: [Process], listeners: Set<Int32>, initPath: String?) {
         self.processes = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
@@ -61,8 +70,9 @@ struct SessionGuard {
     func spares(_ p: ProcessEntry) -> Bool {
         if p.pid <= 1 || Self.isSystemAccount(p.uid) || Self.isSystemAccount(p.euid) { return true }
         guard let known = processes[p.pid] else { return true }
-        if known.session == p.pid || holdsSession.contains(p.pid) { return true }
+        if holdsSession.contains(p.pid) { return true }
         if let initPath, known.path == initPath || p.path == initPath { return true }
+        if Self.packageManagers.contains(p.path) || known.path.map(Self.packageManagers.contains) == true { return true }
         return false
     }
 }
@@ -127,7 +137,7 @@ extension SessionGuard {
         for pid in proc.pids() {
             guard let s = proc.procStat(pid), let ids = ProcFS.read("\(proc.root)/\(pid)/status").flatMap(ProcFS.parseUIDs(status:))
             else { continue }
-            list.append(Process(pid: pid, ppid: s.ppid, session: s.session, uid: ids.real, euid: ids.effective,
+            list.append(Process(pid: pid, ppid: s.ppid, uid: ids.real, euid: ids.effective,
                                 path: proc.executable(pid)))
         }
         let inodes = ProcFS.read("\(proc.root)/net/unix").map(SessionSockets.listeningInodes) ?? []

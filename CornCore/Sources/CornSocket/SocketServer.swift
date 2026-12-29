@@ -6,7 +6,7 @@ import Glibc
 /// The daemon's side of the Unix socket. Every connection carries one framed request and gets one framed reply.
 /// All socket work runs on a private queue, non-blocking, each connection with its own deadline: a client that
 /// is slow, silent, sends too much or sends garbage costs one slot until its deadline and never holds up the
-/// daemon or the other clients. The handler is called with whole requests only.
+/// daemon or the other clients; one user's clients take at most `maxPerUser` slots, and root always finds one. The handler is called with whole requests only.
 public final class SocketServer: @unchecked Sendable {
     public struct Limits: Sendable {
         /// How long a client has to send its whole request, and again how long it has to take the whole reply.
@@ -15,11 +15,24 @@ public final class SocketServer: @unchecked Sendable {
         public var maxFrame: Int
         /// Connections served at once; more are closed at once.
         public var maxClients: Int
+        /// Connections one user other than root holds at once.
+        public var maxPerUser: Int
+        /// Of `maxClients`, the connections only root may take: idle clients of other users never lock root out.
+        public var reservedForRoot: Int
 
-        public init(timeout: TimeInterval = 5, maxFrame: Int = Frame.maxSize, maxClients: Int = 64) {
+        public init(timeout: TimeInterval = 5, maxFrame: Int = Frame.maxSize, maxClients: Int = 64, maxPerUser: Int = 16,
+                    reservedForRoot: Int = 8) {
             self.timeout = timeout
             self.maxFrame = maxFrame
             self.maxClients = maxClients
+            self.maxPerUser = maxPerUser
+            self.reservedForRoot = reservedForRoot
+        }
+
+        /// Whether a new connection from `uid` is taken while `open` connections are served, `mine` of them `uid`'s.
+        public func admits(uid: UInt32, open: Int, mine: Int) -> Bool {
+            if uid == 0 { return open < maxClients }
+            return open < maxClients - reservedForRoot && mine < maxPerUser
         }
     }
 
@@ -97,7 +110,9 @@ public final class SocketServer: @unchecked Sendable {
             }
             _ = fcntl(client, F_SETFD, FD_CLOEXEC)
             _ = fcntl(client, F_SETFL, fcntl(client, F_GETFL) | O_NONBLOCK)
-            guard connections.count < limits.maxClients, let peer = UnixSocket.peer(client) else {
+            guard let peer = UnixSocket.peer(client),
+                  limits.admits(uid: peer.uid, open: connections.count, mine: connections.values.count(where: { $0.peer.uid == peer.uid }))
+            else {
                 close(client)
                 continue
             }

@@ -105,7 +105,7 @@ enum OwnerFile {
     /// The owner of the store at `directory`.
     static func read(directory: URL) -> UInt32? {
         let path = directory.appendingPathComponent(name).path
-        guard let file = InstalledFile.read(path), let text = ProcFS.read(path) else { return nil }
+        guard let file = InstalledFile.read(path), file.regular, let text = ProcFS.read(path) else { return nil }
         return parse(text, file: file)
     }
 

@@ -48,7 +48,10 @@ func serve(store: Store, socket: String, access: @escaping @Sendable () -> PeerP
     server.start()
     let ticker = Ticker(queue: service.queue, now: time.now) { reason in service.tick(reason: reason) }
     ticker.start()
-    let check = NetworkTimeCheck(queue: service.queue, time: time) { back in service.timeConfirmed(back: back) }
+    let check = NetworkTimeCheck(queue: service.queue, time: time) { back in
+        service.timeConfirmed(back: back)
+        ticker.fire("network time")
+    }
     if networkTime { check.start() }
     let session = SessionGuardCache()
     let watch = ProcessWatch(queue: service.queue, backstop: .linux(onlyUID: onlyUID, session: session), session: session,

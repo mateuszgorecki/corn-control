@@ -68,4 +68,31 @@ import Testing
         #expect(waitFor("time zone change", in: box))
         withExtendedLifetime(ticker) {}
     }
+
+    /// Network time moves trusted time to 0.3 s before a minute boundary; the tick after it re-arms the timer for
+    /// that boundary, which comes long before the one the timer was set for.
+    @Test func aTickAfterNetworkTimeReArmsForTheCorrectedMinute() throws {
+        final class Offset: @unchecked Sendable {
+            let lock = NSLock()
+            var seconds: TimeInterval = 0
+        }
+        let offset = Offset()
+        func secondsIntoMinute(_ wanted: TimeInterval) -> TimeInterval {
+            wanted - Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 60)
+        }
+        // Trusted time 10 s into its minute: the first boundary is 50 s away.
+        offset.seconds = secondsIntoMinute(10)
+        let box = Box()
+        let queue = DispatchQueue(label: "ticker-rearm-test")
+        let ticker = Ticker(queue: queue, now: { Date().addingTimeInterval(offset.lock.withLock { offset.seconds }) },
+                            timeZoneFolder: FileManager.default.temporaryDirectory.path) { box.add($0) }
+        ticker.start()
+        #expect(waitFor("start", in: box))
+        queue.sync {
+            offset.lock.withLock { offset.seconds = secondsIntoMinute(59.7) }
+            ticker.fire("network time")
+        }
+        #expect(waitFor("minute", in: box, seconds: 2))
+        withExtendedLifetime(ticker) {}
+    }
 }

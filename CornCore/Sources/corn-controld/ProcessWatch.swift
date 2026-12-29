@@ -13,7 +13,7 @@ enum LinuxBrowserBackstop {
 
 /// The Linux process backstop (the counterpart of `Daemon/Sources/ProcessWatch.swift`): every `interval` seconds,
 /// on the service queue, lists processes from `/proc` and signals the ones the daemon's own policy blocks.
-/// App rules match by path only: there are no bundle IDs to read (`LinuxAppRules`).
+/// App rules match by path only: there are no bundle IDs to read, and some rules close nothing (`LinuxAppRules`).
 final class ProcessWatch: @unchecked Sendable {
     private let queue: DispatchQueue
     private let interval: TimeInterval
@@ -47,7 +47,9 @@ final class ProcessWatch: @unchecked Sendable {
 
     /// One pass. On `queue`.
     private func check() {
-        let (policy, offered) = inputs()
+        let (configured, offered) = inputs()
+        // Rules that close nothing here (a macOS app, a folder the whole system shares) are not enforced at all.
+        let policy = LinuxAppRules.enforced(configured)
         let browsers = LinuxBrowserBackstop.enabled ? offered : nil
         session.reset()
         let processes = ProcessBackstop.needsProcesses(policy: policy, browsers: browsers) ? proc.all() : []
@@ -108,13 +110,17 @@ final class ProcessHandle {
 
 extension ProcessBackstop {
     /// The backstop of this daemon: its pid, its own executables by path (the daemon and `cornctl` next to it),
-    /// and `onlyUID` to limit the dev daemon to its user's processes. Linux has no code signature to check, so the
-    /// core's "signed by us" hook spares what the session can't lose instead (`SessionGuard`).
-    static func linux(onlyUID: UInt32?, session: SessionGuardCache) -> ProcessBackstop {
-        let daemon = URL(fileURLWithPath: Bundle.main.executablePath ?? CommandLine.arguments[0]).resolvingSymlinksInPath().path
+    /// and `onlyUID` to limit the dev daemon to its user's processes. No folder is the system's by path: the package
+    /// manager installs apps in `/usr`, so they can be blocked; what a rule on a shared folder would catch is kept
+    /// out by `LinuxAppRules`. Linux has no code signature to check, so the core's "signed by us" hook spares what
+    /// the session can't lose instead (`SessionGuard`).
+    static func linux(onlyUID: UInt32?, session: SessionGuardCache,
+                      daemon: String = Bundle.main.executablePath ?? CommandLine.arguments[0]) -> ProcessBackstop {
+        let daemon = URL(fileURLWithPath: daemon).resolvingSymlinksInPath().path
         var backstop = ProcessBackstop.forDaemon(daemon, pid: getpid(), onlyUID: onlyUID, signedByUs: nil)
         let folder = (daemon as NSString).deletingLastPathComponent
         backstop.protected.ownPaths.formUnion([daemon, folder + "/cornctl"])
+        backstop.protected.systemFolders = []
         backstop.signedByUs = { session.spares($0) }
         return backstop
     }

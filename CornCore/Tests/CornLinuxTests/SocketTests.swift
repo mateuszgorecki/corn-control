@@ -17,9 +17,9 @@ import Testing
     var path: String { folder.appendingPathComponent("daemon.sock").path }
 
     /// A server that answers every request with `.done` naming it, refusing `refuse` peers.
-    func server(timeout: TimeInterval = 5, maxFrame: Int = Frame.maxSize, refuse: Bool = false) throws -> SocketServer {
+    func server(timeout: TimeInterval = 5, maxFrame: Int = Frame.maxSize, maxPerUser: Int = 16, refuse: Bool = false) throws -> SocketServer {
         let s = try SocketServer(
-            path: path, limits: .init(timeout: timeout, maxFrame: maxFrame),
+            path: path, limits: .init(timeout: timeout, maxFrame: maxFrame, maxPerUser: maxPerUser),
             admit: { _ in refuse ? try? DaemonWire.encode(DaemonReply.refused("not you")) : nil },
             failure: { (try? DaemonWire.encode(DaemonReply.failed($0))) ?? Data() },
             handle: { data, _, reply in
@@ -100,6 +100,40 @@ import Testing
         #expect(recv(silent, &byte, 1, 0) == 0)
         #expect(recv(partial, &byte, 1, 0) == 0)
         #expect(s.activeConnections == 0)
+    }
+
+    @Test func rootAlwaysFindsASlotAndOneUserTakesFew() {
+        let limits = SocketServer.Limits(maxClients: 6, maxPerUser: 3, reservedForRoot: 2)
+        #expect(limits.admits(uid: 1000, open: 2, mine: 2))
+        #expect(!limits.admits(uid: 1000, open: 3, mine: 3))
+        #expect(limits.admits(uid: 1001, open: 3, mine: 0))
+        // The last two slots are root's.
+        #expect(!limits.admits(uid: 1001, open: 4, mine: 1))
+        #expect(limits.admits(uid: 0, open: 5, mine: 3))
+        #expect(!limits.admits(uid: 0, open: 6, mine: 6))
+    }
+
+    @Test func oneUsersIdleClientsDontUseUpTheSlots() throws {
+        let s = try server(maxPerUser: 2)
+        let first = try raw()
+        let second = try raw()
+        defer { close(second) }
+        let end = Date().addingTimeInterval(2)
+        while s.activeConnections < 2, Date() < end { usleep(10000) }
+        #expect(s.activeConnections == 2)
+        // A third connection of the same user is closed at once, not held until a deadline.
+        let third = try raw()
+        defer { close(third) }
+        var timeout = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(third, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var byte: UInt8 = 0
+        #expect(recv(third, &byte, 1, 0) == 0)
+        #expect(s.activeConnections == 2)
+        // Once one idle client goes, the user is served again.
+        close(first)
+        let freed = Date().addingTimeInterval(2)
+        while s.activeConnections > 1, Date() < freed { usleep(10000) }
+        #expect(try SocketClient(path: path).send(.status) == .done("status"))
     }
 
     @Test func aRefusedPeerIsToldWhy() throws {

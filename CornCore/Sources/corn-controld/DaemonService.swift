@@ -169,11 +169,11 @@ final class DaemonService: @unchecked Sendable {
         }
     }
 
-    /// Network time ended the reboot holds; `back` is how far trusted time went back. Call on `queue`.
+    /// Network time ended the reboot holds; `back` is how far trusted time went back. The caller ticks after it
+    /// through the ticker, which re-arms for the corrected minutes. Call on `queue`.
     func timeConfirmed(back: TimeInterval) {
         dispatchPrecondition(condition: .onQueue(queue))
         if back > 0 { controller.clockMovedBack(to: now()) }
-        tick(reason: "network time")
     }
 
     // MARK: Schedule

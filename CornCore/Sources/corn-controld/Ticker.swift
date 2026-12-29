@@ -46,8 +46,9 @@ final class Ticker: @unchecked Sendable {
         }
     }
 
-    /// Runs the action and sets the timer for the next minute boundary. On `queue`.
-    private func fire(_ reason: String) {
+    /// Runs the action and sets the timer for the next minute boundary of trusted time as it is now: also after
+    /// network time corrected trusted time, whose minutes then no longer fall where the timer was set. On `queue`.
+    func fire(_ reason: String) {
         action(reason)
         arm()
     }
