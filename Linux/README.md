@@ -230,7 +230,11 @@ What this leaves open:
   in any word of its command line.
 - Measured in the VM test (software rendering): from a blocked page showing to its tab gone, Zen 0.2–0.5 s and
   Chromium under 0.1 s. The idle agent used 1.5–3% of a CPU with both browsers open while it read them every second;
-  reading on events with a 5 s safety poll, see "Tests" for the numbers of the latest run.
+  reading on events with a 5 s safety poll (Release builds, the unit's cgroup, 60 s, Zen and Chromium open, two
+  blocks active): 0.83% and 13 wake-ups per second, against 1.54% and 53 for the agent that read every second. A read
+  of both browsers costs about 9 ms there; the rest, about 0.65%, is the 1 s tick and the 2 s exchange with the daemon
+  (about 5 wake-ups per second), the same in both agents. The VM runs nested, where each wake-up is dear: on the host
+  that part is about 0.15% (80–110 ms a minute, measured in a container against a dev daemon).
 
 Limitations:
 
@@ -386,7 +390,8 @@ session.
   agent is held stopped, a copy of the agent refused, and the other program's window untouched. With a video player
   counting an allowance it checks that the allowance stops 180 s after the last input and counts again with input
   (QEMU's mouse and keyboard, asked for by the guest with a line `input: mouse`), also while the video inhibits idle;
-  and that a real notification server (mako, its calls recorded with `dbus-monitor`) got the planned notice and each
-  "closed" notice once. It prints the time from a page showing to its tab gone (each must stay within 1.4 s) and the
-  idle agent's CPU and wake-ups over 60 s; with `CORN_VM_BEFORE=REV` also those of the agent built from `REV`.
+  and that a real notification server (mako, or the live session's own when it holds the name; the calls recorded
+  with `dbus-monitor`) got the planned notice and each "closed" notice once. It prints the time from a page showing to
+  its tab gone (each must stay within 1.4 s) and the idle agent's CPU (its unit's cgroup) and wake-ups over 60 s; with
+  `CORN_VM_BEFORE=REV` also those of the agent built from `REV`, and checks that the agent uses less of both.
   Checks marked "internet" need the guest's network (packages, Zen, the encrypted upstream).
