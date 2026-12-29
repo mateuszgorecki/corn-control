@@ -66,7 +66,9 @@ Limitations:
 Whatever a rule says, the Linux daemon spares the daemon itself and `cornctl` next to it, root and accounts below
 1000 and `nobody` (login managers and their greeters), PID 1 and every process running PID 1's executable
 (`systemd --user`), the processes listening on the session's Wayland, X11 or bus socket and every process above them
-(the shell or wrapper that runs the compositor), and the package manager while it runs (`SessionGuard`).
+(the shell or wrapper that runs the compositor), and the package manager while it runs (`SessionGuard`). A compositor
+whose Wayland socket has another name than `wayland-N` counts when it also drives the display (holds
+`/dev/dri/cardN` open); a nested compositor in a window under such a name does not, so a rule can close it.
 
 Leading a session spares nothing: anyone can start a program with `setsid`. A rule that names a shell therefore
 closes a terminal's shell (or a login shell on a text console), which ends that terminal, never the graphical
