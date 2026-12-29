@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Part of the VM test (Linux/vm-guest.sh): starts a Gecko browser headless with a new profile and Marionette, asks it
-which enterprise policies are active (Services.policies in the chrome context; about:policies as a fallback) and checks
+which enterprise policies are active (Services.policies in the chrome context, which needs system access) and checks
 the key paths given. Needs no network. Run as a normal user.
 
 Usage: vm-policies.py BROWSER KEY.PATH...   e.g. vm-policies.py firefox DNSOverHTTPS.Enabled=false Proxy.Mode=none
@@ -14,8 +14,10 @@ profile = tempfile.mkdtemp(prefix="corn-control-vm-profile-")
 # Marionette's own port, so a browser of the session on the default 2828 can't answer instead.
 with open(os.path.join(profile, "user.js"), "w") as f:
     f.write(f'user_pref("marionette.port", {port});\n')
+# System access (the chrome context) takes the variable in newer releases and the switch in older ones.
 proc = subprocess.Popen([browser, "--headless", "--marionette", "--remote-allow-system-access", "--no-remote",
-                         "--profile", profile, "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                         "--profile", profile, "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        env={**os.environ, "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS": "1"})
 
 
 def connect():
@@ -53,7 +55,7 @@ def send(sock, name, params):
     return reply[3]
 
 
-active, text = None, None
+active = None
 try:
     sock = connect()
     receive(sock)  # the greeting
@@ -64,10 +66,7 @@ try:
         status, active = r["value"]
         print(f"note: {browser}: policy engine status {status} (1 = active)")
     except RuntimeError as e:
-        print(f"note: {browser}: no chrome context ({e}); reading about:policies")
-        send(sock, "Marionette:SetContext", {"value": "content"})
-        send(sock, "WebDriver:Navigate", {"url": "about:policies"})
-        text = send(sock, "WebDriver:ExecuteScript", {"script": "return document.body.innerText;", "args": []})["value"]
+        print(f"note: {browser}: can't read its policies ({e})")
     try:
         send(sock, "Marionette:Quit", {"flags": ["eForceQuit"]})
     except Exception:
@@ -79,14 +78,11 @@ finally:
         proc.kill()
     shutil.rmtree(profile, ignore_errors=True)
 
+if active is None:
+    sys.exit(1)
 missing = []
 for w in wanted:
     path, _, value = w.partition("=")
-    if active is None:
-        # Only the policy's name can be seen in the page.
-        if path.split(".")[0] not in (text or ""):
-            missing.append(w)
-        continue
     node = active
     for key in path.split("."):
         node = node.get(key) if isinstance(node, dict) else None
@@ -103,6 +99,5 @@ for w in wanted:
             missing.append(f"{w} (is {json.dumps(node)})")
 if missing:
     print(f"note: {browser}: not active: {', '.join(missing)}")
-    if active is not None:
-        print("note: active: " + json.dumps(active, sort_keys=True)[:1500])
+    print("note: active: " + json.dumps(active, sort_keys=True)[:1500])
 sys.exit(1 if missing else 0)
