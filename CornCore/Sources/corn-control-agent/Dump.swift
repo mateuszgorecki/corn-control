@@ -5,6 +5,12 @@ import Foundation
 /// `--dump`: what the agent sees, for setting it up and for the VM test. Page addresses are printed here only,
 /// on the terminal of the user who asked; the agent never logs more than host and path.
 enum Dump {
+    static func process(_ pid: Int32) {
+        let args = BrowserScanner.arguments(pid)
+        print("pid \(pid): \(args.count) arguments, helper \(LinuxBrowsers.isHelper(arguments: args)), started \(ProcessStart.ticks(pid).map(String.init) ?? "?")")
+        print("first: \(args.prefix(3))")
+    }
+
     static func run() {
         let hyprland = HyprlandSockets()
         print("compositor: \(hyprland.available ? "Hyprland at \(hyprland.folder() ?? "?")" : "none the agent knows")")

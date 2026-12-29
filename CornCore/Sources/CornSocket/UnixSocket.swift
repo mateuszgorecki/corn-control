@@ -22,11 +22,22 @@ public struct PeerCredentials: Hashable, Sendable {
     public var pid: Int32
     public var uid: UInt32
     public var gid: UInt32
+    /// When the server accepted the connection, in nanoseconds since boot (`CLOCK_BOOTTIME`, the clock process
+    /// start times count on); `nil` when not recorded. A process that holds `pid` but started later is not the peer.
+    public var acceptedAt: UInt64?
 
-    public init(pid: Int32, uid: UInt32, gid: UInt32) {
+    public init(pid: Int32, uid: UInt32, gid: UInt32, acceptedAt: UInt64? = nil) {
         self.pid = pid
         self.uid = uid
         self.gid = gid
+        self.acceptedAt = acceptedAt
+    }
+
+    /// Nanoseconds since boot now (`CLOCK_BOOTTIME`).
+    public static func bootTime() -> UInt64 {
+        var now = timespec()
+        clock_gettime(CLOCK_BOOTTIME, &now)
+        return UInt64(now.tv_sec) * 1_000_000_000 + UInt64(now.tv_nsec)
     }
 }
 
@@ -84,7 +95,7 @@ enum UnixSocket {
         var size = socklen_t(MemoryLayout<UCred>.size)
         guard getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &size) == 0, size == socklen_t(MemoryLayout<UCred>.size)
         else { return nil }
-        return PeerCredentials(pid: cred.pid, uid: cred.uid, gid: cred.gid)
+        return PeerCredentials(pid: cred.pid, uid: cred.uid, gid: cred.gid, acceptedAt: PeerCredentials.bootTime())
     }
 
     /// Waits until `fd` is ready for `events` or `deadline` passes; false on timeout.

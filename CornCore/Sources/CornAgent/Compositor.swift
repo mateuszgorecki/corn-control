@@ -57,6 +57,15 @@ public enum Hyprland {
         }
     }
 
+    /// The requests that send `mods`+`key` to the window at `address`: Lua's `hl.dsp.send_shortcut`, then the
+    /// classic `sendshortcut` dispatcher. Only a plain address (`0x` and hex digits) is put into them.
+    public static func shortcutRequests(_ mods: String, _ key: String, to address: String) -> [String] {
+        let plain = { (s: String, extra: String) in !s.isEmpty && s.allSatisfy { $0.isLetter || $0.isNumber || extra.contains($0) } }
+        guard address.hasPrefix("0x"), address.dropFirst(2).allSatisfy(\.isHexDigit), plain(mods, "_ "), plain(key, "_") else { return [] }
+        return ["dispatch hl.dsp.send_shortcut({mods=\"\(mods)\", key=\"\(key)\", window=\"address:\(address)\"})",
+                "dispatch sendshortcut \(mods),\(key),address:\(address)"]
+    }
+
     /// Hyprland's events name a window without `0x`, its JSON with it.
     public static func address(_ s: String) -> String { s.hasPrefix("0x") ? s : "0x" + s }
 
@@ -121,8 +130,15 @@ public final class HyprlandSockets: Compositor, @unchecked Sendable {
     public func windows() throws -> [CompositorWindow] { try Hyprland.windows(try request("j/clients")) }
 
     public func sendShortcut(_ mods: String, _ key: String, to address: String) throws {
-        let reply = String(decoding: try request("dispatch sendshortcut \(mods),\(key),address:\(address)"), as: UTF8.self)
-        guard reply.trimmingCharacters(in: .whitespacesAndNewlines) == "ok" else { throw HyprlandError("sendshortcut: \(reply)") }
+        // A Lua configuration (Hyprland 0.55 and later) takes only its own dispatcher calls, a hyprland.conf only the
+        // classic form: the Lua form first, the classic one when Hyprland doesn't take it.
+        var replies: [String] = []
+        for dispatch in Hyprland.shortcutRequests(mods, key, to: address) {
+            let reply = String(decoding: try request(dispatch), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if reply == "ok" { return }
+            replies.append(reply)
+        }
+        throw HyprlandError("sendshortcut: \(replies.joined(separator: " / "))")
     }
 
     /// Sends one request on `.socket.sock` and reads the reply to the end.

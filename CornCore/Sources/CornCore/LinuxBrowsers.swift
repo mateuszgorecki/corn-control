@@ -26,9 +26,11 @@ public enum LinuxBrowsers {
     }
 
     /// Whether `arguments` (the command line) belong to a browser's helper process (Gecko's content processes,
-    /// Chromium's renderers and zygotes), not to the browser process that owns its windows.
+    /// Chromium's renderers and zygotes), not to the browser process that owns its windows. Gecko's content
+    /// processes rewrite their command line into one string, so the words of every argument count.
     public static func isHelper(arguments: [String]) -> Bool {
-        arguments.dropFirst().contains { $0 == "-contentproc" || $0.hasPrefix("--type=") }
+        let words = arguments.flatMap { $0.split(separator: " ") }.dropFirst()
+        return words.contains { $0 == "-contentproc" || $0.hasPrefix("--type=") }
     }
 
     /// Whether the user listed the browser as not a browser (`Configuration.notBrowsers`): by its executable's

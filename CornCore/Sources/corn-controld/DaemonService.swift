@@ -3,8 +3,8 @@ import CornSocket
 import Foundation
 
 /// Owns the state: serves socket requests, ticks the schedule and persists every change. All state is touched on
-/// `queue` only. The Linux counterpart of `Daemon/Sources/DaemonService.swift`, without the parts that are not on
-/// Linux yet: browser policies, the migration from the macOS script, the agent.
+/// `queue` only. The Linux counterpart of `Daemon/Sources/DaemonService.swift`, without the migration from the
+/// macOS script.
 final class DaemonService: @unchecked Sendable {
     let queue = DispatchQueue(label: "pl.mateusz.corncontrol.daemon.state")
     private var controller: DaemonController
@@ -21,6 +21,10 @@ final class DaemonService: @unchecked Sendable {
     private let version = ComponentVersion.current
     /// Whether a store without filters gets the built-in ones (production).
     private let presets: Bool
+    /// What the agent's last usage report said (in memory only), for `status`.
+    private var agentReported = false
+    private var agentVersion: ComponentVersion?
+    private var agentBrowsers: [AgentBrowser]?
 
     /// `presets` adds the built-in filters to a store that has no filters (the production daemon), as on macOS.
     init(store: Store, access: @escaping @Sendable () -> PeerPolicy, time: TrustedTime, presets: Bool = false) throws {
@@ -94,7 +98,7 @@ final class DaemonService: @unchecked Sendable {
             let answer: DaemonReply
             do {
                 let request = try DaemonWire.decode(DaemonRequest.self, from: data)
-                if let why = self.access().refusal(for: request, from: peer, executable: InstalledFile.executable(of:)) {
+                if let why = self.access().refusal(for: request, from: peer, process: { AgentPeer.read($0) }) {
                     say("refused \(request.summary) from pid \(peer.pid): \(why)")
                     answer = .refused(why)
                 } else {
@@ -124,12 +128,23 @@ final class DaemonService: @unchecked Sendable {
                 throw error
             }
         }
-        if case .reportUsage = request { saveStats() }
+        if case let .reportUsage(report) = request {
+            saveStats()
+            if case .snapshot = answer {
+                agentReported = true
+                agentVersion = report.agent
+                agentBrowsers = report.seen
+            }
+        }
         if case .refreshFilters = request { resolver?.sync(refreshAll: true) }
         if case var .status(report) = answer {
             report.resolver = resolver?.status()
             report.clock = time.tamper
             report.daemonVersion = version
+            report.agentReported = agentReported
+            report.agentVersion = agentVersion
+            // Always a list, so `cornctl` says whether the agent runs (empty until it reports).
+            report.agentBrowsers = agentBrowsers ?? []
             report.updateWait = update?.replaced == true ? updateExitPutOff : nil
             if case .waiting(nil) = report.uninstall { report.uninstall = .waiting(until: resolver?.cooldownEnds) }
             return .status(report)

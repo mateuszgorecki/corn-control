@@ -77,17 +77,22 @@ public final class BrowserScanner {
             guard let pid = Int32(entry), pid > 1 else { continue }
             var st = stat()
             guard stat("/proc/\(pid)", &st) == 0, st.st_uid == uid else { continue }
-            guard let exe = try? fm.destinationOfSymbolicLink(atPath: "/proc/\(pid)/exe") else { continue }
+            let arguments = Self.arguments(pid)
+            guard !arguments.isEmpty, !LinuxBrowsers.isHelper(arguments: arguments) else { continue }
+            // A process with capabilities the agent lacks hides its executable and environment from it (the
+            // kernel's ptrace check): then its command line names the executable.
+            let exe = (try? fm.destinationOfSymbolicLink(atPath: "/proc/\(pid)/exe")) ?? resolve(arguments[0].split(separator: " ").first.map(String.init) ?? "")
+            guard let exe else { continue }
             let executable = exe.hasSuffix(" (deleted)") ? String(exe.dropLast(10)) : exe
             let engine = engine(of: executable)
             guard engine != nil || desktop[executable] != nil else { continue }
             guard LinuxBrowsers.isBrowser(executable: executable, engine: engine, desktop: desktop, notBrowsers: notBrowsers) else { continue }
-            let arguments = Self.arguments(pid)
-            guard !arguments.isEmpty, !LinuxBrowsers.isHelper(arguments: arguments) else { continue }
             guard let started = ProcessStart.ticks(pid) else { continue }
-            let environment = AccessibilitySettings.environment((try? Data(contentsOf: URL(fileURLWithPath: "/proc/\(pid)/environ"))) ?? Data())
-            out.append(BrowserProcess(pid: pid, started: started, executable: executable, engine: engine,
-                                      missingSettings: AccessibilitySettings.missing(engine: engine, environment: environment, arguments: arguments)))
+            let environ = try? Data(contentsOf: URL(fileURLWithPath: "/proc/\(pid)/environ"))
+            let missing = environ.flatMap {
+                AccessibilitySettings.missing(engine: engine, environment: AccessibilitySettings.environment($0), arguments: arguments)
+            }
+            out.append(BrowserProcess(pid: pid, started: started, executable: executable, engine: engine, missingSettings: missing))
         }
         return out
     }
@@ -127,6 +132,7 @@ public final class BrowserScanner {
 
     /// The real path of `program`, looked up in `PATH` when it has no slash.
     private func resolve(_ program: String) -> String? {
+        guard !program.isEmpty else { return nil }
         let candidates = program.contains("/") ? [program] : path.map { $0 + "/" + program }
         for c in candidates where FileManager.default.isExecutableFile(atPath: c) {
             return URL(fileURLWithPath: c).resolvingSymlinksInPath().path

@@ -27,25 +27,84 @@ import Testing
         #expect(dev.refusal(for: peer(1000)) != nil)
     }
 
+    static let agentPath = "/usr/local/bin/corn-control-agent"
+    static func file(_ path: String, owner: UInt32 = 0, mode: UInt32 = 0o755) -> InstalledFile {
+        InstalledFile(path: path, owner: owner, mode: mode, regular: true)
+    }
+    /// The installed agent as the kernel shows it: started at 100, untraced, running root's code only.
+    static let realAgent = AgentPeer(executable: file(agentPath), started: 100, tracer: 0,
+                                     code: [agentPath: file(agentPath), "/usr/lib/libdbus-1.so.3.38.3": file("/usr/lib/libdbus-1.so.3.38.3")])
+    func accepted(_ uid: UInt32, at time: UInt64 = 200) -> PeerCredentials {
+        var p = peer(uid)
+        p.acceptedAt = time
+        return p
+    }
+
     @Test func agentOnlyRequestsNeedTheInstalledAgent() {
-        let anything: (Int32) -> InstalledFile? = { _ in InstalledFile(path: "/usr/lib/corn-control/agent", owner: 0, mode: 0o755, regular: true) }
-        // Until there is a Linux agent, production refuses them from everyone, root included.
-        #expect(production.refusal(for: report, from: peer(1000), executable: anything)?.contains("doesn't have yet") == true)
-        #expect(production.refusal(for: report, from: peer(0), executable: anything) != nil)
+        let agent = PeerPolicy(daemonUID: 0, owner: 1000, agent: .installed([Self.agentPath]))
+        #expect(agent.refusal(for: report, from: accepted(1000), process: { _ in Self.realAgent }) == nil)
         // Ordinary requests don't ask.
-        #expect(production.refusal(for: .status, from: peer(1000), executable: { _ in nil }) == nil)
-        // With an installed agent: its executable, owned by root, not writable by others.
-        let agent = PeerPolicy(daemonUID: 0, owner: 1000, agent: .installed(["/usr/lib/corn-control/agent"]))
-        #expect(agent.refusal(for: report, from: peer(1000), executable: anything) == nil)
-        let copy: (Int32) -> InstalledFile? = { _ in InstalledFile(path: "/home/u/agent", owner: 1000, mode: 0o755, regular: true) }
-        #expect(agent.refusal(for: report, from: peer(1000), executable: copy) != nil)
-        let writable: (Int32) -> InstalledFile? = { _ in InstalledFile(path: "/usr/lib/corn-control/agent", owner: 0, mode: 0o777, regular: true) }
-        #expect(agent.refusal(for: report, from: peer(1000), executable: writable) != nil)
-        let userOwned: (Int32) -> InstalledFile? = { _ in InstalledFile(path: "/usr/lib/corn-control/agent", owner: 1000, mode: 0o755, regular: true) }
-        #expect(agent.refusal(for: report, from: peer(1000), executable: userOwned) != nil)
-        #expect(agent.refusal(for: report, from: peer(1000), executable: { _ in nil }) != nil)
+        #expect(agent.refusal(for: .status, from: accepted(1000), process: { _ in nil }) == nil)
+        // A pid that can't be read, or no installed agent at all, is refused, root included.
+        #expect(agent.refusal(for: report, from: accepted(1000), process: { _ in nil })?.contains("installed agent") == true)
+        #expect(production.refusal(for: report, from: accepted(0), process: { _ in Self.realAgent }) != nil)
         // The dev daemon takes them from any client it serves, as on macOS.
-        #expect(PeerPolicy(daemonUID: 1500, owner: nil, agent: .anyClient).refusal(for: report, from: peer(1500), executable: { _ in nil }) == nil)
+        #expect(PeerPolicy(daemonUID: 1500, owner: nil, agent: .anyClient).refusal(for: report, from: peer(1500), process: { _ in nil }) == nil)
+    }
+
+    @Test func theAgentPeerIsTheRootOwnedAgentRunningItsOwnCode() {
+        let paths: Set = [Self.agentPath]
+        #expect(Self.realAgent.refusal(paths: paths, acceptedAt: 200) == nil)
+        var other = Self.realAgent
+        // A copy elsewhere, or the agent's file made writable or the user's.
+        other.executable = Self.file("/home/u/corn-control-agent", owner: 1000)
+        #expect(other.refusal(paths: paths, acceptedAt: 200)?.contains("/home/u/corn-control-agent") == true)
+        other.executable = Self.file(Self.agentPath, mode: 0o777)
+        #expect(other.refusal(paths: paths, acceptedAt: 200)?.contains("root-owned") == true)
+        other.executable = Self.file(Self.agentPath, owner: 1000)
+        #expect(other.refusal(paths: paths, acceptedAt: 200) != nil)
+        other.executable = nil
+        #expect(other.refusal(paths: paths, acceptedAt: 200) != nil)
+        // A process that took the pid over after the connection was accepted is not the peer.
+        #expect(Self.realAgent.refusal(paths: paths, acceptedAt: 99)?.contains("pid was reused") == true)
+        #expect(Self.realAgent.refusal(paths: paths, acceptedAt: nil) != nil)
+        // Traced, or its tracer unreadable.
+        other = Self.realAgent
+        other.tracer = 777
+        #expect(other.refusal(paths: paths, acceptedAt: 200)?.contains("traced by pid 777") == true)
+        other.tracer = nil
+        #expect(other.refusal(paths: paths, acceptedAt: 200) != nil)
+        // Code from a file the user could write (LD_PRELOAD into the home folder), a deleted file or a memfd.
+        other = Self.realAgent
+        other.code["/home/u/.cache/hook.so"] = Self.file("/home/u/.cache/hook.so", owner: 1000)
+        #expect(other.refusal(paths: paths, acceptedAt: 200)?.contains("/home/u/.cache/hook.so") == true)
+        other = Self.realAgent
+        other.code["/memfd:x (deleted)"] = .some(nil)
+        #expect(other.refusal(paths: paths, acceptedAt: 200)?.contains("memfd") == true)
+    }
+
+    @Test func executableMappingsAreTheFilesMappedWithExecute() {
+        let maps = """
+        55d0c0000000-55d0c0100000 r--p 00000000 08:02 131 /usr/local/bin/corn-control-agent
+        55d0c0100000-55d0c0800000 r-xp 00100000 08:02 131 /usr/local/bin/corn-control-agent
+        7f0000000000-7f0000100000 r-xp 00000000 08:02 77 /usr/lib/libc.so.6
+        7f0000200000-7f0000300000 rw-p 00000000 00:00 0
+        7f0000300000-7f0000301000 r-xp 00000000 00:01 9 /memfd:x (deleted)
+        7f0000400000-7f0000401000 r-xp 00000000 08:02 99 /home/u/my lib.so
+        7ffd00000000-7ffd00002000 r-xp 00000000 00:00 0 [vdso]
+        """
+        #expect(AgentPeer.executableMappings(maps) == ["/usr/local/bin/corn-control-agent", "/usr/lib/libc.so.6", "/memfd:x (deleted)", "/home/u/my lib.so"])
+    }
+
+    @Test func aRunningProcessIsReadFromProc() throws {
+        // This test process: its start time is before now and its executable is read.
+        let me = getpid()
+        let peer = try #require(AgentPeer.read(me))
+        #expect(peer.executable != nil)
+        #expect(peer.tracer != nil)
+        #expect(!peer.code.isEmpty)
+        let now = PeerCredentials.bootTime()
+        #expect(peer.started <= now)
     }
 
     @Test func theOwnerIsTakenOnlyFromRootsFile() {

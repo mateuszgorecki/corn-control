@@ -160,7 +160,8 @@ public struct StatusReport: Codable, Hashable, Sendable {
     /// The agent's lines from a daemon that reports the browsers it sees (Linux): whether it runs, and each browser
     /// with how its tabs are read; none from a daemon that doesn't say.
     public var agentLines: [String] {
-        guard let agentBrowsers else { return agentReported == false ? ["agent: not running (no report since the daemon started)"] : [] }
+        guard let agentBrowsers else { return [] }
+        if agentReported == false { return ["agent: not running (no report since the daemon started)"] }
         guard agentSilentSince == nil else { return [] }
         let head = "agent: running, \(agentBrowsers.count) browser\(agentBrowsers.count == 1 ? "" : "s")"
         return [head + (agentBrowsers.isEmpty ? "" : ":")] + agentBrowsers.map(\.line)
