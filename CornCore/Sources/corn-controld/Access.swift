@@ -40,12 +40,54 @@ struct PeerPolicy: Sendable {
         return "corn-controld answers only root and its owner (uid \(owner)), not uid \(peer.uid)"
     }
 
-    /// Why `request` from `peer` (already served) is refused, `nil` when it is taken. `process` reads what the
-    /// kernel says about a pid.
-    func refusal(for request: DaemonRequest, from peer: PeerCredentials, process: (Int32) -> AgentPeer?) -> String? {
+    /// Why `request` from `peer` (already served) is refused, `nil` when it is taken. An agent-only request must
+    /// come from the installed agent both when the peer connected (`atConnect`, what the kernel said about its pid
+    /// then; `nil` when it couldn't be read) and now (`process` reads the pid again), and it must be the same
+    /// process running the same executable both times.
+    func refusal(for request: DaemonRequest, from peer: PeerCredentials, atConnect: AgentPeer?,
+                 process: (Int32) -> AgentPeer?) -> String? {
         guard request.isAgentOnly, case let .installed(paths) = agent else { return nil }
-        guard let found = process(peer.pid) else { return "usage reports are taken only from corn-control's installed agent (pid \(peer.pid) can't be read)" }
-        return found.refusal(paths: paths, acceptedAt: peer.acceptedAt).map { "usage reports are taken only from corn-control's installed agent: \($0)" }
+        let only = "usage reports are taken only from corn-control's installed agent"
+        guard let first = atConnect else { return "\(only) (pid \(peer.pid) couldn't be read when it connected)" }
+        if let why = first.refusal(paths: paths, acceptedAt: peer.acceptedAt) { return "\(only): when it connected, \(why)" }
+        guard let now = process(peer.pid) else { return "\(only) (pid \(peer.pid) can't be read)" }
+        if let why = now.refusal(paths: paths, acceptedAt: peer.acceptedAt) { return "\(only): \(why)" }
+        guard now.started == first.started, now.executable == first.executable else {
+            return "\(only): pid \(peer.pid) changed between connecting and its request"
+        }
+        return nil
+    }
+}
+
+/// What the kernel said about each served peer's process when its connection was accepted, for the agent check at
+/// its request (`PeerPolicy.refusal(for:from:atConnect:process:)`). Recorded on the socket's queue, taken on the
+/// daemon's; a read is dropped once taken or after `keep` nanoseconds (a connection lives far shorter).
+final class PeerReads: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reads: [PeerCredentials: AgentPeer?] = [:]
+    let keep: UInt64
+
+    init(keep: UInt64 = 60_000_000_000) { self.keep = keep }
+
+    /// Records `read` for `peer`; `now` is nanoseconds since boot (`PeerCredentials.bootTime`).
+    func record(_ peer: PeerCredentials, _ read: AgentPeer?, now: UInt64 = PeerCredentials.bootTime()) {
+        lock.lock()
+        defer { lock.unlock() }
+        reads = reads.filter { ($0.key.acceptedAt ?? 0) + keep >= now }
+        reads[peer] = .some(read)
+    }
+
+    /// The read recorded for `peer`, once; `nil` when none was or it couldn't be read.
+    func take(_ peer: PeerCredentials) -> AgentPeer? {
+        lock.lock()
+        defer { lock.unlock() }
+        return reads.removeValue(forKey: peer) ?? nil
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return reads.count
     }
 }
 
@@ -60,12 +102,15 @@ extension DaemonRequest {
 /// What the kernel says about the process on the other end of a connection, for the agent check: a root-owned
 /// executable at the installed path, started before the connection was accepted (a process that took over the pid
 /// later is not the peer), not traced, and running no code from a file the user could have written (`LD_PRELOAD`,
-/// `LD_AUDIT` or a library path into the home folder, a `memfd`).
+/// `LD_AUDIT` or a library path into the home folder, a `memfd`). It is read when the connection is accepted and
+/// again at the request, and both reads must show the agent (`PeerPolicy`).
 ///
-/// What this leaves open: a process that connects and then `exec`s the real agent keeps its socket but from then on
-/// runs the agent's code, not its own; the agent makes itself undumpable, so the owner can't attach to it or write
-/// its memory once it runs; and the pid of a client that exits between `connect` and `accept` would have to come
-/// round to the agent within that moment.
+/// What this leaves open: a process that connects, forks, and `exec`s the real agent before the daemon accepts the
+/// connection, while its forked child keeps the socket and writes the request: `SO_PEERCRED` names the pid that
+/// connected, and from the accept on that pid runs the agent. Reading at accept narrows this to the moment between
+/// `connect` and `accept`, which the client can't control well but can win by retrying. Also left open: the pid of
+/// a client that exits between `connect` and `accept` would have to come round to the agent within that moment.
+/// The agent makes itself undumpable, so the owner can't attach to it or write its memory once it runs.
 struct AgentPeer: Hashable, Sendable {
     var executable: InstalledFile?
     /// Start time in nanoseconds since boot.

@@ -42,14 +42,53 @@ import Testing
 
     @Test func agentOnlyRequestsNeedTheInstalledAgent() {
         let agent = PeerPolicy(daemonUID: 0, owner: 1000, agent: .installed([Self.agentPath]))
-        #expect(agent.refusal(for: report, from: accepted(1000), process: { _ in Self.realAgent }) == nil)
+        let real = Self.realAgent
+        #expect(agent.refusal(for: report, from: accepted(1000), atConnect: real, process: { _ in real }) == nil)
         // Ordinary requests don't ask.
-        #expect(agent.refusal(for: .status, from: accepted(1000), process: { _ in nil }) == nil)
+        #expect(agent.refusal(for: .status, from: accepted(1000), atConnect: nil, process: { _ in nil }) == nil)
         // A pid that can't be read, or no installed agent at all, is refused, root included.
-        #expect(agent.refusal(for: report, from: accepted(1000), process: { _ in nil })?.contains("installed agent") == true)
-        #expect(production.refusal(for: report, from: accepted(0), process: { _ in Self.realAgent }) != nil)
+        #expect(agent.refusal(for: report, from: accepted(1000), atConnect: real, process: { _ in nil })?.contains("installed agent") == true)
+        #expect(production.refusal(for: report, from: accepted(0), atConnect: real, process: { _ in real }) != nil)
         // The dev daemon takes them from any client it serves, as on macOS.
-        #expect(PeerPolicy(daemonUID: 1500, owner: nil, agent: .anyClient).refusal(for: report, from: peer(1500), process: { _ in nil }) == nil)
+        #expect(PeerPolicy(daemonUID: 1500, owner: nil, agent: .anyClient).refusal(for: report, from: peer(1500), atConnect: nil,
+                                                                                   process: { _ in nil }) == nil)
+    }
+
+    @Test func theAgentMustBeThePeerWhenItConnectsAsWellAsAtItsRequest() {
+        let agent = PeerPolicy(daemonUID: 0, owner: 1000, agent: .installed([Self.agentPath]))
+        let real = Self.realAgent
+        // A program that connected, forked, and had its pid `exec` the agent before the request: the read at
+        // connect shows the program.
+        var program = real
+        program.executable = Self.file("/home/u/fake-agent", owner: 1000)
+        program.code = ["/home/u/fake-agent": Self.file("/home/u/fake-agent", owner: 1000)]
+        #expect(agent.refusal(for: report, from: accepted(1000), atConnect: program, process: { _ in real })?
+            .contains("when it connected, it runs /home/u/fake-agent") == true)
+        // Not read at connect.
+        #expect(agent.refusal(for: report, from: accepted(1000), atConnect: nil, process: { _ in real })?.contains("when it connected") == true)
+        // The agent at connect, something else at the request.
+        #expect(agent.refusal(for: report, from: accepted(1000), atConnect: real, process: { _ in program }) != nil)
+        // The agent both times, but not the same process or file.
+        var later = real
+        later.started = 150
+        #expect(agent.refusal(for: report, from: accepted(1000), atConnect: real, process: { _ in later })?.contains("changed") == true)
+        later = real
+        later.executable = Self.file(Self.agentPath, mode: 0o700)
+        #expect(agent.refusal(for: report, from: accepted(1000), atConnect: real, process: { _ in later })?.contains("changed") == true)
+    }
+
+    @Test func aReadAtConnectIsTakenOnceAndDroppedWhenOld() {
+        let reads = PeerReads(keep: 1000)
+        let first = accepted(1000, at: 100)
+        let second = accepted(1000, at: 900)
+        reads.record(first, Self.realAgent, now: 900)
+        reads.record(second, nil, now: 950)
+        #expect(reads.take(first) == Self.realAgent)
+        #expect(reads.take(first) == nil)
+        reads.record(first, Self.realAgent, now: 1000)
+        // A connection that never sent its request is forgotten after `keep`.
+        reads.record(accepted(1000, at: 2050), Self.realAgent, now: 2050)
+        #expect(reads.count == 1 && reads.take(first) == nil && reads.take(second) == nil)
     }
 
     @Test func theAgentPeerIsTheRootOwnedAgentRunningItsOwnCode() {

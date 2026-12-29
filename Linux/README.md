@@ -7,11 +7,13 @@ rules are the macOS daemon's (`CornCore`); the Linux parts live in `CornCore/Sou
 
 It also runs the DNS filters with the macOS presets, through the distribution's `dnscrypt-proxy`, and keeps the
 browsers' policies while DNS protection is on (see below). The agent `corn-control-agent` reads the browsers' tabs in
-a Hyprland session and makes blocked pages go away (see "The agent"). Allowances, idle time, notifications and a
-package come later. Until then:
+a Hyprland session and makes blocked pages go away (see "The agent"). Idle time, notifications and a package come
+later. Until then:
 
 - migration from the macOS script answers that it is not available on Linux;
-- the agent meters nothing, so a block with an allowance blocks as if the allowance were used up.
+- the agent counts allowances for the program or page of the focused window, but takes the user as always active
+  (no idle time yet), so an allowance runs out sooner, never later; while the agent doesn't report, every allowance
+  counts as used up, as on macOS.
 
 ## Build and install
 
@@ -58,6 +60,9 @@ browsers it sees.
 
 ### Install
 
+The agent talks D-Bus through the system's `libdbus-1`, so a native build needs its development files (found with
+`pkg-config dbus-1`): part of `dbus` on Arch, `libdbus-1-dev` on Debian and Ubuntu.
+
 ```sh
 cd CornCore && swift build -c release --product corn-control-agent
 sudo install -o root -g root -m 755 .build/release/corn-control-agent /usr/local/bin/   # next to corn-controld
@@ -84,11 +89,14 @@ from a process that lacks a capability it has.
 
 - **Browsers.** A process of the owner is a browser when its executable has a browser engine beside it (Gecko's
   `libxul.so`; Chromium's resource packs without Electron's or CEF's files) or a `.desktop` file registers it for both
-  `http` and `https`; mail clients on Gecko and the user's not-a-browser list are left out. Helper processes (content
-  processes, renderers, the crash reporter) are not browsers. The daemon's backstop uses the same test.
+  `http` and `https`; mail clients on Gecko, entries in the categories of terminals, editors, IDEs and mail clients,
+  and the user's not-a-browser list (by path, file name or desktop ID) are left out. Helper processes (content
+  processes, renderers, the crash reporter) are not browsers. The daemon's backstop uses the same test and reads the
+  `.desktop` files itself (below).
 - **Windows.** Each browser gets its own connection to the accessibility bus and its own queue, so a hung browser holds
-  up only its own reads. A read of a browser may take 2 s in all and 0.75 s per request; a browser that doesn't answer
-  in time counts as timed out, and after the tier tracker's limit as unreadable.
+  up only its own reads. A read of a browser may take 2 s in all, connecting to the bus and finding the browser on it
+  included, and 0.75 s per request; a browser that doesn't answer in time counts as timed out, and after the tier
+  tracker's limit as unreadable.
 - **Pages.** For every window the agent asks for its showing web documents in one request (`Collection.GetMatches`)
   and keeps those with no web document between them and the window: the tabs' own documents. A document inside
   another one (an iframe) is never taken for the tab. The address is the attribute the engine sets from the loaded
@@ -98,8 +106,8 @@ from a process that lacks a capability it has.
 - **When it reads.** On every focus or title change Hyprland reports (`.socket2.sock`), and every second. Hyprland is
   asked over its sockets (`$XDG_RUNTIME_DIR/hypr/<instance>/`), never through `hyprctl`; after a restart under a new
   instance it is found again. Every window of every browser is read, not only the focused one.
-- **Unreadable.** A browser whose window shows a page without a readable address, a window too large to search, or a
-  browser not on the accessibility bus is unreadable. It is closed only while a block needs to see paths or
+- **Unreadable.** A browser whose window shows a page without a readable address, a window too large to search to the
+  end (a blocked page found in it is acted on all the same), or a browser not on the accessibility bus is unreadable. It is closed only while a block needs to see paths or
   exceptions; with no such block it stays open. `cornctl status` names each browser with why.
 
 ### Acting
@@ -121,22 +129,37 @@ and path only, never its query string.
 ### When the agent is silent
 
 Without a report from the agent for 60 s, while a block needs to see paths or exceptions, the daemon closes every
-browser it finds (the browser part of the backstop, `LinuxBrowserBackstop`), as on macOS. A browser's process counts
-whether or not it serves a Wayland socket of its own (Gecko's `wayland-proxy-PID`); only the compositor's `wayland-N`
-spares a process.
+browser it finds (the browser part of the backstop, `LinuxBrowserBackstop`), as on macOS: by its engine, by a
+`.desktop` file, or because the agent reported it, never one on the user's not-a-browser list, even if the agent
+reported it before. A browser's process counts whether or not it serves a Wayland socket of its own (Gecko's
+`wayland-proxy-PID`); only the compositor's `wayland-N` spares a process.
+
+The daemon reads the `.desktop` files itself, so a browser only a `.desktop` file names is closed without a report:
+`/usr/local/share/applications` and `/usr/share/applications`, and the owner's `~/.local/share/applications`, which
+root reads only as far as is safe there: no link is followed on the way into the folder or to a file, only regular
+files of at most 64 KiB and 4000 files are read, and a program without a slash is looked up in the system's folders
+only. An entry of the owner can add a browser, never take one away: a program a system entry registers stays a browser
+under that entry's ID whatever the owner's entries say.
 
 ### Who counts as the agent
 
 The daemon takes usage reports only from a process running the installed agent: the executable `corn-control-agent`
 next to `corn-controld`, a regular file owned by root that no one else may write. It reads the peer by pid from the
-kernel and checks that the process started before the connection was accepted (so a process that took over the pid
-later isn't taken for it), that no one traces it, and that every file it maps executable is root's, which shuts out
-`LD_PRELOAD`, `LD_AUDIT`, a library path into the home folder and a `memfd`. The agent makes itself undumpable, so
-the owner can't attach to it or write its memory. A dev daemon (`--dev`) takes reports from any client it serves.
+kernel when it accepts the connection and again at the request, and both reads must show the same process running the
+agent: started before the connection was accepted (so a process that took over the pid later isn't taken for it), not
+traced, and every file it maps executable root's, which shuts out `LD_PRELOAD`, `LD_AUDIT`, a library path into the
+home folder and a `memfd`. The agent makes itself undumpable, so the owner can't attach to it or write its memory. A
+dev daemon (`--dev`) takes reports from any client it serves.
 
-What this leaves open: a process that connects and then `exec`s the real agent; a pid that comes round to the agent
-between a client's `connect` and the daemon's `accept`; and the session the agent is started in, which it trusts (an
-accessibility bus or a Hyprland socket faked by the owner could show it other windows than the real ones).
+What this leaves open:
+
+- A program that connects, forks, and `exec`s the real agent in the parent before the daemon accepts the connection,
+  while the forked child keeps the socket and writes the report. The kernel names the pid that connected, and from the
+  accept on that pid runs the agent. The read at accept shrinks this to the moment between `connect` and `accept`,
+  which a program can win only by racing the daemon, but can try again and again.
+- A pid that comes round to the agent between a client's `connect` and the daemon's `accept`.
+- The session the agent is started in, which it trusts: an accessibility bus or a Hyprland socket faked by the owner
+  could show it other windows than the real ones.
 
 ### Findings
 

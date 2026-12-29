@@ -11,6 +11,8 @@ final class DaemonService: @unchecked Sendable {
     private let store: Store
     /// Who may connect and send what; the owner is read again for every connection.
     private let access: @Sendable () -> PeerPolicy
+    /// Each peer's process as read when it connected, for the agent check.
+    let peerReads = PeerReads()
     private var lastActive: [UUID: String] = [:]
     /// The only time the daemon decides with.
     let time: TrustedTime
@@ -87,7 +89,11 @@ final class DaemonService: @unchecked Sendable {
 
     /// Why a peer is not served, as the whole encoded reply; `nil` serves it.
     func admit(_ peer: PeerCredentials) -> Data? {
-        guard let why = access().refusal(for: peer) else { return nil }
+        let policy = access()
+        guard let why = policy.refusal(for: peer) else {
+            if case .installed = policy.agent { peerReads.record(peer, AgentPeer.read(peer.pid)) }
+            return nil
+        }
         say("refused a client (uid \(peer.uid), pid \(peer.pid)): \(why)")
         return try? DaemonWire.encode(DaemonReply.refused(why))
     }
@@ -98,7 +104,8 @@ final class DaemonService: @unchecked Sendable {
             let answer: DaemonReply
             do {
                 let request = try DaemonWire.decode(DaemonRequest.self, from: data)
-                if let why = self.access().refusal(for: request, from: peer, process: { AgentPeer.read($0) }) {
+                let atConnect = self.peerReads.take(peer)
+                if let why = self.access().refusal(for: request, from: peer, atConnect: atConnect, process: { AgentPeer.read($0) }) {
                     say("refused \(request.summary) from pid \(peer.pid): \(why)")
                     answer = .refused(why)
                 } else {
