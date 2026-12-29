@@ -57,26 +57,42 @@ While a filter is on, the daemon keeps four things in place, in this order, and 
 2. once the resolver answers, system DNS: a systemd-resolved drop-in that asks only 127.0.0.1 for every domain
    (`Domains=~.`), with no fallback, and a NetworkManager drop-in that keeps connections and VPNs from handing their
    DNS servers to systemd-resolved (`dns=none`). systemd-resolved stays on, so `/etc/resolv.conf` keeps pointing at
-   its stub. A drop-in of the same name the daemon didn't write is never overwritten: DNS protection stays off and
-   status says why;
+   its stub; it must come back up with the drop-in, or it is started once more, and if it still won't run they are
+   taken back and it is started without them. Status says `running` only once a query to the server
+   `/etc/resolv.conf` names gets a reply. A drop-in of the same name the daemon didn't write is never overwritten: DNS
+   protection stays off and status says why;
 3. the firewall: the nftables table `inet corn_control` refuses DNS (53) and DoT (853) that bypasses the resolver,
    and the well-known DoH servers, the rules of the macOS pf anchor. Other tables (ufw's, NetworkManager's) are not
    touched;
-4. the guard, every 30 s: a flushed table, a deleted drop-in or a stopped resolver are put back.
+4. the guard, every 30 s: a flushed table, a deleted drop-in, a stopped resolver or a stopped systemd-resolved are
+   put back. A resolver whose unit runs but that answers nothing, not even a name it answers itself (in `.test`),
+   is restarted after three passes in a row, and status says `failed` until it answers again. Being offline (no
+   upstream) causes no restart. Meanwhile system DNS stays pinned: once protection runs, it fails closed, as on
+   macOS.
 
-`cornctl uninstall` (after the cooldown) takes all of it down, removes the daemon's resolver files, the cache and
-the drop-ins, and puts system DNS back as it was. The lock rules of filters apply as on macOS.
+`cornctl uninstall` (after the cooldown) takes all of it down, removes the daemon's resolver files, the lists, the
+resolver's cache and the drop-ins, and puts system DNS back as it was; anything it can't remove (a table nft can't
+list, a cache `systemctl clean` leaves) keeps the uninstall pending and is tried again. The lock rules of filters
+apply as on macOS. Afterwards no table, drop-in, store file or cache of the daemon's is left, and
+`corn-control-dns.service` neither runs nor is enabled. The unit files stay installed, and `corn-controld` keeps
+running on its uninstalled state (it sets nothing up) until the package is removed, which disables and removes both.
 
 Limitations:
 
-- Without systemd-resolved, the daemon would pin `/etc/resolv.conf` to 127.0.0.1 and put the original back
-  afterwards, but its sandbox (`ProtectSystem=strict`) doesn't let it write `/etc`: on such a system DNS protection
-  covers only the firewall and the resolver. Status says DNS isn't pinned.
+- System DNS is pinned only where systemd-resolved runs and `/etc/resolv.conf` names only loopback servers (its
+  stub). Without systemd-resolved, or with a plain `/etc/resolv.conf` that names other servers, the daemon changes
+  nothing about system DNS (it never writes `/etc/resolv.conf`; its sandbox doesn't let it). The resolver still
+  runs. The firewall is loaded only if it can't cut off the DNS servers in use, which means `/etc/resolv.conf` names
+  only 127.0.0.1, the resolver itself. Status then says `failed: only the firewall is on`. Otherwise status says
+  `failed: DNS protection is off` with the reason, and the firewall stays off.
+- If `dnscrypt-proxy` is removed, or the daemon is disabled and the machine reboots, while DNS is pinned, the
+  drop-ins keep system DNS on 127.0.0.1 where nothing answers, so names don't resolve until the daemon runs with
+  the resolver again or the drop-ins are removed. The package will handle that when it is removed; for now, run
+  `cornctl uninstall` first.
 - After a reboot, the table and the resolver come back when the daemon starts (`multi-user.target`), not earlier.
 - A DNS server that a program asks directly on a port other than 53/853, or DoH to a server not on the list, is not
   refused (as on macOS).
 - `corn-control-arch.sh`, if installed, keeps its own resolver and table; the daemon leaves DNS to it (status says so).
-- The units stay installed after an uninstall; disable and remove them with the package.
 
 ## App rules
 

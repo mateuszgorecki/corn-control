@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The guest side of the VM test (Linux/vm-test.sh): runs as root in a CachyOS live session whose overlay survives a
-# reboot. Phase 1 installs the daemon and checks DNS filtering, the firewall, repairs, NetworkManager, WireGuard and
-# uninstalling, then sets up again and forces a reboot in the middle of it. Phase 2 checks the recovery, a kill -9 in
+# reboot. Phase 1 installs the daemon and checks DNS filtering, the firewall, repairs, a hung resolver, being offline,
+# NetworkManager, WireGuard and uninstalling, then sets up again and forces a reboot in the middle of it. Phase 2 checks the recovery, a kill -9 in
 # the middle of a setup, and a last uninstall. Each phase ends with `PHASEn passed=N failed=M`.
 #
 # Checks that need the internet (packages, the encrypted upstream, the block lists) say so. Synthetic data only.
@@ -22,6 +22,8 @@ dns_check() { local what=$1; shift; if "$@"; then ok "$what"; else fail "$what";
 as_owner() { runuser -u "$owner" -- "$@"; }
 # Waits up to $1 seconds for the command to succeed.
 within() { local end=$((SECONDS + $1)); shift; while ! "$@"; do [ $SECONDS -ge $end ] && return 1; sleep 1; done; }
+# The same, looking every 20 ms: to catch the daemon in the middle of a step.
+soon() { local end=$((SECONDS + $1)); shift; while ! "$@"; do [ $SECONDS -ge $end ] && return 1; sleep 0.02; done; }
 finish() { echo "PHASE${phase#phase} passed=$passed failed=$failed"; }
 # What the units logged, for a failed check that leaves nothing else to look at.
 journal() { journalctl -b --no-pager -o cat -n "${2:-40}" -u "$1" 2>&1 | sed 's/^/note: /'; }
@@ -51,6 +53,16 @@ v4_resolved() { resolvectl query --legend=no -4 "$1" 2>/dev/null | grep -oE '[0-
 v4_stub() { dig +time=3 +tries=2 +short @127.0.0.53 "$1" A 2>/dev/null | grep -E '^[0-9.]+$' | head -1; }
 resolves() { [ -n "$(v4_resolved "$1")" ] && [ -n "$(v4_stub "$1")" ]; }
 resolves_any() { [ -n "$(v4_resolved "$1")" ] || [ -n "$(v4_stub "$1")" ]; }
+# Resolves with systemd-resolved's cache emptied first, so an old answer doesn't count.
+fresh_resolves() { resolvectl flush-caches; resolves "$1"; }
+pid_of() { systemctl show -p MainPID --value "$1"; }
+# The resolver runs under a main process other than $1.
+new_resolver_pid() { local p; p=$(pid_of corn-control-dns); [ "$p" != 0 ] && [ "$p" != "$1" ]; }
+not_running() { ! resolver_running; }
+# The whole of `resolvectl dns` (every link) is as recorded before the daemon came.
+dns_as_before() { diff <(resolvectl dns) /root/baseline-dns-all.txt >/dev/null; }
+# Freezes the daemon and the commands it runs (SIGSTOP to its whole unit), so the next check sees where it stopped.
+freeze_daemon() { systemctl kill --signal=SIGSTOP corn-controld.service; }
 blocked_now() { ! resolves_any "$blocked"; }
 # A plain query that gets an answer (any status) from SERVER.
 answers_at() { dig +time=2 +tries=1 @"$1" "$free" A 2>&1 | grep -q "status:"; }
@@ -68,12 +80,13 @@ working_check() { if within "$2" working; then ok "$1"; else fail "$1"; explain;
 clean() {
   no_table && ! any_dropin && [ ! -e /var/lib/corn-control/resolver ] && [ ! -e /var/lib/corn-control/lists ] \
     && [ ! -e /var/cache/corn-control-dns ] && [ ! -e /var/cache/private/corn-control-dns ] \
-    && ! systemctl is-active -q corn-control-dns.service && ! global_local
+    && ! systemctl is-active -q corn-control-dns.service \
+    && [ "$(systemctl is-enabled corn-control-dns.service 2>/dev/null)" != enabled ] && ! global_local
 }
 wait_uninstalled() { within 240 uninstalled; }
 # Asks for an uninstall and waits until everything is down.
 uninstall() { as_owner cornctl uninstall >/dev/null 2>&1; wait_uninstalled; }
-first_dropin() { within 120 any_dropin; }
+first_dropin() { soon 120 any_dropin; }
 # After an uninstall the store is empty: set up again and bring the test's block back.
 setup_again() {
   as_owner cornctl uninstall --cancel >/dev/null 2>&1
@@ -103,7 +116,16 @@ if [ "$phase" = phase1 ]; then
   ufw_rules >/root/ufw-before.txt
   baseline_dns=$(resolvectl dns | grep '^Global:')
   echo "$baseline_dns" >/root/baseline-dns.txt
+  resolvectl dns >/root/baseline-dns-all.txt
+  sed 's/^/note: before: /' /root/baseline-dns-all.txt
   readlink /etc/resolv.conf >/root/baseline-resolv.txt
+
+  step "before protection: what the firewall will refuse is reachable (internet)"
+  check "a public server answers on port 53" answers_at 9.9.9.9
+  check "QEMU's own DNS server answers on port 53" answers_at 10.0.2.3
+  check "the known DoH address answers" curl -sS --max-time 5 -o /dev/null https://1.1.1.1/dns-query
+  # The daemon's unit makes the drop-in folder when it is missing (an existing one is checked after the uninstall).
+  rmdir /etc/systemd/resolved.conf.d 2>/dev/null && echo "note: removed the empty /etc/systemd/resolved.conf.d"
 
   step "installing corn-controld"
   for f in corn-controld cornctl corn-controld.service corn-control-dns.service; do curl -fsS "$payload/$f" -o "/root/$f" || fail "download $f"; done
@@ -205,7 +227,9 @@ os.execv(py, [py, "-c", "import time; time.sleep(300)"])' "$rt/$1" "$2" "/home/$
 
   step "NetworkManager reconnect"
   conn=$(nmcli -t -f NAME,TYPE connection show --active | awk -F: '$2 ~ /ethernet/ {print $1; exit}')
-  nmcli connection down "$conn" >/dev/null 2>&1; nmcli connection up "$conn" >/dev/null 2>&1
+  reconnect() { nmcli connection down "$conn" && nmcli connection up "$conn"; }
+  check "NetworkManager has an active ethernet connection" [ -n "$conn" ]
+  check "the connection goes down and comes up again" reconnect
   sleep 3
   dns_check "after a reconnect DNS still asks only 127.0.0.1" global_local
   check "after a reconnect the block's domain still doesn't resolve" within 20 filtering
@@ -257,21 +281,56 @@ EOF
   rm -f /etc/systemd/resolved.conf.d/zz-corn-control.conf
   check "a deleted drop-in is back within the guard interval" within 40 bash -c '[ -f /etc/systemd/resolved.conf.d/zz-corn-control.conf ] && resolvectl dns | grep -q "^Global: 127.0.0.1$"'
   check "still filtering after the repairs" within 20 filtering
+  old=$(pid_of corn-control-dns)
   systemctl stop corn-control-dns.service
-  check "a stopped resolver doesn't leave DNS dead once the guard ran" within 45 resolves "$free"
+  check "a stopped resolver is started again by the guard" within 45 new_resolver_pid "$old"
+  check "a stopped resolver doesn't leave DNS dead once the guard ran (caches flushed)" within 30 fresh_resolves "$free"
+
+  step "a resolver that hangs, and a machine that is offline"
+  hung=$(pid_of corn-control-dns)
+  kill -STOP "$hung"
+  check "a hung resolver: status stops saying running" within 70 not_running
+  status | sed -n '/^resolver/s/^/note: /p'
+  check "a hung resolver is restarted after three passes" within 150 new_resolver_pid "$hung"
+  check "and answers again (caches flushed)" within 60 fresh_resolves "$free"
+  check "and status says running again" within 60 resolver_running
+  # Offline: nothing but loopback leaves the machine (a table of the test's own, removed afterwards).
+  nft add table inet vmtest
+  nft add chain inet vmtest out '{ type filter hook output priority -10; policy accept; }'
+  nft add rule inet vmtest out oifname != lo drop
+  online=$(pid_of corn-control-dns)
+  check "offline: a name not in any cache gets no answer through the resolver" \
+    bash -c "! dig +time=3 +tries=1 @127.0.0.1 offline-$RANDOM.example.com A | grep -qE 'status: (NOERROR|NXDOMAIN)'"
+  check "offline: the resolver still answers the probe's own name" \
+    bash -c "dig +time=3 +tries=1 @127.0.0.1 corn-control-probe.test A | grep -q 'status: NXDOMAIN'"
+  sleep 100
+  check "offline for more than three passes: the resolver was not restarted" [ "$(pid_of corn-control-dns)" = "$online" ]
+  nft delete table inet vmtest
+  check "back online: names resolve (caches flushed)" within 60 fresh_resolves "$free"
 
   step "uninstall"
   check "uninstall finishes (cooldown 20 s)" uninstall
   check "after uninstall names resolve (internet)" within 30 resolves "$free"
   check "after uninstall the block's domain resolves again" within 30 resolves "$blocked"
   check "after uninstall no table, drop-in, store file, cache or running unit of ours remains" clean
-  check "after uninstall system DNS is as before" bash -c '[ "$(resolvectl dns | grep "^Global:")" = "$(cat /root/baseline-dns.txt)" ] && [ "$(readlink /etc/resolv.conf)" = "$(cat /root/baseline-resolv.txt)" ]'
+  check "after uninstall every link's DNS servers are as before (resolvectl dns)" within 30 dns_as_before
+  dns_as_before || diff <(resolvectl dns) /root/baseline-dns-all.txt | sed 's/^/note: /'
+  check "after uninstall /etc/resolv.conf is as before" bash -c '[ "$(readlink /etc/resolv.conf)" = "$(cat /root/baseline-resolv.txt)" ]'
   check "ufw is still on" bash -c 'ufw status | grep -q "Status: active"'
+  check "the resolver unit is not enabled" bash -c '[ "$(systemctl is-enabled corn-control-dns.service)" != enabled ]'
+
+  step "an existing drop-in folder keeps its mode when the daemon starts"
+  chmod 0775 /etc/systemd/resolved.conf.d
+  systemctl restart corn-controld
+  within 30 bash -c "runuser -u $owner -- cornctl status >/dev/null 2>&1" || echo "note: the daemon did not answer after its restart"
+  check "the daemon's start left /etc/systemd/resolved.conf.d at 0775" [ "$(stat -c %a /etc/systemd/resolved.conf.d)" = 775 ]
 
   step "set up again, then a forced reboot in the middle of it"
   setup_again
   if first_dropin; then
+    freeze_daemon
     ok "setup reached its first drop-in"
+    check "the reboot comes in the middle of setup (a drop-in, no table yet)" no_table
     finish
     sync
     systemctl reboot --force
@@ -293,7 +352,9 @@ step "kill -9 in the middle of setup"
 check "uninstall finishes" uninstall
 setup_again
 if first_dropin; then
-  kill -9 "$(systemctl show -p MainPID --value corn-controld)"
+  freeze_daemon
+  check "the kill comes in the middle of setup (a drop-in, no table yet)" no_table
+  kill -9 "$(pid_of corn-controld)"
   ok "killed the daemon once its first drop-in was there"
 else
   fail "setup reached its first drop-in"
@@ -302,8 +363,11 @@ working_check "after kill -9 systemd restarts the daemon and the setup finishes"
 
 step "kill -9 in the middle of taking down"
 as_owner cornctl uninstall >/dev/null 2>&1
-if within 120 no_table; then
-  kill -9 "$(systemctl show -p MainPID --value corn-controld)"
+if soon 120 no_table; then
+  freeze_daemon
+  check "the kill comes in the middle of taking down (no table, the resolver still up)" \
+    systemctl is-active -q corn-control-dns.service
+  kill -9 "$(pid_of corn-controld)"
   ok "killed the daemon once its table was gone"
 else
   fail "taking down removed the table"
@@ -311,4 +375,6 @@ fi
 check "after kill -9 the uninstall finishes" wait_uninstalled
 check "after it names resolve (internet)" within 30 resolves "$free"
 check "and nothing of ours remains" clean
+check "and every link's DNS servers are as before (resolvectl dns)" within 30 dns_as_before
+dns_as_before || diff <(resolvectl dns) /root/baseline-dns-all.txt | sed 's/^/note: /'
 finish

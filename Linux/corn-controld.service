@@ -22,8 +22,8 @@ RuntimeDirectory=corn-control
 RuntimeDirectoryMode=0755
 # The folder of the systemd-resolved drop-in, which a system may not have yet: made by a step outside the sandbox
 # before the daemon's own sandbox binds it writable (optional below, so this step's start doesn't need it), and
-# readable to systemd-resolved's own user despite the UMask.
-ExecStartPre=+/usr/bin/install -d -m 0755 /etc/systemd/resolved.conf.d
+# readable to systemd-resolved's own user despite the UMask. Only when it is missing: an existing one keeps its mode.
+ExecStartPre=+/usr/bin/sh -c 'test -d /etc/systemd/resolved.conf.d || install -d -m 0755 /etc/systemd/resolved.conf.d'
 
 # Hardening. The daemon must still see every process in /proc and signal other users' processes: it keeps
 # CAP_KILL and CAP_SYS_PTRACE (reading another user's /proc/PID/exe and fd links needs it) and leaves /proc
