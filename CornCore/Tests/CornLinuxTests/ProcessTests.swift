@@ -46,8 +46,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: folder) }
         // Named `sleep`: the system's coreutils may be one program that picks its tool by its own name.
         let copy = folder.appendingPathComponent("sleep")
-        let binary = try #require(FileManager.default.contents(atPath: "/usr/bin/sleep"))
-        #expect(FileManager.default.createFile(atPath: copy.path, contents: binary, attributes: [.posixPermissions: 0o755]))
+        try ExecutableCopy.make(from: "/usr/bin/sleep", to: copy)
         let child = Process()
         child.executableURL = copy
         child.arguments = ["10"]
