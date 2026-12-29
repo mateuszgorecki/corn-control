@@ -1,0 +1,51 @@
+# corn-control's root daemon on Linux: configuration, locks, schedule and trusted time; answers cornctl on
+# /run/corn-control/daemon.sock and closes the applications an active block catches.
+#
+# Install (as root): copy corn-controld and cornctl to /usr/local/bin, this file to /etc/systemd/system, then
+#   corn-controld --set-owner USER && systemctl daemon-reload && systemctl enable --now corn-controld
+
+[Unit]
+Description=corn-control daemon (schedules, locks, app blocking)
+Documentation=https://github.com/mateuszgorecki/corn-control
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/corn-controld
+Restart=always
+RestartSec=1
+# The store (/var/lib/corn-control, root only) and the socket's folder (/run/corn-control).
+StateDirectory=corn-control
+StateDirectoryMode=0700
+RuntimeDirectory=corn-control
+RuntimeDirectoryMode=0755
+
+# Hardening. The daemon must still see every process in /proc and signal other users' processes: it keeps
+# CAP_KILL and CAP_SYS_PTRACE (reading another user's /proc/PID/exe and fd needs it) and leaves /proc visible.
+CapabilityBoundingSet=CAP_KILL CAP_SYS_PTRACE
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# Unix for the socket, IP for network time.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
