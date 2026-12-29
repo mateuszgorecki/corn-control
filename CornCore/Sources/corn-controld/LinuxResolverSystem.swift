@@ -185,13 +185,17 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
             let why = resolvedOurs
                 ? "/etc/resolv.conf names \(servers.isEmpty ? "no server" : servers.joined(separator: ", ")), not systemd-resolved"
                 : "systemd-resolved is not running"
+            // Pinning worked before (a plain resolv.conf came later): the drop-ins of ours go, so nothing of ours is left.
+            let tookBack = try takeBackDropIns()
             if !servers.isEmpty, servers.allSatisfy({ $0 == "127.0.0.1" }) {
                 gap = "only the firewall is on: system DNS can't be pinned (\(why)); programs ask the resolver as long as /etc/resolv.conf says so"
+                    + (tookBack ? "; took back the DNS drop-ins of corn-controld" : "")
                 return false
             }
             let anchor = paths.names.anchor
             if anchorPresent(anchor) { try unloadAnchor(anchor) }
-            throw ResolverFailure("DNS protection is off: system DNS can't be pinned (\(why)); nothing about it was changed, "
+            let changed = tookBack ? "took back the DNS drop-ins of corn-controld" : "nothing about it was changed"
+            throw ResolverFailure("DNS protection is off: system DNS can't be pinned (\(why)); \(changed), "
                                   + "and the firewall stays off, since it would cut off the DNS servers in use")
         }
         let nm = FileManager.default.fileExists(atPath: networkManagerDropIn.deletingLastPathComponent().path)
@@ -284,12 +288,35 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
     /// Restarts systemd-resolved with the drop-ins. One that doesn't come back up is started once more; if it still
     /// doesn't, the drop-ins are taken back and it is started without them, so the machine keeps the DNS it had, and
     /// this throws.
+    /// A table of ours loaded earlier goes too: it would refuse the servers systemd-resolved asks again.
     private func restartResolvedPinned() throws {
         if bringBackResolved() { return }
         if (try? removeOurs(networkManagerDropIn)) == true { reloadNetworkManager() }
         _ = try? removeOurs(resolvedDropIn)
         let without = bringBackResolved() ? "started it without them" : "it doesn't start without them either"
-        throw ResolverFailure("systemd-resolved didn't come back up with the drop-ins; took them back and \(without)")
+        let anchor = paths.names.anchor
+        var firewall = ""
+        if anchorPresent(anchor) {
+            do {
+                try unloadAnchor(anchor)
+                firewall = ", and took down the firewall"
+            } catch {
+                firewall = ", but the firewall is still up: \(error)"
+            }
+        }
+        throw ResolverFailure("systemd-resolved didn't come back up with the drop-ins; took them back and \(without)\(firewall)")
+    }
+
+    /// Removes the drop-ins of ours where system DNS can't be pinned any more, and brings systemd-resolved back up
+    /// without its own if it runs; returns whether there were any.
+    private func takeBackDropIns() throws -> Bool {
+        let nm = try removeOurs(networkManagerDropIn)
+        if nm { reloadNetworkManager() }
+        let resolved = try removeOurs(resolvedDropIn)
+        if resolved, active(Self.resolved) {
+            guard bringBackResolved() else { throw ResolverFailure("systemd-resolved didn't come back up without the drop-ins") }
+        }
+        return nm || resolved
     }
 
     private func reloadNetworkManager() {

@@ -54,7 +54,7 @@ v4_stub() { dig +time=3 +tries=2 +short @127.0.0.53 "$1" A 2>/dev/null | grep -E
 resolves() { [ -n "$(v4_resolved "$1")" ] && [ -n "$(v4_stub "$1")" ]; }
 resolves_any() { [ -n "$(v4_resolved "$1")" ] || [ -n "$(v4_stub "$1")" ]; }
 # Resolves with systemd-resolved's cache emptied first, so an old answer doesn't count.
-fresh_resolves() { resolvectl flush-caches; resolves "$1"; }
+fresh_resolves() { resolvectl flush-caches && resolves "$1"; }
 pid_of() { systemctl show -p MainPID --value "$1"; }
 # The resolver runs under a main process other than $1.
 new_resolver_pid() { local p; p=$(pid_of corn-control-dns); [ "$p" != 0 ] && [ "$p" != "$1" ]; }
