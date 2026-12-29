@@ -42,6 +42,14 @@ public protocol ResolverSystem: AnyObject {
     /// Releases an enable reference (`pfctl -X`); pf goes off when no reference is left.
     func releasePF(token: String) throws
     var flags: any FileFlags { get }
+    /// Whether DNS settings of the daemon are in place even without its service (Linux: a drop-in or the pinned
+    /// `/etc/resolv.conf` left by a crash or a reboot), so taking down removes them anyway.
+    func dnsPinned() -> Bool
+}
+
+extension ResolverSystem {
+    /// macOS: the DNS settings are only ever taken down with the service.
+    public func dnsPinned() -> Bool { false }
 }
 
 /// Keeps the daemon's resolver in step with the enforced resolver settings: writes the config, the pf
@@ -115,8 +123,16 @@ public final class ResolverGuard {
         try GuardedFile.write(Data(DnscryptConfig.render(settings, paths: paths).utf8), to: paths.config, flags: flags) {
             restartPending = true
         }
-        try GuardedFile.write(Data(ResolverJob.plist(paths: paths).utf8), to: paths.plist, flags: flags)
-        try GuardedFile.write(Data(PFAnchor.render(bootstrap: settings.bootstrap).utf8), to: paths.anchorRules, flags: flags) {
+        let rules: String
+        switch paths.platform {
+        case .macOS:
+            try GuardedFile.write(Data(ResolverJob.plist(paths: paths).utf8), to: paths.plist, flags: flags)
+            rules = PFAnchor.render(bootstrap: settings.bootstrap)
+        case .linux:
+            // The unit is shipped, not written; the firewall is the nftables table.
+            rules = NFTable.render(table: paths.names.anchor, bootstrap: settings.bootstrap)
+        }
+        try GuardedFile.write(Data(rules.utf8), to: paths.anchorRules, flags: flags) {
             anchorChanged = true
         }
     }
@@ -258,6 +274,7 @@ public final class ResolverGuard {
         guard let system else { return true }
         guard let held = try? heldReferences(system) else { return false }
         return held.isEmpty && !system.serviceLoaded(paths.names.label) && !system.anchorPresent(paths.names.anchor)
+            && !system.dnsPinned()
     }
 
     /// Takes down pf, the DNS settings and the service (no enforced filter has resolver settings).
@@ -271,8 +288,11 @@ public final class ResolverGuard {
                 try system.unloadAnchor(anchor)
                 say("removed the pf anchor \(anchor)")
             }
-            if system.serviceLoaded(label) {
+            let loaded = system.serviceLoaded(label)
+            if loaded || system.dnsPinned() {
                 try system.unpinDNS()
+            }
+            if loaded {
                 try system.unloadService(label)
                 say("stopped dnscrypt-proxy")
             }

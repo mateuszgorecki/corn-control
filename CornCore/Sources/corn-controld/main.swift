@@ -11,7 +11,10 @@ import Glibc
 ///     corn-controld                     production: root, under systemd (`Linux/corn-controld.service`), store in
 ///                                       /var/lib/corn-control, socket /run/corn-control/daemon.sock
 ///     corn-controld --set-owner USER    root: the one user besides root the production daemon serves
-///     corn-controld --dev DIR           dev: runs in the foreground as the current user, store and socket in DIR
+///     corn-controld --cooldown SECONDS  Debug builds, production: how long a loosening filter change waits (a test
+///                                       switch for the VM test, which runs the daemon under its own unit)
+///     corn-controld --dev DIR           dev: runs in the foreground as the current user, store and socket in DIR;
+///                                       writes the resolver's files only
 ///         [--no-backstop]               dev test switch: no process backstop
 ///         [--watch-binary]              Debug builds: exit when the executable is replaced, as production does
 ///
@@ -25,17 +28,28 @@ let productionStore = URL(fileURLWithPath: "/var/lib/corn-control", isDirectory:
 /// Serves `socket` from `store` until killed. `onlyUID` limits the process backstop to one user's processes (the
 /// unprivileged dev daemon); `backstop` false (a dev test switch) runs none. `networkTime` asks network time after
 /// a reboot (production only). `watchBinary` exits once an update replaced the executable on disk, so systemd
-/// starts the new one.
+/// starts the new one. `system` runs the resolver, the nftables table and the system DNS for real (production);
+/// without it only the resolver's files are written. `presets` gives a store without filters the built-in ones
+/// (production). `cooldown` is how long a loosening filter change waits.
 func serve(store: Store, socket: String, access: @escaping @Sendable () -> PeerPolicy, onlyUID: UInt32? = nil,
-           backstop: Bool = true, networkTime: Bool = false, watchBinary: Bool = false) -> Never {
+           backstop: Bool = true, networkTime: Bool = false, watchBinary: Bool = false, system: Bool = false,
+           presets: Bool = false, cooldown: TimeInterval = ResolverCooldown.standard) -> Never {
     let time = TrustedTime(store: store)
     let service: DaemonService
     do {
-        service = try DaemonService(store: store, access: access, time: time)
+        service = try DaemonService(store: store, access: access, time: time, presets: presets)
     } catch {
         say("can't load the store in \(store.directory.path): \(error)")
         exit(1)
     }
+    let paths = ResolverPaths.linux(store: store.directory)
+    let resolver = ResolverService(queue: service.queue, paths: paths, system: system ? LinuxResolverSystem(paths: paths) : nil,
+                                   cooldown: cooldown, instant: time.instant, uninstalled: { service.isUninstalled }) {
+        service.resolverInputs()
+    }
+    resolver.onPass = { service.finishUninstallIfReady() }
+    service.resolver = resolver
+    if cooldown != ResolverCooldown.standard { say("test switch: loosening filter changes wait \(Int(cooldown)) s") }
     let server: SocketServer
     do {
         server = try SocketServer(path: socket, admit: { service.admit($0) },
@@ -48,6 +62,7 @@ func serve(store: Store, socket: String, access: @escaping @Sendable () -> PeerP
     server.start()
     let ticker = Ticker(queue: service.queue, now: time.now) { reason in service.tick(reason: reason) }
     ticker.start()
+    resolver.start()
     let check = NetworkTimeCheck(queue: service.queue, time: time) { back in
         service.timeConfirmed(back: back)
         ticker.fire("network time")
@@ -76,7 +91,7 @@ func serve(store: Store, socket: String, access: @escaping @Sendable () -> PeerP
         }
     }
     say("corn-controld serving \(socket), store \(store.directory.path)")
-    withExtendedLifetime((server, ticker, watch, heartbeat, check, update)) { dispatchMain() }
+    withExtendedLifetime((server, ticker, watch, heartbeat, check, update, resolver)) { dispatchMain() }
 }
 
 func fail(_ message: String, code: Int32 = 2) -> Never {
@@ -100,14 +115,25 @@ if arguments.first == "--set-owner" {
     exit(0)
 }
 
+// A test switch of the production daemon in Debug builds: the VM test runs it under its unit with a short cooldown.
+var productionCooldown = ResolverCooldown.standard
+if arguments.first == "--cooldown" {
+    guard isDebugBuild else { fail("--cooldown is only available in Debug builds") }
+    guard arguments.count == 2, let s = TimeInterval(arguments[1]), s >= 0, s.isFinite else {
+        fail("usage: corn-controld --cooldown SECONDS")
+    }
+    productionCooldown = s
+    arguments = []
+}
+
 let options: DaemonArguments
 do {
     options = try DaemonArguments.parse(arguments, debug: isDebugBuild)
 } catch {
     fail("\(error)")
 }
-if options.system || options.cooldown != nil || options.guardDelay != nil {
-    fail("--system, --cooldown and --guard-delay are about DNS filters, which the Linux daemon doesn't run yet")
+if options.system || options.guardDelay != nil {
+    fail("--system and --guard-delay are not available on Linux: the production daemon runs the resolver, the dev daemon writes its files only")
 }
 switch options.mode {
 case .production:
@@ -118,12 +144,13 @@ case .production:
     if owner() == nil { say("no owner set: only root is served (`corn-controld --set-owner USER`)") }
     serve(store: Store(directory: productionStore), socket: socket,
           access: { PeerPolicy(daemonUID: 0, owner: owner(), agent: .installed([])) },
-          networkTime: true, watchBinary: true)
+          networkTime: true, watchBinary: true, system: true, presets: true, cooldown: productionCooldown)
 case let .devLauncher(directory), let .devServe(directory):
     // No launchd job to start here: the dev daemon runs in the foreground.
     let dir = URL(fileURLWithPath: directory, isDirectory: true)
     let uid = getuid()
     serve(store: Store(directory: dir), socket: DaemonSocket.dev(directory: dir),
           access: { PeerPolicy(daemonUID: uid, owner: nil, agent: .anyClient) }, onlyUID: uid,
-          backstop: options.backstop, watchBinary: options.watchBinary)
+          backstop: options.backstop, watchBinary: options.watchBinary,
+          cooldown: options.cooldown ?? ResolverCooldown.standard)
 }
