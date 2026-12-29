@@ -45,8 +45,8 @@ struct DesktopFolders {
         if now == stamps, user == self.user, !stamps.isEmpty { return known }
         stamps = now
         self.user = user
-        let systemEntries = system.flatMap(Self.entries)
-        let userEntries = Self.entries(own)
+        let systemEntries = system.flatMap { Self.entries($0, followingLinks: true) }
+        let userEntries = Self.entries(own, followingLinks: false)
         known = LinuxBrowsers.registrations(system: systemEntries, user: userEntries, resolve: resolve)
         return known
     }
@@ -67,8 +67,9 @@ struct DesktopFolders {
         return fd
     }
 
-    /// The `.desktop` entries directly in the folder `fd` (left open), by file name.
-    static func entries(_ fd: Int32) -> [(id: String, entry: DesktopEntry)] {
+    /// The `.desktop` entries directly in the folder `fd` (left open), by file name; a link to an entry is followed
+    /// only if `followingLinks` (the system's folders).
+    static func entries(_ fd: Int32, followingLinks: Bool) -> [(id: String, entry: DesktopEntry)] {
         guard fd >= 0 else { return [] }
         let copy = dup(fd)
         guard copy >= 0, let dir = fdopendir(copy) else { return [] }
@@ -82,13 +83,14 @@ struct DesktopFolders {
             if name.hasSuffix(".desktop") { names.append(name) }
         }
         return names.sorted().compactMap { name in
-            read(name, in: fd).map { (name, DesktopEntry(contents: $0)) }
+            read(name, in: fd, followingLinks: followingLinks).map { (name, DesktopEntry(contents: $0)) }
         }
     }
 
-    /// The text of the regular file `name` in the folder `fd`: not a link, at most `maxSize` bytes.
-    static func read(_ name: String, in folder: Int32) -> String? {
-        let fd = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    /// The text of the regular file `name` in the folder `fd` (not a link unless `followingLinks`), at most
+    /// `maxSize` bytes.
+    static func read(_ name: String, in folder: Int32, followingLinks: Bool) -> String? {
+        let fd = openat(folder, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | (followingLinks ? 0 : O_NOFOLLOW))
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         var st = stat()

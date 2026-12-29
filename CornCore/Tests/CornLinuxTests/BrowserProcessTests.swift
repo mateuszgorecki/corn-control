@@ -169,14 +169,17 @@ import Testing
                                                    withDestinationURL: outside.appendingPathComponent("linked.desktop"))
         try tree.entry(tree.user, "big.desktop", exec: big, extra: String(repeating: "#\n", count: DesktopFolders.maxSize))
         try tree.entry(tree.user, "plain.desktop", exec: plain)
+        // The same link in a system folder is followed.
+        try FileManager.default.createSymbolicLink(at: tree.system.appendingPathComponent("linked.desktop"),
+                                                   withDestinationURL: outside.appendingPathComponent("linked.desktop"))
         var folders = tree.folders()
-        #expect(folders.registrations(user: 1000) == [plain: "plain.desktop"])
+        #expect(folders.registrations(user: 1000) == [plain: "plain.desktop", linked: "linked.desktop"])
 
         // A link on the way into the folder: nothing of the user's is read.
         let share = tree.home.appendingPathComponent(".local/share")
         try FileManager.default.moveItem(at: share, to: tree.root.appendingPathComponent("share"))
         try FileManager.default.createSymbolicLink(at: share, withDestinationURL: tree.root.appendingPathComponent("share"))
-        #expect(folders.registrations(user: 1000).isEmpty)
+        #expect(folders.registrations(user: 1000) == [linked: "linked.desktop"])
     }
 }
 
