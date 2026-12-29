@@ -7,9 +7,9 @@
 #   Linux/vm-test.sh ISO [OUT]          OUT (default: a new temporary folder) gets console.log and the guest's logs
 #   Linux/vm-test.sh --agent ISO [OUT]  the agent's test instead (Linux/vm-agent.sh): Hyprland with software
 #                                       rendering, real Zen and Chromium and a local web server; also builds
-#                                       corn-control-agent and prints the time from a blocked page showing to its
-#                                       going, and the idle agent's CPU and wake-ups; with CORN_VM_BEFORE=REV also
-#                                       those of the agent built from REV, for comparison
+#                                       corn-control-agent (Release, as users build it) and prints the time from a
+#                                       blocked page showing to its going, and the idle agent's CPU and wake-ups;
+#                                       with CORN_VM_BEFORE=REV also those of the agent built from REV, for comparison
 #
 # Needs Docker, /dev/kvm and a container image with QEMU, named in CORN_QEMU_IMAGE: Arch-based, with qemu-system-x86,
 # edk2-ovmf (OVMF in /usr/share/edk2/x64), e2fsprogs and python. The VM gets 4 GB and 4 CPUs, user-mode networking
@@ -42,26 +42,28 @@ if [ "${CORN_VM_NO_BUILD:-}" != 1 ]; then
                             swift build --scratch-path .build/vm --static-swift-stdlib --product cornctl' | tail -2
   if [ "$mode" = agent ]; then
     docker run --rm --name "$name-build" --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$top:$top" -w "$top/CornCore" \
-      "$swift_image" swift build --scratch-path .build/vm --static-swift-stdlib --product corn-control-agent | tail -1
+      "$swift_image" swift build -c release --scratch-path .build/vm --static-swift-stdlib --product corn-control-agent | tail -1
     if [ -n "${CORN_VM_BEFORE:-}" ]; then
       mkdir -p "$work/before"
       git -C "$top" archive "$CORN_VM_BEFORE" CornCore | tar -x -C "$work/before"
       docker run --rm --name "$name-build" --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$work/before:/before" -w /before/CornCore \
-        "$swift_image" swift build --static-swift-stdlib --product corn-control-agent | tail -1
+        "$swift_image" swift build -c release --static-swift-stdlib --product corn-control-agent | tail -1
     fi
   fi
 fi
 bin=$(docker run --rm --name "$name-build" --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$top:$top" -w "$top/CornCore" \
   "$swift_image" swift build --scratch-path .build/vm --show-bin-path)
 case "$bin" in "$top"/*) ;; *) echo "vm-test: unexpected build folder $bin" >&2; exit 1 ;; esac
+# The agent as users build it (Linux/README.md), so its CPU is what they get.
+release=$(dirname "$bin")/release
 
 # What the guest downloads: the executables, the units and its script.
 mkdir -p "$work/payload"
 cp "$bin/corn-controld" "$bin/cornctl" "$here/corn-controld.service" "$here/corn-control-dns.service" \
   "$here/vm-guest.sh" "$here/vm-policies.py" "$work/payload/"
 if [ "$mode" = agent ]; then
-  cp "$bin/corn-control-agent" "$here/corn-control-agent.service" "$here/60-corn-control.conf" "$here/vm-agent.sh" "$work/payload/"
-  if [ -n "${CORN_VM_BEFORE:-}" ]; then cp "$work/before/CornCore/.build/debug/corn-control-agent" "$work/payload/corn-control-agent-before"; fi
+  cp "$release/corn-control-agent" "$here/corn-control-agent.service" "$here/60-corn-control.conf" "$here/vm-agent.sh" "$work/payload/"
+  if [ -n "${CORN_VM_BEFORE:-}" ]; then cp "$work/before/CornCore/.build/release/corn-control-agent" "$work/payload/corn-control-agent-before"; fi
 fi
 # The persistent overlay of the live session (sparse; archiso finds it by its label). The agent's test installs
 # Hyprland and two browsers into it.

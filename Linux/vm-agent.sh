@@ -162,7 +162,10 @@ bystander=$(windows | awk -F'\t' '$2 == "bystander" {print $1; exit}')
 # A real notification server, and a record of every notification sent to it.
 pkill -u "$owner" -x mako; pkill -u "$owner" -f "dbus-monitor --session"
 launch mako
-check "a notification server runs" within 20 bash -c "pgrep -u $owner -x mako >/dev/null"
+# mako takes the name, or the bus starts it for the first notification (its D-Bus service file).
+check "a notification server answers" within 20 bash -c "runuser -u $owner -- env DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus \
+  busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications GetServerInformation >/dev/null 2>&1"
+note "notification server: $(as_owner busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications GetServerInformation 2>&1)"
 notify_log=/home/$owner/notify.log
 as_owner dbus-monitor --session "type='method_call',interface='org.freedesktop.Notifications',member='Notify'" >"$notify_log" 2>&1 &
 sleep 1
@@ -384,7 +387,7 @@ check "no notice carries a page's path" bash -c "! grep -q 'site.test/news\|othe
 grep -A6 'method call' "$notify_log" | grep -E '^ *string "' | grep -v '^ *string "CornControl"$\|^ *string ""$' | sed 's/^ */note: /'
 
 step "the agent killed"
-old=$apid
+old=$(agent_pid)
 user_ctl kill -s KILL corn-control-agent.service
 check "it comes back" within 15 bash -c "p=\$(systemctl --user -M $owner@ show -p MainPID --value corn-control-agent.service); [ \"\$p\" != 0 ] && [ \"\$p\" != $old ]"
 zen "--new-window $site/news/"
