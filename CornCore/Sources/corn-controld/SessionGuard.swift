@@ -99,7 +99,8 @@ enum SessionSockets {
         let p = path.hasPrefix("@") ? String(path.dropFirst()) : path
         if p.hasPrefix("/tmp/.X11-unix/X") { return Int(p.dropFirst("/tmp/.X11-unix/X".count)) != nil }
         guard let name = runtimeSocketName(p) else { return false }
-        return name == "bus" || name.hasPrefix("wayland-")
+        // `wayland-N` only: Gecko browsers listen on a Wayland proxy of their own (`wayland-proxy-PID`).
+        return name == "bus" || (name.hasPrefix("wayland-") && Int(name.dropFirst("wayland-".count)) != nil)
     }
 
     /// The name of a socket directly in `/run/user/<uid>/` (not a `.lock` file), or `nil`.

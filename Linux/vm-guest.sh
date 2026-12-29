@@ -179,6 +179,10 @@ if [ "$phase" = phase1 ]; then
   printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/corn-controld --cooldown 20\n' >/etc/systemd/system/corn-controld.service.d/test.conf
   systemctl daemon-reload
   corn-controld --set-owner "$owner" >/dev/null
+  # Something else holds port 53 before the daemon starts: its built-in filters start its resolver at once, so the
+  # distribution's dnscrypt-proxy started later could lose the port to it.
+  systemctl start dnscrypt-proxy.service
+  within 20 bash -c 'ss -Hlnu "sport = :53" | grep -q 127.0.0.1:53' || echo "note: the distribution's dnscrypt-proxy did not listen"
 
   systemctl enable --now corn-controld >/dev/null 2>&1
   if ! within 30 bash -c "runuser -u $owner -- cornctl status >/dev/null 2>&1"; then
@@ -189,8 +193,6 @@ if [ "$phase" = phase1 ]; then
   ok "the daemon runs"
 
   step "a block with a domain and an app folder (synthetic) while something else holds port 53"
-  systemctl start dnscrypt-proxy.service
-  within 20 bash -c 'ss -Hlnu "sport = :53" | grep -q 127.0.0.1:53' || echo "note: the distribution's dnscrypt-proxy did not listen"
   mkdir -p "/home/$owner/blocked"
   cp /usr/bin/sleep "/home/$owner/blocked/sleep"
   cat >"/home/$owner/vm-config.json" <<EOF

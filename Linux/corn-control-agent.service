@@ -1,0 +1,30 @@
+# corn-control's agent on Linux, a systemd user unit of the owner: reads the address of every browser window's page
+# through AT-SPI and makes pages an active block catches go away (Ctrl+W to that window through Hyprland, else the
+# browser is closed). Its usage reports are the daemon's sign of life: while it is silent and a block needs to see
+# paths or exceptions, the daemon closes the browsers.
+#
+# Install (as root), next to corn-controld: copy corn-control-agent to /usr/local/bin (root-owned, mode 0755: the
+# daemon takes usage reports only from that file), this file to /etc/systemd/user and 60-corn-control.conf to
+# /etc/environment.d; then as the owner, in the graphical session:
+#   systemctl --user daemon-reload && systemctl --user enable --now corn-control-agent
+
+[Unit]
+Description=corn-control agent (web rules in browsers)
+Documentation=https://github.com/mateuszgorecki/corn-control
+# It waits for Hyprland itself and finds it again after a restart, so it also runs where Hyprland doesn't start
+# graphical-session.target.
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/corn-control-agent
+Restart=always
+RestartSec=1
+# systemd 258 and later give the processes of a session CAP_WAKE_ALARM; the kernel then hides a browser's
+# executable and environment from a process without it. With it the agent can tell why a browser shows no pages
+# (started without the accessibility settings). It gives nothing else.
+AmbientCapabilities=CAP_WAKE_ALARM
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

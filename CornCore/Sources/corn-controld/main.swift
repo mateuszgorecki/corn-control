@@ -74,8 +74,13 @@ func serve(store: Store, socket: String, access: @escaping @Sendable () -> PeerP
     }
     if networkTime { check.start() }
     let session = SessionGuardCache()
+    // The session's user: the owner in production, the dev daemon's own user.
+    let user = { @Sendable () -> UInt32? in
+        let policy = access()
+        return policy.owner ?? (policy.daemonUID == 0 ? nil : policy.daemonUID)
+    }
     let watch = ProcessWatch(queue: service.queue, backstop: .linux(onlyUID: onlyUID, session: session), session: session,
-                             now: time.now, stopped: { service.recordStop($0) }) { service.backstopInputs() }
+                             user: user, now: time.now, stopped: { service.recordStop($0) }) { service.backstopInputs() }
     // The heartbeat tells the next start how long the daemon was not running.
     let heartbeat = DispatchSource.makeTimerSource(queue: service.queue)
     heartbeat.schedule(deadline: .now() + Heartbeat.interval, repeating: Heartbeat.interval, leeway: .seconds(1))
@@ -147,8 +152,12 @@ case .production:
     mkdir((socket as NSString).deletingLastPathComponent, 0o755)
     let owner = { @Sendable in OwnerFile.read(directory: productionStore) }
     if owner() == nil { say("no owner set: only root is served (`corn-controld --set-owner USER`)") }
+    // The agent is the root-owned `corn-control-agent` installed next to this daemon.
+    let daemonPath = URL(fileURLWithPath: Bundle.main.executablePath ?? CommandLine.arguments[0]).resolvingSymlinksInPath().path
+    let agentPath = (daemonPath as NSString).deletingLastPathComponent + "/corn-control-agent"
+    say("usage reports are taken from \(agentPath) only")
     serve(store: Store(directory: productionStore), socket: socket,
-          access: { PeerPolicy(daemonUID: 0, owner: owner(), agent: .installed([])) },
+          access: { PeerPolicy(daemonUID: 0, owner: owner(), agent: .installed([agentPath])) },
           networkTime: true, watchBinary: true, system: true, presets: true, cooldown: productionCooldown)
 case let .devLauncher(directory), let .devServe(directory):
     // No launchd job to start here: the dev daemon runs in the foreground.
