@@ -151,7 +151,7 @@ accessibility bus or a Hyprland socket faked by the owner could show it other wi
 - Chromium rewrites its command line and environment (process titles), so only its accessibility switch is checked,
   in any word of its command line.
 - Measured in the VM test (software rendering): from a blocked page showing to its tab gone, Zen 0.2–0.5 s and
-  Chromium under 0.1 s; the idle agent about 1.5% of a CPU.
+  Chromium under 0.1 s; the idle agent 1.5–3% of a CPU with both browsers open.
 
 Limitations:
 
