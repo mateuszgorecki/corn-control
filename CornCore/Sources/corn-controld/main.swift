@@ -43,7 +43,8 @@ func serve(store: Store, socket: String, access: @escaping @Sendable () -> PeerP
         exit(1)
     }
     let paths = ResolverPaths.linux(store: store.directory)
-    let resolver = ResolverService(queue: service.queue, paths: paths, system: system ? LinuxResolverSystem(paths: paths) : nil,
+    let linux = system ? LinuxResolverSystem(paths: paths) : nil
+    let resolver = ResolverService(queue: service.queue, paths: paths, system: linux, cleanUp: linux.map { l in { try l.removeCache() } },
                                    cooldown: cooldown, instant: time.instant, uninstalled: { service.isUninstalled }) {
         service.resolverInputs()
     }

@@ -1,7 +1,7 @@
 import Foundation
 
 // The Linux side of the daemon's resolver, as plain text in and out: the nftables table, the systemd-resolved and
-// NetworkManager drop-ins, the pinned `/etc/resolv.conf` and what the tools print. `corn-controld`'s
+// NetworkManager drop-ins, `/etc/resolv.conf` and what the tools print. `corn-controld`'s
 // `LinuxResolverSystem` runs the commands; `ResolverGuard` decides when.
 
 extension ResolverNames {
@@ -26,9 +26,6 @@ extension ResolverPaths {
         p.resolverCache = linuxResolverCache
         return p
     }
-
-    /// The pinned `/etc/resolv.conf`'s original, kept until it is put back.
-    public var savedResolvConf: URL { directory.appendingPathComponent("resolv.conf.original.json") }
 }
 
 /// The nftables table the daemon loads: the macOS pf anchor's rules in a table of its own, on the output hook.
@@ -71,9 +68,15 @@ public enum NFTable {
     public static func isComplete(_ listing: String) -> Bool {
         listing.contains("hook output") && listing.contains("comment \"\(marker)\"")
     }
+
+    /// Whether a failed `nft list table` says the table doesn't exist (ENOENT); any other failure (nft missing, no
+    /// permission, a broken netlink socket) tells nothing about the table.
+    public static func saysAbsent(_ failedListing: String) -> Bool {
+        failedListing.contains("No such file or directory")
+    }
 }
 
-/// Configuration drop-ins and `/etc/resolv.conf`, recognised by their first line.
+/// The configuration drop-ins, recognised by their first line, and reading `/etc/resolv.conf`.
 public enum LinuxDNSFiles {
     public static let header = "# Managed by corn-controld; removed when DNS protection is off."
     /// Named to come last, so its settings win over the user's own drop-ins.
@@ -103,26 +106,23 @@ public enum LinuxDNSFiles {
 
         """
 
-    /// The pinned `/etc/resolv.conf`.
-    public static let resolvConf = """
-        \(header)
-        nameserver 127.0.0.1
-        options edns0 trust-ad
-
-        """
-
     /// Whether `contents` is a file the daemon wrote.
     public static func isOurs(_ contents: String) -> Bool {
         contents.hasPrefix(header + "\n")
     }
 
-    /// Whether every `nameserver` in a resolv.conf is a loopback address (systemd-resolved's stub, or ours): then
-    /// programs that read it ask a local resolver. A file without one counts as not local.
-    public static func onlyLoopback(_ resolvConf: String) -> Bool {
-        let servers = resolvConf.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+    /// The `nameserver` addresses of a resolv.conf, in order.
+    public static func nameservers(_ resolvConf: String) -> [String] {
+        resolvConf.split(whereSeparator: \.isNewline).compactMap { line -> String? in
             let f = line.split(whereSeparator: \.isWhitespace)
             return f.count >= 2 && f[0] == "nameserver" ? String(f[1]) : nil
         }
+    }
+
+    /// Whether every `nameserver` in a resolv.conf is a loopback address (systemd-resolved's stub, or ours): then
+    /// programs that read it ask a local resolver. A file without one counts as not local.
+    public static func onlyLoopback(_ resolvConf: String) -> Bool {
+        let servers = nameservers(resolvConf)
         return !servers.isEmpty && servers.allSatisfy { $0.hasPrefix("127.") || $0 == "::1" }
     }
 }
@@ -141,19 +141,6 @@ public enum ResolvectlDNS {
 
     /// Whether systemd-resolved asks the local resolver and nothing else.
     public static func usesOnlyLocal(_ output: String) -> Bool { global(output) == ["127.0.0.1"] }
-}
-
-/// What `/etc/resolv.conf` was before the daemon pinned it: a symlink (its target) or a file (its contents, mode).
-public struct SavedResolvConf: Codable, Hashable, Sendable {
-    public var link: String?
-    public var contents: String?
-    public var mode: Int?
-
-    public init(link: String? = nil, contents: String? = nil, mode: Int? = nil) {
-        self.link = link
-        self.contents = contents
-        self.mode = mode
-    }
 }
 
 /// Reading `ss -H -l -n -p -t -u 'sport = :53'`.
@@ -199,6 +186,12 @@ public enum DNSQuery {
         }
         let rcode = reply[3] & 0x0F
         return rcode == 0 || rcode == 3
+    }
+
+    /// Whether `reply` is a reply to query `id` at all, whatever its status: something serves DNS there, even if it
+    /// can't reach an upstream (SERVFAIL).
+    public static func replied(_ reply: [UInt8], id: UInt16) -> Bool {
+        reply.count >= 12 && reply[0] == UInt8(id >> 8) && reply[1] == UInt8(id & 0xFF) && reply[2] & 0x80 != 0
     }
 }
 

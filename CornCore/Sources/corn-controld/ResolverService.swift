@@ -28,7 +28,6 @@ final class ResolverService: @unchecked Sendable {
     private var inFlight: Set<ListSource> = []
     /// What the files on disk were rendered from; `nil` forces a render.
     private var rendered: (filters: [Filter], blockDomains: Set<String>)?
-    private let session: URLSession
     private var timer: DispatchSourceTimer?
 
     private let paths: ResolverPaths
@@ -53,15 +52,25 @@ final class ResolverService: @unchecked Sendable {
     private let guardDelay: TimeInterval?
     /// Called on `queue` after every guard pass (the daemon finishes a waiting uninstall from it).
     var onPass: (() -> Void)?
+    /// Starts a download and calls back with its outcome, on any queue; tests use a fake.
+    private let download: (URLRequest, @escaping @Sendable (ListFetch) -> Void) -> Void
+    /// Removes what the resolver keeps outside the store (Linux: the unit's cache) once it is down; throws while
+    /// anything is left. Runs on the guard's queue.
+    private let cleanUp: (() throws -> Void)?
+    /// Counts the teardowns; a download started before the latest one is dropped when it ends. On `queue`.
+    private var generation = 0
 
-    /// `system` nil: dev mode, only files are written. `cooldown`: how long a loosening change waits. `guardDelay`:
-    /// a test switch that holds every guard pass this long.
-    init(queue: DispatchQueue, paths: ResolverPaths, system: (any ResolverSystem)?,
+    /// `system` nil: dev mode, only files are written. `cleanUp`: what an uninstall removes outside the store once
+    /// the resolver is down. `cooldown`: how long a loosening change waits. `guardDelay`: a test switch that holds every
+    /// guard pass this long. `download`: nil downloads with a `URLSession`.
+    init(queue: DispatchQueue, paths: ResolverPaths, system: (any ResolverSystem)?, cleanUp: (() throws -> Void)? = nil,
          cooldown: TimeInterval = ResolverCooldown.standard, guardDelay: TimeInterval? = nil,
          instant: @escaping @Sendable () -> (date: Date, observed: TimeInterval),
          uninstalled: @escaping () -> Bool = { false },
+         download: ((URLRequest, @escaping @Sendable (ListFetch) -> Void) -> Void)? = nil,
          inputs: @escaping () -> (filters: [Filter], blockDomains: Set<String>)) {
         self.queue = queue
+        self.cleanUp = cleanUp
         self.uninstalled = uninstalled
         self.system = system
         self.guardDelay = guardDelay
@@ -82,7 +91,12 @@ final class ResolverService: @unchecked Sendable {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 300
-        session = URLSession(configuration: config)
+        let session = URLSession(configuration: config)
+        self.download = download ?? { request, done in
+            let task = session.dataTask(with: request)
+            task.delegate = CappedDownload(limit: ListCache.maxSize, done: done)
+            task.resume()
+        }
     }
 
     private func now() -> Date { instant().date }
@@ -159,16 +173,20 @@ final class ResolverService: @unchecked Sendable {
         takingDown = true
         lastGuardPass = now()
         queuedPass = nil
+        // Downloads still running would write the lists again once the store's side is gone.
+        generation += 1
+        inFlight = []
         let store = paths.directory.deletingLastPathComponent()
         guardQueue.async { [self] in
             resolverGuard.reconcile(settings: nil, at: now())
             let removed: Bool
             if resolverGuard.isDown {
                 do {
+                    try cleanUp?()
                     try Uninstall.remove(Uninstall.storeItems(store, resolver: paths), flags: system?.flags)
                     removed = true
                 } catch {
-                    say("can't remove the resolver's files: \(error)")
+                    say("can't remove the resolver's files or cache: \(error)")
                     removed = false
                 }
             } else {
@@ -309,15 +327,18 @@ final class ResolverService: @unchecked Sendable {
             if let modified = r.lastModified { request.setValue(modified, forHTTPHeaderField: "If-Modified-Since") }
         }
         inFlight.insert(source)
-        let task = session.dataTask(with: request)
-        task.delegate = CappedDownload(limit: ListCache.maxSize) { [weak self] result in
+        let started = generation
+        download(request) { [weak self] result in
             guard let self else { return }
-            self.queue.async { self.finish(source, result) }
+            self.queue.async { self.finish(source, result, started: started) }
         }
-        task.resume()
     }
 
-    private func finish(_ source: ListSource, _ result: ListFetch) {
+    private func finish(_ source: ListSource, _ result: ListFetch, started: Int) {
+        guard started == generation else {
+            say("list \(source.url): dropped a download from before the resolver was taken down")
+            return
+        }
         inFlight.remove(source)
         let outcome = cache.apply(result, for: source, at: now())
         if let problem = cache.indexError { say(problem) }

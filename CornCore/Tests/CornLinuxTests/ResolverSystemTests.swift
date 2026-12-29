@@ -11,10 +11,25 @@ final class FakeHost: Commands, @unchecked Sendable {
     var installed: Set<String> = [ResolverNames.linux.label]
     var table: String?
     var portHolders = ""
-    /// Whether the resolver answers once its unit runs.
+    /// Whether the resolver answers once its unit runs (false: hung, its unit still up).
     var resolverWorks = true
-    /// Commands that fail: the first words of the command line (`"nft -f"`, `"systemctl start"`).
+    /// Whether the resolver reaches its upstream (false: the machine is offline; it still answers names of its own).
+    var online = true
+    /// Whether systemd-resolved's stub answers while it runs.
+    var stubWorks = true
+    /// How many starts or restarts of systemd-resolved fail from now on, leaving it down.
+    var resolvedStartFailures = 0
+    /// systemd-resolved doesn't start while the daemon's drop-in is in place.
+    var resolvedFailsWithDropIn = false
+    /// What a failing `nft list` prints; `nil`: it works.
+    var nftListError: String?
+    /// The resolver unit's cache folder, which `systemctl clean` removes.
+    var cache: URL?
+    /// Commands that fail: the first words of the command line (`"nft -f"`, `"systemctl start"`). A start or restart
+    /// that fails leaves the unit down.
     var failing: Set<String> = []
+    /// The servers asked, in order.
+    var asked: [String] = []
     var log: [String] = []
     let binary: String
     /// systemd-resolved's drop-in, read when it restarts; `resolvectl dns` shows what it read.
@@ -23,7 +38,20 @@ final class FakeHost: Commands, @unchecked Sendable {
 
     init(binary: String) { self.binary = binary }
 
-    var answers: Bool { lock.withLock { active.contains(ResolverNames.linux.label) && resolverWorks } }
+    var answers: Bool { ask("127.0.0.1", .resolves) }
+
+    /// The resolver on 127.0.0.1, and systemd-resolved's stub on 127.0.0.53.
+    func ask(_ server: String, _ question: DNSQuestion) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        asked.append(server)
+        let resolver = active.contains(ResolverNames.linux.label) && resolverWorks
+        switch server {
+        case "127.0.0.1": return question == .anyReply ? resolver : resolver && online
+        case "127.0.0.53": return active.contains(LinuxResolverSystem.resolved) && stubWorks
+        default: return false
+        }
+    }
 
     func run(_ path: String, _ args: [String]) -> (status: Int32, output: String) {
         lock.lock()
@@ -31,7 +59,11 @@ final class FakeHost: Commands, @unchecked Sendable {
         let tool = URL(fileURLWithPath: path).lastPathComponent
         let line = ([tool] + args).joined(separator: " ")
         log.append(line)
-        if failing.contains(where: { line.hasPrefix($0) }) { return (1, "\(tool) failed on purpose") }
+        let starts = tool == "systemctl" && (args.first == "start" || args.first == "restart")
+        if failing.contains(where: { line.hasPrefix($0) }) {
+            if starts { active.remove(args[1]) }
+            return (1, "\(tool) failed on purpose")
+        }
         if path == binary { return args == ["-version"] ? (0, "2.1.5\n") : (0, "") }
         switch (tool, args.first) {
         case ("systemctl", "is-active"):
@@ -39,11 +71,20 @@ final class FakeHost: Commands, @unchecked Sendable {
         case ("systemctl", "show"):
             return (0, installed.contains(args.last!) ? "loaded\n" : "not-found\n")
         case ("systemctl", "start"), ("systemctl", "restart"):
-            active.insert(args[1])
             if args[1] == LinuxResolverSystem.resolved {
                 let pinned = resolvedDropIn.flatMap { try? String(contentsOf: $0, encoding: .utf8) }?.contains("DNS=127.0.0.1") == true
+                if resolvedStartFailures > 0 || (pinned && resolvedFailsWithDropIn) {
+                    resolvedStartFailures = max(0, resolvedStartFailures - 1)
+                    active.remove(args[1])
+                    return (1, "Job for systemd-resolved.service failed")
+                }
                 resolvedGlobal = pinned ? "127.0.0.1" : "10.0.2.3"
             }
+            active.insert(args[1])
+            return (0, "")
+        case ("systemctl", "clean"):
+            if active.contains(args.last!) { return (1, "Failed to clean runtime resources of unit: unit is running") }
+            if let cache { try? FileManager.default.removeItem(at: cache) }
             return (0, "")
         case ("resolvectl", "dns"):
             return (0, "Global: \(resolvedGlobal)\nLink 2 (eth0): 10.0.2.3\n")
@@ -55,7 +96,8 @@ final class FakeHost: Commands, @unchecked Sendable {
         case ("ss", _):
             return (0, portHolders)
         case ("nft", "list"):
-            return table.map { (0, $0) } ?? (1, "Error: No such file or directory")
+            if let nftListError { return (1, nftListError) }
+            return table.map { (0, $0) } ?? (1, "Error: No such file or directory\nlist table inet corn_control\n")
         case ("nft", "-c"):
             return (0, "")
         case ("nft", "-f"):
@@ -91,13 +133,17 @@ struct LinuxWorld {
         try FileManager.default.createSymbolicLink(atPath: etc.appendingPathComponent("resolv.conf").path, withDestinationPath: stub.path)
         var p = ResolverPaths.linux(store: dir.appendingPathComponent("store"))
         p.binary = dir.appendingPathComponent("bin/dnscrypt-proxy")
+        p.resolverCache = dir.appendingPathComponent("root/var/cache/corn-control-dns/public-resolvers.md")
+        try FileManager.default.createDirectory(at: p.resolverCache.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "cached list".write(to: p.resolverCache, atomically: true, encoding: .utf8)
         try FileManager.default.createDirectory(at: p.binary.deletingLastPathComponent(), withIntermediateDirectories: true)
         #expect(FileManager.default.createFile(atPath: p.binary.path, contents: Data(), attributes: [.posixPermissions: 0o755]))
         paths = p
         let host = FakeHost(binary: p.binary.path)
         self.host = host
-        system = LinuxResolverSystem(paths: p, root: dir.appendingPathComponent("root"), commands: host) { host.answers }
+        system = LinuxResolverSystem(paths: p, root: dir.appendingPathComponent("root"), commands: host) { host.ask($0, $1) }
         host.resolvedDropIn = system.resolvedDropIn
+        host.cache = p.resolverCache.deletingLastPathComponent()
     }
 
     func remove() { try? FileManager.default.removeItem(at: dir) }
@@ -107,6 +153,15 @@ struct LinuxWorld {
     var resolvConf: URL { system.resolvConf }
 
     func read(_ url: URL) -> String? { try? String(contentsOf: url, encoding: .utf8) }
+
+    /// Replaces the stub link in `/etc/resolv.conf` with a plain file.
+    func plainResolvConf(_ contents: String) throws {
+        try FileManager.default.removeItem(at: resolvConf)
+        try contents.write(to: resolvConf, atomically: true, encoding: .utf8)
+    }
+
+    /// The listing of a complete table of ours.
+    static let completeTable = "table inet corn_control {\n hook output\n comment \"\(NFTable.marker)\"\n}\n"
 
     /// The commands that change something, in order.
     var changes: [String] {
@@ -158,7 +213,7 @@ struct LinuxWorld {
         #expect(r.dropFirst() == ["[Resolve]", "DNS=", "DNS=127.0.0.1", "Domains=", "Domains=~.", "FallbackDNS=", "DNSOverTLS=no", "DNSSEC=no"])
         let nm = LinuxDNSFiles.networkManager.split(separator: "\n").map(String.init)
         #expect(nm.dropFirst() == ["[main]", "dns=none", "systemd-resolved=false"])
-        #expect(LinuxDNSFiles.isOurs(LinuxDNSFiles.resolvConf))
+        #expect(LinuxDNSFiles.isOurs(LinuxDNSFiles.resolved) && LinuxDNSFiles.isOurs(LinuxDNSFiles.networkManager))
         #expect(!LinuxDNSFiles.isOurs("[Resolve]\nDNS=192.0.2.1\n"))
         #expect(LinuxDNSFiles.dropInName == "zz-corn-control.conf")
     }
@@ -168,6 +223,14 @@ struct LinuxWorld {
         #expect(LinuxDNSFiles.onlyLoopback("nameserver 127.0.0.1\nnameserver ::1\n"))
         #expect(!LinuxDNSFiles.onlyLoopback("nameserver 127.0.0.53\nnameserver 192.0.2.1\n"))
         #expect(!LinuxDNSFiles.onlyLoopback("search example\n"))
+        #expect(LinuxDNSFiles.nameservers("# x\nnameserver 192.0.2.1\nsearch lan\nnameserver ::1\nnameserver\n") == ["192.0.2.1", "::1"])
+    }
+
+    @Test func onlyNftsNoSuchTableCountsAsAbsent() {
+        #expect(NFTable.saysAbsent("Error: No such file or directory\nlist table inet corn_control\n"))
+        #expect(!NFTable.saysAbsent("Error: Could not process rule: Operation not permitted"))
+        #expect(!NFTable.saysAbsent("The operation couldn’t be completed. (No such executable)"))
+        #expect(!NFTable.saysAbsent(""))
     }
 
     @Test func portHoldersAreThoseThatTake127001Port53() {
@@ -196,6 +259,12 @@ struct LinuxWorld {
         #expect(!DNSQuery.answered(header(0x01, 0x00), id: 0x1234), "a query, not a reply")
         #expect(!DNSQuery.answered(header(0x81, 0x80), id: 0x1235), "another query's reply")
         #expect(!DNSQuery.answered([0x12], id: 0x1234))
+        // Any reply at all shows something serves DNS there, even without an upstream.
+        #expect(DNSQuery.replied(header(0x81, 0x82), id: 0x1234))
+        #expect(DNSQuery.replied(header(0x81, 0x83), id: 0x1234))
+        #expect(!DNSQuery.replied(header(0x01, 0x00), id: 0x1234))
+        #expect(!DNSQuery.replied(header(0x81, 0x80), id: 0x1235))
+        #expect(!DNSQuery.replied([0x12, 0x34], id: 0x1234))
     }
 
     @Test func linuxPathsUseTheDistributionsBinaryAndKeepTheStoreRest() {
@@ -263,53 +332,110 @@ struct LinuxWorld {
         #expect(w.read(w.system.resolvedDropIn) == "[Resolve]\nDNS=192.0.2.9\n")
     }
 
-    @Test func withoutResolvedTheResolvConfLinkIsReplacedAndPutBack() throws {
+    @Test func anExistingDropInFolderKeepsItsMode() throws {
         let w = try LinuxWorld()
         defer { w.remove() }
-        w.host.active.remove(LinuxResolverSystem.resolved)
-        let target = w.dir.appendingPathComponent("root/run/NetworkManager/resolv.conf")
-        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try "nameserver 192.0.2.1\n".write(to: target, atomically: true, encoding: .utf8)
-        try FileManager.default.removeItem(at: w.resolvConf)
-        try FileManager.default.createSymbolicLink(atPath: w.resolvConf.path, withDestinationPath: target.path)
+        let folder = w.system.resolvedDropIn.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o775])
         #expect(try w.system.pinDNS())
-        #expect(w.read(w.system.resolvedDropIn) == nil, "no resolved, no drop-in for it")
-        #expect(w.read(w.system.networkManagerDropIn) == LinuxDNSFiles.networkManager)
-        #expect(w.read(w.resolvConf) == LinuxDNSFiles.resolvConf)
-        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: w.resolvConf.path)) == nil)
-        #expect(w.read(target) == "nameserver 192.0.2.1\n", "the link's target is not touched")
-        #expect(w.system.dnsPinned())
-        try w.system.unpinDNS()
-        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: w.resolvConf.path) == target.path)
-        #expect(w.read(w.system.networkManagerDropIn) == nil)
-        #expect(!w.system.dnsPinned())
+        #expect((try FileManager.default.attributesOfItem(atPath: folder.path)[.posixPermissions] as? Int) == 0o775)
     }
 
-    @Test func aPlainResolvConfComesBackWithItsContentsAndMode() throws {
+    @Test func aResolvedThatDoesntComeBackIsStartedOnceMore() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.resolvedStartFailures = 1
+        #expect(try w.system.pinDNS())
+        #expect(w.host.active.contains(LinuxResolverSystem.resolved))
+        #expect(w.changes.suffix(2) == ["systemctl restart systemd-resolved.service", "systemctl start systemd-resolved.service"])
+        #expect(w.read(w.system.resolvedDropIn) == LinuxDNSFiles.resolved)
+    }
+
+    @Test func aResolvedThatWontRunWithTheDropInsGetsThemTakenBack() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.resolvedFailsWithDropIn = true
+        #expect { try w.system.pinDNS() } throws: { "\($0)".contains("took them back and started it without them") }
+        #expect(!w.system.dnsPinned())
+        #expect(w.host.active.contains(LinuxResolverSystem.resolved), "resolved runs again, without the drop-ins")
+        #expect(w.host.resolvedGlobal == "10.0.2.3")
+    }
+
+    @Test func pinnedMeansTheServerInResolvConfAnswers() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.stubWorks = false
+        #expect { try w.system.pinDNS() } throws: { "\($0)".contains("system DNS doesn't answer (127.0.0.53") }
+        #expect(w.host.asked.last == "127.0.0.53")
+        w.host.stubWorks = true
+        #expect(try !w.system.pinDNS())
+    }
+
+    @Test func aResolvedThatWasDownBeforeIsLeftAloneAndNothingIsWritten() throws {
         let w = try LinuxWorld()
         defer { w.remove() }
         w.host.active.remove(LinuxResolverSystem.resolved)
-        try FileManager.default.removeItem(at: w.resolvConf)
-        #expect(FileManager.default.createFile(atPath: w.resolvConf.path, contents: Data("nameserver 192.0.2.1\n".utf8),
-                                               attributes: [.posixPermissions: 0o640]))
-        #expect(try w.system.pinDNS())
-        #expect(w.read(w.resolvConf) == LinuxDNSFiles.resolvConf)
-        try w.system.unpinDNS()
+        w.host.table = LinuxWorld.completeTable
+        #expect { try w.system.pinDNS() } throws: {
+            "\($0)".contains("DNS protection is off") && "\($0)".contains("systemd-resolved is not running")
+        }
+        #expect(!w.host.active.contains(LinuxResolverSystem.resolved))
+        #expect(w.read(w.system.networkManagerDropIn) == nil && w.read(w.system.resolvedDropIn) == nil)
+        #expect(w.changes == ["nft delete table inet corn_control"], "a table of ours would cut off the DNS in use")
+        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: w.resolvConf.path)) != nil, "resolv.conf stays")
+    }
+
+    @Test func aPlainResolvConfWithOtherServersChangesNothing() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        try w.plainResolvConf("nameserver 192.0.2.1\n")
+        #expect { try w.system.pinDNS() } throws: { "\($0)".contains("/etc/resolv.conf names 192.0.2.1, not systemd-resolved") }
+        #expect(w.read(w.system.networkManagerDropIn) == nil && w.read(w.system.resolvedDropIn) == nil)
         #expect(w.read(w.resolvConf) == "nameserver 192.0.2.1\n")
-        #expect(try FileManager.default.attributesOfItem(atPath: w.resolvConf.path)[.posixPermissions] as? Int == 0o640)
+        #expect(w.changes.isEmpty)
+        #expect(w.system.protectionGap() == nil)
     }
 
-    @Test func aResolvConfSomeoneElseReplacedIsNotOverwrittenOnRestore() throws {
+    @Test func withoutResolvedButAResolvConfOfTheResolverOnlyTheFirewallIsAGap() throws {
         let w = try LinuxWorld()
         defer { w.remove() }
         w.host.active.remove(LinuxResolverSystem.resolved)
-        try FileManager.default.removeItem(at: w.resolvConf)
-        try "nameserver 192.0.2.1\n".write(to: w.resolvConf, atomically: true, encoding: .utf8)
-        #expect(try w.system.pinDNS())
-        try "nameserver 192.0.2.7\n".write(to: w.resolvConf, atomically: true, encoding: .utf8)
-        try w.system.unpinDNS()
-        #expect(w.read(w.resolvConf) == "nameserver 192.0.2.7\n")
+        try w.plainResolvConf("nameserver 127.0.0.1\n")
+        #expect(try !w.system.pinDNS())
+        #expect(w.system.protectionGap()?.contains("only the firewall is on") == true)
+        #expect(w.changes.isEmpty)
         #expect(!w.system.dnsPinned())
+    }
+
+    @Test func aFailingNftListingIsNotAnAbsentTable() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.table = LinuxWorld.completeTable
+        w.host.nftListError = "Error: Could not process rule: Operation not permitted"
+        #expect(w.system.anchorPresent("corn_control"))
+        #expect(!w.system.anchorLoaded("corn_control"))
+        #expect { try w.system.unloadAnchor("corn_control") } throws: { "\($0)".contains("can't see whether the table") }
+        #expect(w.host.table != nil)
+        w.host.nftListError = nil
+        try w.system.unloadAnchor("corn_control")
+        #expect(!w.system.anchorPresent("corn_control"))
+    }
+
+    @Test func theCacheIsRemovedOnlyOnceTheUnitIsDownAndThenChecked() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        let folder = w.paths.resolverCache.deletingLastPathComponent()
+        w.host.active.insert(ResolverNames.linux.label)
+        #expect { try w.system.removeCache() } throws: { "\($0)".contains("systemctl clean") }
+        #expect(FileManager.default.fileExists(atPath: folder.path))
+        try w.system.unloadService(ResolverNames.linux.label)
+        #expect(FileManager.default.fileExists(atPath: folder.path), "stopping keeps the cache")
+        // A clean that reports success but leaves the folder is not taken at its word.
+        w.host.cache = nil
+        #expect { try w.system.removeCache() } throws: { "\($0)".contains("still there") }
+        w.host.cache = folder
+        try w.system.removeCache()
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
     }
 
     @Test func somethingElseOnPort53StartsNothing() throws {
@@ -395,14 +521,18 @@ struct LinuxWorld {
             ("corn-control-dns", false, false),   // -check rejects the config
             ("ss", false, false),
             ("systemctl start corn-control-dns", false, false),
-            ("systemctl restart systemd-resolved", true, false),
+            ("resolved", false, false),           // won't run with the drop-ins: they are taken back
             ("nft -c", true, false),
             ("nft -f", true, false),
         ]
         for c in cases {
             let w = try LinuxWorld()
             defer { w.remove() }
-            w.host.failing = [c.fail == "corn-control-dns" ? "dnscrypt-proxy -config" : c.fail]
+            if c.fail == "resolved" {
+                w.host.resolvedFailsWithDropIn = true
+            } else {
+                w.host.failing = [c.fail == "corn-control-dns" ? "dnscrypt-proxy -config" : c.fail]
+            }
             let g = w.newGuard()
             g.reconcile(settings: w.settings, at: t0)
             guard case .failed = g.state else {
@@ -413,8 +543,10 @@ struct LinuxWorld {
             #expect((w.host.table != nil) == c.table, "\(c.fail)")
             // Pinned only ever while the resolver answers: names still resolve.
             if c.pinned { #expect(w.host.answers, "\(c.fail)") }
+            #expect(w.host.active.contains(LinuxResolverSystem.resolved), "\(c.fail)")
             // The next pass, with the failure gone, finishes the job.
             w.host.failing = []
+            w.host.resolvedFailsWithDropIn = false
             g.reconcile(settings: w.settings, at: t0 + 30)
             #expect(g.state == .running, "\(c.fail)")
             #expect(w.host.table != nil && w.system.dnsPinned(), "\(c.fail)")
@@ -449,6 +581,111 @@ struct LinuxWorld {
         g.reconcile(settings: w.settings, at: t0 + 30)
         #expect(w.changes == ["systemctl start corn-control-dns.service"])
         #expect(g.state == .running)
+    }
+
+    @Test func aResolvedThatWontRunWithTheDropInsIsNeverReportedRunning() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.resolvedFailsWithDropIn = true
+        let g = w.newGuard()
+        for i in 0..<3 {
+            g.reconcile(settings: w.settings, at: t0 + Double(30 * i))
+            #expect(g.state != .running, "pass \(i)")
+            #expect(w.host.active.contains(LinuxResolverSystem.resolved), "pass \(i)")
+            #expect(!w.system.dnsPinned() && w.host.table == nil, "pass \(i)")
+        }
+    }
+
+    @Test func aResolvedThatGoesDownWhilePinnedIsStartedAgain() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        w.host.active.remove(LinuxResolverSystem.resolved)
+        w.host.log = []
+        g.reconcile(settings: w.settings, at: t0 + 30)
+        #expect(w.changes == ["systemctl restart systemd-resolved.service"])
+        #expect(g.state == .running)
+    }
+
+    @Test func aHungResolverIsRestartedAfterThreePassesAndIsNotReportedRunning() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        #expect(g.state == .running)
+        w.host.resolverWorks = false
+        w.host.log = []
+        for i in 1...2 {
+            g.reconcile(settings: w.settings, at: t0 + Double(30 * i))
+            #expect(g.state == .failed("the resolver doesn't answer on 127.0.0.1:53"), "pass \(i)")
+            #expect(w.changes.isEmpty, "pass \(i)")
+        }
+        g.reconcile(settings: w.settings, at: t0 + 90)
+        #expect(w.changes == ["systemctl restart corn-control-dns.service"])
+        #expect(g.state != .running)
+        // System DNS stays pinned and the firewall on: protection fails closed while the resolver is repaired.
+        #expect(w.system.dnsPinned() && w.host.table != nil)
+        w.host.resolverWorks = true
+        g.reconcile(settings: w.settings, at: t0 + 120)
+        #expect(g.state == .running)
+    }
+
+    @Test func beingOfflineIsNoReasonToRestart() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        w.host.online = false
+        w.host.log = []
+        for i in 1...6 { g.reconcile(settings: w.settings, at: t0 + Double(30 * i)) }
+        #expect(w.changes.isEmpty)
+        #expect(g.state == .running)
+        #expect(w.system.dnsPinned() && w.host.table != nil)
+    }
+
+    @Test func aFailingNftListingKeepsTakingDownDue() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        w.host.nftListError = "Error: Could not process rule: Operation not permitted"
+        g.reconcile(settings: nil, at: t0 + 30)
+        #expect(!g.isDown)
+        #expect(w.host.table != nil)
+        // Nothing after the table went either: the resolver and the drop-ins stay, so the table can't cut off DNS.
+        #expect(w.system.dnsPinned() && w.host.active.contains(ResolverNames.linux.label))
+        w.host.nftListError = nil
+        g.reconcile(settings: nil, at: t0 + 60)
+        #expect(g.isDown)
+        #expect(w.host.table == nil && !w.system.dnsPinned())
+    }
+
+    @Test func withoutResolvedTheFirewallLoadsWhereItCutsNothingOffAndStatusSaysSo() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.active.remove(LinuxResolverSystem.resolved)
+        try w.plainResolvConf("nameserver 127.0.0.1\n")
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        guard case let .failed(why) = g.state else { Issue.record("\(g.state)"); return }
+        #expect(why.contains("only the firewall is on"))
+        #expect(w.host.table != nil)
+        #expect(!w.system.dnsPinned())
+        #expect(w.changes == ["systemctl start corn-control-dns.service", "nft -f \(w.paths.anchorRules.path)"])
+    }
+
+    @Test func withoutResolvedAndOtherServersNothingLoadsAndStatusSaysWhy() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.active.remove(LinuxResolverSystem.resolved)
+        try w.plainResolvConf("nameserver 192.0.2.1\n")
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        guard case let .failed(why) = g.state else { Issue.record("\(g.state)"); return }
+        #expect(why.contains("DNS protection is off"))
+        #expect(w.host.table == nil && !w.system.dnsPinned())
+        #expect(w.changes == ["systemctl start corn-control-dns.service"])
     }
 
     @Test func turningOffTakesTheFirewallDownFirstThenDNSThenTheUnit() throws {
@@ -509,10 +746,14 @@ struct LinuxWorld {
         let w = try LinuxWorld()
         defer { w.remove() }
         w.newGuard().reconcile(settings: w.settings, at: t0)
-        // Stops after the table went: the resolved restart fails, as if the daemon were killed there.
-        w.host.failing = ["systemctl restart systemd-resolved"]
-        w.newGuard().reconcile(settings: nil, at: t0 + 5)
+        // Stops after the table went: resolved doesn't come back without the drop-ins, which go back, and the resolver
+        // stays up, so DNS keeps working until the next try.
+        w.host.failing = ["systemctl restart systemd-resolved", "systemctl start systemd-resolved"]
+        let first = w.newGuard()
+        first.reconcile(settings: nil, at: t0 + 5)
         #expect(w.host.table == nil)
+        #expect(w.system.dnsPinned() && w.host.active.contains(ResolverNames.linux.label))
+        #expect(!first.isDown)
         w.host.failing = []
         let g = w.newGuard()
         g.reconcile(settings: nil, at: t0 + 10)
