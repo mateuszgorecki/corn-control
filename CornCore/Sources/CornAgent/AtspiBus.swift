@@ -4,27 +4,39 @@ import Foundation
 /// connection and global caches that are not safe across threads, while every browser here gets a private
 /// connection on a queue of its own, so a browser that hangs holds up only its own reads.
 public enum AccessibilityBus {
-    /// The bus address the session's `org.a11y.Bus` gives out.
-    public static func address(timeout: TimeInterval = 2) throws -> String {
-        let session = try DBusConnection.session()
-        let reply = try session.call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", timeout: timeout)
+    /// A private connection to the accessibility bus, through the session bus's `org.a11y.Bus`; every step (both
+    /// connections, their registration, the address asked for) ends by `deadline`.
+    public static func open(until deadline: Date) throws -> DBusLink {
+        let session = try DBusConnection.open(address: DBusConnection.sessionAddress(), until: deadline)
+        let reply = try session.call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", timeout: try left(deadline))
         guard let address = reply.first?.string, !address.isEmpty else { throw DBusFailure.rejected("org.a11y.Bus gave no address") }
-        return address
+        return try DBusConnection.open(address: address, until: deadline)
     }
 
-    /// The applications registered on the bus (their bus names) with their process IDs.
-    public static func applications(_ bus: DBusConnection, timeout: TimeInterval = 1) throws -> [(bus: String, pid: Int32)] {
+    /// The bus name under which process `pid` is registered on the accessibility bus, `nil` when it isn't. Each
+    /// call waits at most `callLimit`, and all of them end by `deadline`.
+    public static func application(of pid: Int32, on bus: DBusCaller, until deadline: Date, callLimit: TimeInterval) throws -> String? {
         let reply = try bus.call("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root", "org.a11y.atspi.Accessible",
-                                 "GetChildren", timeout: timeout)
-        var out: [(String, Int32)] = []
+                                 "GetChildren", [], timeout: min(callLimit, try left(deadline)))
         for item in reply.first?.items ?? [] {
             guard let name = item.items?.first?.string, !name.isEmpty else { continue }
-            guard let pid = try? bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
-                                          "GetConnectionUnixProcessID", [.string(name)], timeout: timeout).first?.uint32
-            else { continue }
-            out.append((name, Int32(bitPattern: pid)))
+            let found: UInt32?
+            do {
+                found = try bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                     "GetConnectionUnixProcessID", [.string(name)], timeout: min(callLimit, try left(deadline))).first?.uint32
+            } catch DBusFailure.rejected(_) {
+                continue
+            }
+            if found.map({ Int32(bitPattern: $0) }) == pid { return name }
         }
-        return out
+        return nil
+    }
+
+    /// The time left until `deadline`; `DBusFailure.timedOut` when there is none.
+    static func left(_ deadline: Date) throws -> TimeInterval {
+        let left = deadline.timeIntervalSinceNow
+        guard left > 0 else { throw DBusFailure.timedOut("the read took longer than its limit") }
+        return left
     }
 }
 
@@ -43,6 +55,9 @@ public final class AtspiTree: AccessibleTree, @unchecked Sendable {
 
     /// Starts a read that may take at most `limit` seconds in all.
     public func begin(limit: TimeInterval) { deadline = Date().addingTimeInterval(limit) }
+
+    /// Starts a read that must end by `deadline`.
+    public func begin(until deadline: Date) { self.deadline = deadline }
 
     private func call(_ node: AccessibleRef, _ interface: String, _ method: String, _ arguments: [DBusArgument] = []) throws -> [DBusValue] {
         let left = deadline.timeIntervalSinceNow

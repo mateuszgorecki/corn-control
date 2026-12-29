@@ -110,8 +110,9 @@ public struct WindowReading: Hashable, Sendable {
         self.complete = complete
     }
 
-    /// The window shows a page, or demonstrably none (searched to the end without any document).
-    public var readable: Bool { pages.allSatisfy { $0.url != nil } && (complete || !pages.isEmpty) }
+    /// The window was searched to the end, and every page it shows has an address (or it shows none). A window
+    /// whose search hit a limit is read only for the blocked pages found in it, never as all it shows.
+    public var readable: Bool { complete && pages.allSatisfy { $0.url != nil } }
 }
 
 /// Reads the pages of a browser's windows from its accessibility tree. Only roles, states and the document's

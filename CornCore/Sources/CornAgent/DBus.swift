@@ -109,9 +109,14 @@ public protocol DBusCaller: AnyObject {
               _ arguments: [DBusArgument], timeout: TimeInterval) throws -> [DBusValue]
 }
 
+/// A connection that can tell whether it is still up (`DBusConnection`; tests answer from a fake).
+public protocol DBusLink: DBusCaller {
+    var connected: Bool { get }
+}
+
 /// One private connection to a D-Bus bus (libdbus, safe to use from any thread, but each connection here is used
 /// from one queue). Every call blocks for at most its time limit.
-public final class DBusConnection: DBusCaller, @unchecked Sendable {
+public final class DBusConnection: DBusLink, @unchecked Sendable {
     private let raw: OpaquePointer
     private static let threads: Void = { _ = dbus_threads_init_default() }()
 
@@ -125,26 +130,37 @@ public final class DBusConnection: DBusCaller, @unchecked Sendable {
         dbus_connection_unref(raw)
     }
 
-    /// A new private connection to the session bus.
-    public static func session() throws -> DBusConnection {
-        _ = threads
-        var error = DBusError()
-        dbus_error_init(&error)
-        defer { dbus_error_free(&error) }
-        guard let c = dbus_bus_get_private(DBUS_BUS_SESSION, &error) else { throw DBusFailure.gone(Self.text(error, "no session bus")) }
-        return DBusConnection(raw: c)
-    }
-
-    /// A new private connection to the bus at `address` (the accessibility bus), registered on it.
-    public static func open(address: String) throws -> DBusConnection {
+    /// A new private connection to the bus at `address`, registered on it (`Hello`); connecting, authenticating
+    /// and registering end by `deadline` (`DBusFailure.timedOut` otherwise), unlike libdbus's own registration,
+    /// which waits its default of 25 seconds.
+    public static func open(address: String, until deadline: Date) throws -> DBusConnection {
         _ = threads
         var error = DBusError()
         dbus_error_init(&error)
         defer { dbus_error_free(&error) }
         guard let c = dbus_connection_open_private(address, &error) else { throw DBusFailure.gone(Self.text(error, "can't connect")) }
         let connection = DBusConnection(raw: c)
-        guard dbus_bus_register(c, &error) != 0 else { throw DBusFailure.gone(Self.text(error, "can't register")) }
+        // libdbus waits for the handshake inside a call without any limit, so it is driven here in short steps.
+        while dbus_connection_get_is_authenticated(c) == 0 {
+            let left = deadline.timeIntervalSinceNow
+            guard left > 0 else { throw DBusFailure.timedOut("no handshake from the bus at \(address) in time") }
+            guard dbus_connection_read_write(c, Int32(max(1, min(50, left * 1000)))) != 0, connection.connected else {
+                throw DBusFailure.gone("the bus at \(address) closed the connection during the handshake")
+            }
+        }
+        let left = deadline.timeIntervalSinceNow
+        guard left > 0 else { throw DBusFailure.timedOut("the read took longer than its limit") }
+        guard let name = try connection.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello",
+                                             timeout: left).first?.string,
+              dbus_bus_set_unique_name(c, name) != 0
+        else { throw DBusFailure.rejected("can't register on \(address)") }
         return connection
+    }
+
+    /// The session bus's address: `DBUS_SESSION_BUS_ADDRESS`, else the systemd user session's socket.
+    public static func sessionAddress(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
+        if let address = environment["DBUS_SESSION_BUS_ADDRESS"], !address.isEmpty { return address }
+        return "unix:path=\(environment["XDG_RUNTIME_DIR"] ?? "/run/user/\(getuid())")/bus"
     }
 
     /// Whether the connection is still up.

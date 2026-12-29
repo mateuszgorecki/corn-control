@@ -33,12 +33,15 @@ public struct BrowserScan: Sendable {
 }
 
 /// Reads one browser process's windows over a private connection to the accessibility bus, on a queue of its own:
-/// a browser that hangs holds up only its own next read. Every read has a hard time limit (`readLimit`).
+/// a browser that hangs holds up only its own next read. Every read has a hard time limit (`readLimit`), which
+/// covers connecting to the bus and finding the browser on it as well.
 public final class BrowserSession: @unchecked Sendable {
     public let process: BrowserProcess
     private let queue: DispatchQueue
+    /// Opens a connection to the accessibility bus that is ready by the deadline given.
+    private let open: (Date) throws -> DBusLink
     /// Touched on `queue` only.
-    private var bus: DBusConnection?
+    private var bus: DBusLink?
     private var app: String?
     /// Reads in a row that found a window's blocked page but couldn't act yet (`PageAction.notYet`), by window.
     private var waiting: [AccessibleRef: Int] = [:]
@@ -46,9 +49,12 @@ public final class BrowserSession: @unchecked Sendable {
     /// The longest a whole read may take, and a single request within it.
     public static let readLimit: TimeInterval = 2
     public static let callLimit: TimeInterval = 0.75
+    /// This session's limit for a whole read (`readLimit`; tests shorten it).
+    var limit = BrowserSession.readLimit
 
-    public init(process: BrowserProcess) {
+    public init(process: BrowserProcess, open: @escaping (Date) throws -> DBusLink = AccessibilityBus.open(until:)) {
         self.process = process
+        self.open = open
         queue = DispatchQueue(label: "pl.mateusz.corncontrol.agent.browser.\(process.pid)")
     }
 
@@ -65,19 +71,20 @@ public final class BrowserSession: @unchecked Sendable {
     /// Runs `body` with the browser's tree on this session's queue (the agent's `--dump`).
     public func withTree<T>(_ body: (AccessibleRef, AtspiTree) throws -> T) throws -> T {
         try queue.sync {
-            let (bus, app) = try connect()
+            let deadline = Date().addingTimeInterval(30)
+            let (bus, app) = try connect(until: deadline)
             let tree = AtspiTree(bus: bus, callLimit: Self.callLimit)
-            tree.begin(limit: 30)
+            tree.begin(until: deadline)
             return try body(.root(of: app), tree)
         }
     }
 
-    /// The connection and the browser's bus name, looked up once and again after a failure.
-    private func connect() throws -> (DBusConnection, String) {
+    /// The connection and the browser's bus name, looked up once and again after a failure, by `deadline`.
+    private func connect(until deadline: Date) throws -> (DBusLink, String) {
         if let bus, bus.connected, let app { return (bus, app) }
-        let b = try bus.flatMap { $0.connected ? $0 : nil } ?? DBusConnection.open(address: AccessibilityBus.address())
+        let b = try bus.flatMap { $0.connected ? $0 : nil } ?? open(deadline)
         bus = b
-        guard let name = try AccessibilityBus.applications(b, timeout: Self.callLimit).first(where: { $0.pid == process.pid })?.bus else {
+        guard let name = try AccessibilityBus.application(of: process.pid, on: b, until: deadline, callLimit: Self.callLimit) else {
             throw NotRegistered()
         }
         app = name
@@ -86,12 +93,13 @@ public final class BrowserSession: @unchecked Sendable {
 
     struct NotRegistered: Error {}
 
-    private func scanNow(policy: EffectivePolicy, compositor: Compositor?, now: @escaping @Sendable () -> Date) -> BrowserScan {
+    /// One read and what it did, on `queue`.
+    func scanNow(policy: EffectivePolicy, compositor: Compositor?, now: @escaping @Sendable () -> Date) -> BrowserScan {
         let started = Date()
         do {
-            let (bus, app) = try connect()
+            let (bus, app) = try connect(until: started.addingTimeInterval(limit))
             let tree = AtspiTree(bus: bus, callLimit: Self.callLimit)
-            tree.begin(limit: Self.readLimit)
+            tree.begin(until: started.addingTimeInterval(limit))
             var result = BrowserScan(outcome: .answered)
             let windows = try TabReader.windows(app: .root(of: app), engine: process.engine, in: tree)
             result.windows = windows
@@ -101,7 +109,7 @@ public final class BrowserSession: @unchecked Sendable {
                 result.detail = why
             }
             let guardian = PageGuard(compositor: compositor, reread: { frame in
-                tree.begin(limit: Self.readLimit)
+                tree.begin(limit: self.limit)
                 return try TabReader.reread(frame, engine: self.process.engine, in: tree)
             }, blocked: { policy.blockingBlock(for: $0) != nil })
             let waited = waiting
@@ -156,8 +164,9 @@ public final class BrowserSession: @unchecked Sendable {
     }
 
     /// Why the windows read don't show what the browser shows, `nil` when they do: a window whose page address
-    /// can't be read or that wasn't searched to the end, windows without any document at all, or no window while
-    /// the compositor lists one of this process.
+    /// can't be read or that wasn't searched to the end (even if it showed pages: one may hide behind the limit),
+    /// windows without any document at all, or no window while the compositor lists one of this process. A
+    /// blocked page found in a window counts all the same: `scanNow` acts on it.
     func unreadable(_ windows: [WindowReading], compositor: Compositor?, tree: AccessibleTree? = nil) throws -> String? {
         if windows.isEmpty {
             let listed = (try? compositor?.windows().contains { $0.pid == process.pid }) ?? nil
