@@ -4,13 +4,16 @@ persistent overlay to the kernel line by editing the GRUB entry through QEMU's m
 console and runs Linux/vm-guest.sh: phase 1 (install, checks, a setup that a forced reboot interrupts), then phase 2
 after the reboot (recovery, kill -9 during setup, uninstall).
 
-Usage: vm-test.py ISO WORK OUT   WORK holds overlay.img and payload/ (served to the guest on 10.0.2.2:8099); OUT gets
-console.log. Exit 0 = both phases passed every check.
+With MODE `agent` it runs Linux/vm-agent.sh instead, one phase (A) without a reboot: the agent in a Hyprland session.
+
+Usage: vm-test.py ISO WORK OUT [MODE]   WORK holds overlay.img and payload/ (served to the guest on 10.0.2.2:8099); OUT
+gets console.log. Exit 0 = every phase passed every check.
 """
 import codecs, http.server, os, re, socket, socketserver, subprocess, sys, threading, time
 from functools import partial
 
 iso, work, out = sys.argv[1], sys.argv[2], sys.argv[3]
+mode = sys.argv[4] if len(sys.argv) > 4 else "dns"
 OVMF_CODE = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
 OVMF_VARS = "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
 SER, MON = f"{work}/ser.sock", f"{work}/mon.sock"
@@ -128,15 +131,20 @@ def boot():
     read(1)
 
 
-def run_phase(n, limit):
-    send(f"curl -fsS http://10.0.2.2:8099/vm-guest.sh -o /root/vm-guest.sh && bash /root/vm-guest.sh phase{n} 2>&1 | "
+def run_phase(n, limit, script="vm-guest.sh"):
+    send(f"curl -fsS http://10.0.2.2:8099/{script} -o /root/{script} && bash /root/{script} phase{n} 2>&1 | "
          f"tee /root/phase{n}.log\n")
     return wait(rf"PHASE{n} passed=(\d+) failed=(\d+)", limit, fresh=True)
 
 
 results = []
+phases = 1 if mode == "agent" else 2
 try:
     boot()
+    if mode == "agent":
+        m = run_phase("A", 3600, "vm-agent.sh")
+        results.append((int(m.group(1)), int(m.group(2))))
+        raise SystemExit(0)
     m = run_phase(1, 3600)
     results.append((int(m.group(1)), int(m.group(2))))
     # Phase 1 ends with a forced reboot in the middle of a setup, unless it stopped early.
@@ -146,7 +154,11 @@ try:
     m = run_phase(2, 3600)
     results.append((int(m.group(1)), int(m.group(2))))
     send("poweroff\n"); read(5)
+except SystemExit as e:
+    if e.code not in (0, None):
+        raise
 finally:
+    send("poweroff\n") if mode == "agent" else None
     qemu.terminate()
     try:
         qemu.wait(15)
@@ -156,5 +168,5 @@ finally:
 
 passed = sum(p for p, _ in results)
 failed = sum(f for _, f in results)
-print(f"\nvm-test: {passed} checks passed, {failed} failed, {len(results)}/2 phases ran", flush=True)
-sys.exit(0 if len(results) == 2 and failed == 0 else 1)
+print(f"\nvm-test: {passed} checks passed, {failed} failed, {len(results)}/{phases} phases ran", flush=True)
+sys.exit(0 if len(results) == phases and failed == 0 else 1)
