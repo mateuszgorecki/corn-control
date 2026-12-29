@@ -6,6 +6,9 @@
 #   - it starts and serves its socket; `cornctl import`, `list` and `status` work as the owner
 #   - a third user is refused
 #   - a copied binary under an active blocking block is closed within 5 s, an unblocked copy is left alone
+#   - also when it leads its own session: started with `setsid`, or through `exec` from a session-leading shell
+#   - a blocked binary in an app's own folder under /usr/lib is closed; a rule on /usr/bin (or /bin, a symlink to
+#     it) closes nothing, and `cornctl list` says so
 #   - a locked block refuses loosening
 #   - state (configuration and a pending unlock) survives a restart, also after `kill -9`
 #
@@ -99,21 +102,27 @@ out=$(as $stranger cornctl status 2>&1) && fail "a third user was served: $out"
 grep -q "answers only root and its owner" <<<"$out" || fail "the third user was not told why: $out"
 ok "a third user is refused"
 
-# A block that blocks all the time, under a delay lock, closing everything in one folder; and a rule imported
-# from macOS that can't match here.
-mkdir -p /home/owner/blocked /home/owner/free
+# A block that blocks all the time, under a delay lock, closing everything in one folder of the home folder and
+# in an app's own folder under /usr/lib; a rule imported from macOS that can't match here; and rules on folders the
+# whole system shares, which close nothing.
+mkdir -p /home/owner/blocked /home/owner/free /usr/lib/examplegame
 cat >/home/owner/config.json <<'EOF'
 {"version": 1, "filters": [], "blocks": [
   {"id": "00000000-0000-4000-8000-000000000001", "name": "Games", "enabled": true, "mode": "continuous",
    "web": [], "exceptions": [], "segments": [], "continuousBreak": {"none": {}}, "lock": {"delay": {"minutes": 60}},
-   "apps": [{"folder": {"path": "/home/owner/blocked"}}]},
+   "apps": [{"folder": {"path": "/home/owner/blocked"}}, {"folder": {"path": "/usr/lib/examplegame"}}]},
   {"id": "00000000-0000-4000-8000-000000000002", "name": "Mac only", "enabled": true, "mode": "continuous",
    "web": [], "exceptions": [], "segments": [], "continuousBreak": {"none": {}}, "lock": {"none": {}},
-   "apps": [{"bundle": {"id": "com.example.game", "path": "/Applications/Example Game.app"}}]}
+   "apps": [{"bundle": {"id": "com.example.game", "path": "/Applications/Example Game.app"}}]},
+  {"id": "00000000-0000-4000-8000-000000000003", "name": "Everything", "enabled": true, "mode": "continuous",
+   "web": [], "exceptions": [], "segments": [], "continuousBreak": {"none": {}}, "lock": {"none": {}},
+   "apps": [{"folder": {"path": "/usr/bin"}}, {"folder": {"path": "/bin"}}]}
 ]}
 EOF
 cp /usr/bin/sleep /home/owner/blocked/sleep
 cp /usr/bin/sleep /home/owner/free/sleep
+# Named `sleep`: the system's coreutils may be one program that picks its tool by its own name.
+cp /usr/bin/sleep /usr/lib/examplegame/sleep
 chown -R owner:owner /home/owner
 
 out=$(as $owner cornctl import --from /home/owner/config.json 2>&1) || fail "import refused: $out"
@@ -121,7 +130,12 @@ ok "cornctl import works as the owner"
 out=$(as $owner cornctl list 2>&1) || fail "list failed: $out"
 grep -q "Games" <<<"$out" || fail "list doesn't show the block: $out"
 grep -q "not enforced on Linux: Example Game.app" <<<"$out" || fail "list presents a macOS app rule as enforced: $out"
-ok "cornctl list works as the owner and marks the macOS rule"
+grep -q "not enforced on Linux: folder /usr/bin (a folder the whole system shares)" <<<"$out" \
+  || fail "list presents a rule on /usr/bin as enforced: $out"
+grep -q "not enforced on Linux: folder /bin (a folder the whole system shares)" <<<"$out" \
+  || fail "list presents a rule on /bin as enforced: $out"
+grep -q "not enforced on Linux: folder /usr/lib/examplegame" <<<"$out" && fail "list marks an app's own folder: $out"
+ok "cornctl list works as the owner and marks the rules that close nothing"
 out=$(as $owner cornctl status 2>&1) || fail "status failed: $out"
 grep -q "Games: blocking · locked" <<<"$out" || fail "status doesn't show the block blocking and locked: $out"
 ok "cornctl status works as the owner"
@@ -133,9 +147,44 @@ as $owner /home/owner/free/sleep 600 &
 free=$!
 ends_within $blocked 5 || fail "the blocked copy (pid $blocked) still runs after 5 s"
 ok "a copied binary under an active block is closed within 5 s"
+
+# Waits until process $1 leads its own session (field 6 of its stat line is its pid). A process that is already
+# gone counts: `setsid` comes before the blocked binary is exec'd, so it led its session when it was closed.
+leads_session() {
+  local end=$((SECONDS + 2)) sid
+  while [ $SECONDS -le "$end" ]; do
+    sid=$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f4) || true
+    [ -z "$sid" ] && ! alive "$1" && return 0
+    [ "$sid" = "$1" ] && return 0
+    sleep 0.05
+  done
+  return 1
+}
+# Started as the leader of its own session: `setsid` execs in place here (the background job doesn't lead a
+# process group), and a session-leading shell that execs the binary hands it its session.
+as $owner setsid /home/owner/blocked/sleep 600 &
+leader=$!
+as $owner setsid bash -c 'exec /home/owner/blocked/sleep 601' &
+execd=$!
+leads_session $leader || fail "the setsid copy (pid $leader) doesn't lead its session"
+leads_session $execd || fail "the exec'd copy (pid $execd) doesn't lead its session"
+ends_within $leader 5 || fail "the blocked copy started with setsid (pid $leader) still runs after 5 s"
+ok "a blocked copy started with setsid is closed within 5 s"
+ends_within $execd 5 || fail "the blocked copy exec'd from a session-leading shell (pid $execd) still runs after 5 s"
+ok "a blocked copy exec'd from a session-leading shell is closed within 5 s"
+
+as $owner /usr/lib/examplegame/sleep 600 &
+packaged=$!
+as $owner /usr/bin/sleep 600 &
+system=$!
+ends_within $packaged 5 || fail "the blocked binary in /usr/lib/examplegame (pid $packaged) still runs after 5 s"
+ok "a blocked binary in an app's folder under /usr/lib is closed within 5 s"
+
 sleep 3
 alive $free || fail "the unblocked copy was closed"
 ok "an unblocked copy is left alone"
+alive $system || fail "a rule on /usr/bin closed /usr/bin/sleep"
+ok "a rule on /usr/bin and /bin closes nothing"
 
 out=$(as $owner cornctl disable Games 2>&1) && fail "a locked block was disabled: $out"
 grep -q "refused" <<<"$out" || fail "the refusal doesn't say so: $out"
@@ -169,7 +218,7 @@ wait "$daemon" || true
 start_daemon
 check_state "kill -9"
 
-kill "$free" 2>/dev/null || true
+kill "$free" "$system" 2>/dev/null || true
 kill -TERM "$daemon"
 wait "$daemon" || true
 echo "--- daemon log ---"
