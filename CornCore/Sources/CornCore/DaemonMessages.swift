@@ -94,6 +94,8 @@ public struct StatusReport: Codable, Hashable, Sendable {
     public var agentReported: Bool?
     /// Why the daemon stays though a new executable is on disk; `nil` when it isn't waiting for that.
     public var updateWait: String?
+    /// The browsers the agent last said it sees (the Linux agent); `nil` from a daemon or agent that doesn't say.
+    public var agentBrowsers: [AgentBrowser]?
 
     public init(at: Date, blocks: [BlockStatus], usageReportsMissing: Bool = false, filters: [FilterStatus] = [],
                 resolver: ResolverStatus? = nil, clock: ClockTamper? = nil, agentSilentSince: Date? = nil,
@@ -119,7 +121,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case at, blocks, usageReportsMissing, filters, resolver, clock, agentSilentSince, browsersClosed, outages, uninstall,
-             commandLink, daemonVersion, agentVersion, agentReported, updateWait
+             commandLink, daemonVersion, agentVersion, agentReported, updateWait, agentBrowsers
     }
 
     /// A daemon that doesn't report the agent's silence or outages sends none.
@@ -139,6 +141,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
         daemonVersion = try c.decodeIfPresent(ComponentVersion.self, forKey: .daemonVersion)
         agentVersion = try c.decodeIfPresent(ComponentVersion.self, forKey: .agentVersion)
         agentReported = try c.decodeIfPresent(Bool.self, forKey: .agentReported)
+        agentBrowsers = try c.decodeIfPresent([AgentBrowser].self, forKey: .agentBrowsers)
         updateWait = try c.decodeIfPresent(String.self, forKey: .updateWait)
     }
 
@@ -152,6 +155,15 @@ public struct StatusReport: Codable, Hashable, Sendable {
         }
         lines += outages.map(\.summary)
         return lines
+    }
+
+    /// The agent's lines from a daemon that reports the browsers it sees (Linux): whether it runs, and each browser
+    /// with how its tabs are read; none from a daemon that doesn't say.
+    public var agentLines: [String] {
+        guard let agentBrowsers else { return agentReported == false ? ["agent: not running (no report since the daemon started)"] : [] }
+        guard agentSilentSince == nil else { return [] }
+        let head = "agent: running, \(agentBrowsers.count) browser\(agentBrowsers.count == 1 ? "" : "s")"
+        return [head + (agentBrowsers.isEmpty ? "" : ":")] + agentBrowsers.map(\.line)
     }
 
     /// The least allowance left among the active blocks counting one, `nil` when none counts.

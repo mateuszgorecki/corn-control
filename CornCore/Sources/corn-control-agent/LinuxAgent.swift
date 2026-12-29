@@ -1,0 +1,266 @@
+import CornAgent
+import CornCore
+import Foundation
+#if canImport(Glibc)
+import Glibc
+#endif
+
+/// Enforces the effective policy in the user's graphical session on Linux: reads the pages every browser window
+/// shows through AT-SPI, makes blocked ones go away (`PageGuard`), and closes browsers it can't read while a block
+/// needs to see paths or exceptions. Its usage reports are the daemon's heartbeat. Blocked apps are the daemon's.
+@MainActor
+final class LinuxAgent {
+    private struct Tracked {
+        var process: BrowserProcess
+        let session: BrowserSession
+        var tracker = TierTracker(tier: .accessibility)
+        var scanning = false
+        /// A read was answered, or it fell to closing.
+        var settled = false
+        var logged: TierState?
+        var front = FrontTabRecord()
+    }
+
+    private let feed: PolicyFeed
+    private let compositor: HyprlandSockets?
+    private let scanner = BrowserScanner()
+    private var browsers: [Int32: Tracked] = [:]
+    private var terminator: Terminator!
+    private var active: CompositorWindow?
+    private var enforced = false
+    private var lastMeter: Date?
+    private var counting: Set<UUID> = []
+    private var timers: [DispatchSourceTimer] = []
+    private var wakePending = false
+    private var notBrowsers: [String] = []
+
+    init(feed: PolicyFeed, compositor: HyprlandSockets?) {
+        self.feed = feed
+        self.compositor = compositor
+        terminator = Terminator(control: SignalControl()) { delay, work in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { work() } }
+        }
+    }
+
+    func start() {
+        feed.start()
+        let tick = DispatchSource.makeTimerSource(queue: .main)
+        tick.schedule(deadline: .now() + 0.5, repeating: 1, leeway: .milliseconds(100))
+        tick.setEventHandler { MainActor.assumeIsolated { self.tick() } }
+        tick.resume()
+        timers = [tick]
+        if let compositor {
+            compositor.watch { event in
+                DispatchQueue.main.async { MainActor.assumeIsolated { self.wake(event) } }
+            }
+            say("watching \(compositor.name) (\(compositor.folder() ?? "no instance yet"))")
+        } else {
+            say("no compositor the agent knows: blocked pages close their browser")
+        }
+        say("agent started")
+    }
+
+    /// A compositor event: reads the browsers soon (a tab switch or a page load changes the window title).
+    private func wake(_ event: CompositorEvent) {
+        if case .focus = event { refreshActive() }
+        guard !wakePending else { return }
+        wakePending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            MainActor.assumeIsolated {
+                self.wakePending = false
+                guard let policy = self.feed.policy(at: self.feed.now()) else { return }
+                self.scanAll(policy)
+            }
+        }
+    }
+
+    private func refreshActive() {
+        active = try? compositor?.activeWindow()
+    }
+
+    private func tick() {
+        if OwnExecutable.replaced() {
+            say("a new corn-control-agent is on disk: exiting so systemd starts it")
+            feed.flush(final: true) { _ in exit(0) }
+            return
+        }
+        let now = feed.now()
+        guard let policy = feed.policy(at: now) else { return }
+        refreshActive()
+        refreshBrowsers(policy)
+        closeUnreadable(policy)
+        scanAll(policy)
+        meter(policy, at: now)
+        report()
+    }
+
+    // MARK: Browsers
+
+    private func refreshBrowsers(_ policy: EffectivePolicy) {
+        let listed = policy.configuration.notBrowsers
+        if listed != notBrowsers { notBrowsers = listed }
+        var running = Set<Int32>()
+        for p in scanner.scan(notBrowsers: notBrowsers) {
+            running.insert(p.pid)
+            if let known = browsers[p.pid], known.process.started == p.started { continue }
+            browsers[p.pid] = Tracked(process: p, session: BrowserSession(process: p))
+            say("browser \(p.name) (pid \(p.pid), \(p.engine?.rawValue ?? "engine unknown")) seen"
+                + (p.missingSettings.map { ": \($0)" } ?? ""))
+        }
+        browsers = browsers.filter { running.contains($0.key) }
+        feed.setBrowsers(Set(browsers.values.map(\.process.executable)))
+    }
+
+    private func scanAll(_ policy: EffectivePolicy) {
+        guard policy.hasWebRules else { return }
+        for (pid, b) in browsers where !b.scanning && !b.tracker.state.isUnavailable {
+            browsers[pid]?.scanning = true
+            b.session.scan(policy: policy, compositor: compositor, now: { [feed] in feed.now() }) { result in
+                MainActor.assumeIsolated { self.finished(pid: pid, started: b.process.started, result) }
+            }
+        }
+    }
+
+    private func finished(pid: Int32, started: UInt64, _ result: BrowserScan) {
+        guard var b = browsers[pid], b.process.started == started else { return }
+        b.scanning = false
+        if let outcome = result.outcome {
+            if outcome == .unreadable, let missing = b.process.missingSettings {
+                // Started without the settings AT-SPI needs: no later read will show more.
+                b.tracker = TierTracker(tier: .accessibility, state: .unavailable("\(missing) (\(result.detail ?? "unreadable"))"))
+            } else {
+                b.tracker.record(outcome)
+            }
+            if outcome == .answered || b.tracker.state.isUnavailable { b.settled = true }
+        }
+        if b.tracker.state != b.logged {
+            b.logged = b.tracker.state
+            say("\(b.process.name) (pid \(pid)): \(Self.reading(b.tracker.state))" + (result.detail.map { " (\($0))" } ?? ""))
+        }
+        recordFront(&b, result)
+        for note in result.notes {
+            switch note.action {
+            case .moved: continue
+            case let .closedTab(window):
+                say("closed a tab of \(b.process.name) (pid \(pid), window \(window)): \(note.url) by rule \(note.rule) of \"\(note.block)\", "
+                    + "\(Self.ms(note.took)) after the read began (read \(Self.ms(result.readTime)))")
+            case let .closeBrowser(why):
+                say("closing \(b.process.name) (pid \(pid)): \(note.url) by rule \(note.rule) of \"\(note.block)\" didn't go (\(why))")
+            }
+        }
+        for stop in result.stops { feed.noteStop(stop) }
+        browsers[pid] = b
+        if result.closeBrowser != nil { terminator.close(pid: pid) }
+        markEnforcedOnce()
+    }
+
+    /// The front tab for the meter: the page of the window that has focus, when it is this browser's.
+    private func recordFront(_ b: inout Tracked, _ result: BrowserScan) {
+        guard result.outcome != nil, let active, active.pid == b.process.pid else { return }
+        let matching = result.windows.filter { $0.title == active.title }
+        let window = matching.count == 1 ? matching[0] : (result.windows.count == 1 ? result.windows[0] : nil)
+        guard let window, window.readable, window.pages.count <= 1 else { return }
+        b.front.record(read: true, url: window.pages.first?.url, at: feed.now())
+    }
+
+    /// Closes browsers no read can see into while a block needs to see paths or exceptions.
+    private func closeUnreadable(_ policy: EffectivePolicy) {
+        let processes = browsers.values.map { b in
+            RunningProcess(pid: b.process.pid, name: b.process.name,
+                           identity: AppIdentity(bundleID: nil, path: b.process.executable, executablePath: b.process.executable),
+                           browser: b.tracker.state)
+        }
+        for order in ClosePlanner.orders(for: processes, policy: policy) {
+            guard case let .unreadableBrowser(why) = order.reason, terminator.close(pid: order.pid) else { continue }
+            say("closing browser \(order.name) (pid \(order.pid)): can't read its pages (\(why)) while a block with paths or exceptions is active")
+            if let b = browsers[order.pid],
+               let stop = order.stop(identity: AppIdentity(bundleID: nil, path: b.process.executable, executablePath: b.process.executable),
+                                     policy: policy, at: feed.now()) {
+                feed.noteStop(stop)
+            }
+        }
+    }
+
+    /// Tells the feed once every browser was read (or falls to closing): reports count as liveness from then on.
+    private func markEnforcedOnce() {
+        guard !enforced, browsers.values.allSatisfy(\.settled) else { return }
+        enforced = true
+        say("enforced once (\(browsers.count) browsers read): reports count as liveness from now on")
+        feed.markEnforced()
+    }
+
+    // MARK: Metering and reports
+
+    /// Counts allowances for the focused window's program or page. Idle time comes with the next stage: until then
+    /// the user always counts as active, which counts more, never less.
+    private func meter(_ policy: EffectivePolicy, at now: Date) {
+        if !enforced, browsers.isEmpty { markEnforcedOnce() }
+        let elapsed = lastMeter.map { now.timeIntervalSince($0) } ?? 0
+        lastMeter = now
+        var app: AppIdentity?
+        var url: String?
+        var unreadable = false
+        if let active, let exe = try? FileManager.default.destinationOfSymbolicLink(atPath: "/proc/\(active.pid)/exe") {
+            app = AppIdentity(bundleID: nil, path: exe, executablePath: exe)
+            if let b = browsers[active.pid] {
+                switch b.front.reading(at: now, tier: b.tracker.state.isUnavailable ? .close : .accessibility) {
+                case let .present(u): url = u
+                case .absent: break
+                case .unreadable: unreadable = true
+                }
+            }
+        }
+        let counted = feed.meter(elapsed: elapsed, idle: 0, app: app, url: url, tabUnreadable: unreadable, policy: policy)
+        guard counted != counting else { return }
+        counting = counted
+        let names = policy.active.filter { counted.contains($0.block.id) }.map(\.block.name)
+        say(names.isEmpty ? "counting no allowance" : "counting allowance of \(names.joined(separator: ", "))")
+    }
+
+    private func report() {
+        feed.setSeen(browsers.values.sorted { $0.process.pid < $1.process.pid }.map { b in
+            AgentBrowser(name: b.process.name, pid: b.process.pid, reading: Self.reading(b.tracker.state),
+                         unreadable: b.tracker.state.isUnavailable)
+        })
+    }
+
+    static func reading(_ state: TierState) -> String {
+        switch state {
+        case .pending: "waiting for the first read"
+        case .working: "reading its pages through AT-SPI"
+        case let .unavailable(why): "unreadable: \(why)"
+        }
+    }
+
+    static func ms(_ t: TimeInterval) -> String { "\(Int((t * 1000).rounded())) ms" }
+}
+
+/// `ProcessControl` over signals, for the browsers the agent closes. A pid is signalled only while it still runs
+/// the process it was asked to close (same start time).
+@MainActor
+struct SignalControl: ProcessControl {
+    private static var started: [Int32: UInt64] = [:]
+
+    func terminate(pid: Int32) {
+        Self.started[pid] = ProcessStart.ticks(pid)
+        kill(pid, SIGTERM)
+    }
+
+    func forceTerminate(pid: Int32) {
+        guard isRunning(pid: pid) else { return }
+        kill(pid, SIGKILL)
+        Self.started[pid] = nil
+    }
+
+    func isRunning(pid: Int32) -> Bool {
+        guard let then = Self.started[pid], let now = ProcessStart.ticks(pid) else { return false }
+        return then == now
+    }
+}
+
+enum OwnExecutable {
+    /// The agent's executable was replaced or removed since it started (an update).
+    static func replaced() -> Bool {
+        ((try? FileManager.default.destinationOfSymbolicLink(atPath: "/proc/self/exe")) ?? "").hasSuffix(" (deleted)")
+    }
+}

@@ -23,6 +23,9 @@ public struct UsageReport: Codable, Hashable, Sendable {
     /// Whether the agent has finished at least one full enforcement tick. `false` until then: such a report
     /// is not liveness and its browser list (not gathered yet) is ignored. `nil` from an agent that doesn't say.
     public var enforcing: Bool?
+    /// The browsers the agent reads and how (the Linux agent, for `cornctl status`); `nil` from an agent that
+    /// doesn't say.
+    public var seen: [AgentBrowser]?
 
     public init(seconds: [AllowancePeriod: TimeInterval], at: Date, browsers: [String]? = nil, stops: [StopEvent]? = nil,
                 agent: ComponentVersion? = nil, final: Bool? = nil, enforcing: Bool? = nil) {
@@ -37,7 +40,7 @@ public struct UsageReport: Codable, Hashable, Sendable {
         self.enforcing = enforcing
     }
 
-    enum CodingKeys: String, CodingKey { case seconds, at, browsers, stops, browserCloses, agent, final, enforcing }
+    enum CodingKeys: String, CodingKey { case seconds, at, browsers, stops, browserCloses, agent, final, enforcing, seen }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -49,6 +52,7 @@ public struct UsageReport: Codable, Hashable, Sendable {
         agent = try c.decodeIfPresent(ComponentVersion.self, forKey: .agent)
         final = try c.decodeIfPresent(Bool.self, forKey: .final)
         enforcing = try c.decodeIfPresent(Bool.self, forKey: .enforcing)
+        seen = try c.decodeIfPresent([AgentBrowser].self, forKey: .seen)
     }
 
     /// Every stop and closed browser the report brings.
@@ -57,6 +61,27 @@ public struct UsageReport: Codable, Hashable, Sendable {
     /// Whether the report shows an agent that runs and enforces, so the backstop stays off: neither a final
     /// report nor one sent before the agent's first full tick.
     public var showsLiveness: Bool { final != true && enforcing != false }
+}
+
+/// One browser the agent sees, and whether it can read its tabs.
+public struct AgentBrowser: Codable, Hashable, Sendable {
+    /// The executable's file name.
+    public var name: String
+    public var pid: Int32
+    /// How its tabs are read (`reading through AT-SPI`, `waiting for the first read`), or why they can't be.
+    public var reading: String
+    /// No way to read its tabs: it is closed while a block needs to see paths or exceptions.
+    public var unreadable: Bool
+
+    public init(name: String, pid: Int32, reading: String, unreadable: Bool) {
+        self.name = name
+        self.pid = pid
+        self.reading = reading
+        self.unreadable = unreadable
+    }
+
+    /// Its line in `cornctl status`.
+    public var line: String { "  \(name) (pid \(pid)): \(reading)" }
 }
 
 /// Limits the daemon puts on usage reports.

@@ -32,14 +32,20 @@ for target in package.targets {
     // On Linux `cornctl` reaches the daemon over its Unix socket instead of XPC.
     if target.name == "cornctl" { target.dependencies.append("CornSocket") }
 }
-// The Linux daemon: the socket (client and server) and `corn-controld`, which runs under systemd.
+// The Linux daemon: the socket (client and server) and `corn-controld`, which runs under systemd. The agent
+// `corn-control-agent` runs in the user's graphical session: it reads browser tabs through AT-SPI over D-Bus
+// (`libdbus-1`, the system's `libdbus-1-dev`) and the focused window from Hyprland.
 package.products += [
     .library(name: "CornSocket", targets: ["CornSocket"]),
     .executable(name: "corn-controld", targets: ["corn-controld"]),
+    .executable(name: "corn-control-agent", targets: ["corn-control-agent"]),
 ]
 package.targets += [
     .target(name: "CornSocket", dependencies: ["CornCore"]),
     .executableTarget(name: "corn-controld", dependencies: ["CornCore", "CornSocket"]),
-    .testTarget(name: "CornLinuxTests", dependencies: ["CornCore", "CornSocket", "corn-controld"]),
+    .systemLibrary(name: "CDBus", pkgConfig: "dbus-1", providers: [.apt(["libdbus-1-dev"]), .brew(["dbus"])]),
+    .target(name: "CornAgent", dependencies: ["CornCore", "CornSocket", "CDBus"]),
+    .executableTarget(name: "corn-control-agent", dependencies: ["CornCore", "CornSocket", "CornAgent"]),
+    .testTarget(name: "CornLinuxTests", dependencies: ["CornCore", "CornSocket", "corn-controld", "CornAgent"]),
 ]
 #endif

@@ -28,6 +28,8 @@ public final class PolicyFeed: @unchecked Sendable {
     private var timers: [DispatchSourceTimer] = []
     /// Bundle IDs of the browsers the agent knows, sent with every report once listed; every access holds `lock`.
     private var browsers: [String]?
+    /// The browsers the agent sees and how it reads them, sent with every report once set; every access holds `lock`.
+    private var seen: [AgentBrowser]?
     /// The agent has enforced once (`markEnforced`); every access holds `lock`.
     private var enforced = false
     /// The agent is terminating (a final flush was asked for): every report from then on is final, the periodic
@@ -92,6 +94,11 @@ public final class PolicyFeed: @unchecked Sendable {
     public func setBrowsers(_ ids: Set<String>) {
         let sorted = ids.sorted()
         lock.withLock { browsers = sorted }
+    }
+
+    /// The browsers to describe in the next reports (`UsageReport.seen`).
+    public func setSeen(_ browsers: [AgentBrowser]) {
+        lock.withLock { seen = browsers }
     }
 
     /// The agent has enforced once (`FirstEnforcement`): its reports count as liveness from now on.
@@ -163,13 +170,14 @@ public final class PolicyFeed: @unchecked Sendable {
             reportsFailing = true
             return false
         }
-        let (seconds, stops, browsers, enforced, final) = lock.withLock {
-            (account.takeReport(), account.stopsInFlight, browsers, enforced, terminating)
+        let (seconds, stops, browsers, enforced, final, seen) = lock.withLock {
+            (account.takeReport(), account.stopsInFlight, browsers, enforced, terminating, seen)
         }
         do {
-            let reply = try client.send(.reportUsage(UsageReport(seconds: seconds, at: now(), browsers: browsers,
-                                                                 stops: stops.isEmpty ? nil : stops, agent: version,
-                                                                 final: final ? true : nil, enforcing: enforced)))
+            var usage = UsageReport(seconds: seconds, at: now(), browsers: browsers, stops: stops.isEmpty ? nil : stops,
+                                    agent: version, final: final ? true : nil, enforcing: enforced)
+            usage.seen = seen
+            let reply = try client.send(.reportUsage(usage))
             if case let .failed(why) = reply {
                 // Not recorded: read the daemon's time again before the next try.
                 lock.withLock { anchorDoubted = true }
