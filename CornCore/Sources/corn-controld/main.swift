@@ -1,0 +1,126 @@
+import CornCore
+import CornSocket
+import Foundation
+#if canImport(Glibc)
+import Glibc
+#endif
+
+/// `corn-controld` on Linux: the root daemon, single source of truth for configuration, locks, schedule and
+/// trusted time; answers `cornctl` over a Unix socket and closes the applications an active block catches.
+///
+///     corn-controld                     production: root, under systemd (`Linux/corn-controld.service`), store in
+///                                       /var/lib/corn-control, socket /run/corn-control/daemon.sock
+///     corn-controld --set-owner USER    root: the one user besides root the production daemon serves
+///     corn-controld --dev DIR           dev: runs in the foreground as the current user, store and socket in DIR
+///         [--no-backstop]               dev test switch: no process backstop
+///         [--watch-binary]              Debug builds: exit when the executable is replaced, as production does
+///
+/// The macOS daemon is `Daemon/Sources`; this one shares its rules through `CornCore`.
+
+signal(SIGPIPE, SIG_IGN)
+
+/// The production store, root only.
+let productionStore = URL(fileURLWithPath: "/var/lib/corn-control", isDirectory: true)
+
+/// Serves `socket` from `store` until killed. `onlyUID` limits the process backstop to one user's processes (the
+/// unprivileged dev daemon); `backstop` false (a dev test switch) runs none. `networkTime` asks network time after
+/// a reboot (production only). `watchBinary` exits once an update replaced the executable on disk, so systemd
+/// starts the new one.
+func serve(store: Store, socket: String, access: @escaping @Sendable () -> PeerPolicy, onlyUID: UInt32? = nil,
+           backstop: Bool = true, networkTime: Bool = false, watchBinary: Bool = false) -> Never {
+    let time = TrustedTime(store: store)
+    let service: DaemonService
+    do {
+        service = try DaemonService(store: store, access: access, time: time)
+    } catch {
+        say("can't load the store in \(store.directory.path): \(error)")
+        exit(1)
+    }
+    let server: SocketServer
+    do {
+        server = try SocketServer(path: socket, admit: { service.admit($0) },
+                                  failure: { (try? DaemonWire.encode(DaemonReply.failed($0))) ?? Data() },
+                                  handle: { data, peer, reply in service.handle(data, from: peer, reply: reply) })
+    } catch {
+        say("can't serve \(socket): \(error)")
+        exit(1)
+    }
+    server.start()
+    let ticker = Ticker(queue: service.queue, now: time.now) { reason in service.tick(reason: reason) }
+    ticker.start()
+    let check = NetworkTimeCheck(queue: service.queue, time: time) { back in service.timeConfirmed(back: back) }
+    if networkTime { check.start() }
+    let session = SessionGuardCache()
+    let watch = ProcessWatch(queue: service.queue, backstop: .linux(onlyUID: onlyUID, session: session), session: session,
+                             now: time.now, stopped: { service.recordStop($0) }) { service.backstopInputs() }
+    // The heartbeat tells the next start how long the daemon was not running.
+    let heartbeat = DispatchSource.makeTimerSource(queue: service.queue)
+    heartbeat.schedule(deadline: .now() + Heartbeat.interval, repeating: Heartbeat.interval, leeway: .seconds(1))
+    heartbeat.setEventHandler { service.beat() }
+    heartbeat.resume()
+    if backstop {
+        watch.start()
+    } else {
+        say("test switch: process backstop off")
+    }
+    let update = BinaryWatcher(queue: service.queue) { service.exitForUpdate(noticed: $0) }
+    if watchBinary {
+        if update.watching {
+            update.start()
+            service.update = update
+        } else {
+            say("can't read my own executable: updates take effect at the next start")
+        }
+    }
+    say("corn-controld serving \(socket), store \(store.directory.path)")
+    withExtendedLifetime((server, ticker, watch, heartbeat, check, update)) { dispatchMain() }
+}
+
+func fail(_ message: String, code: Int32 = 2) -> Never {
+    FileHandle.standardError.write(Data("corn-controld: \(message)\n".utf8))
+    exit(code)
+}
+
+#if DEBUG
+    let isDebugBuild = true
+#else
+    let isDebugBuild = false
+#endif
+
+var arguments = Array(CommandLine.arguments.dropFirst())
+if arguments.first == "--set-owner" {
+    guard arguments.count == 2 else { fail("usage: corn-controld --set-owner USER") }
+    guard getuid() == 0 else { fail("--set-owner needs root") }
+    guard let uid = OwnerFile.uid(of: arguments[1]), uid != 0 else { fail("no user \(arguments[1]) other than root") }
+    do { try OwnerFile.write(uid, directory: productionStore) } catch { fail("\(error)", code: 1) }
+    print("corn-controld now serves root and uid \(uid) (restart not needed)")
+    exit(0)
+}
+
+let options: DaemonArguments
+do {
+    options = try DaemonArguments.parse(arguments, debug: isDebugBuild)
+} catch {
+    fail("\(error)")
+}
+if options.system || options.cooldown != nil || options.guardDelay != nil {
+    fail("--system, --cooldown and --guard-delay are about DNS filters, which the Linux daemon doesn't run yet")
+}
+switch options.mode {
+case .production:
+    guard getuid() == 0 else { fail("the production daemon runs as root (use --dev DIR for development)") }
+    let socket = DaemonSocket.production
+    mkdir((socket as NSString).deletingLastPathComponent, 0o755)
+    let owner = { @Sendable in OwnerFile.read(directory: productionStore) }
+    if owner() == nil { say("no owner set: only root is served (`corn-controld --set-owner USER`)") }
+    serve(store: Store(directory: productionStore), socket: socket,
+          access: { PeerPolicy(daemonUID: 0, owner: owner(), agent: .installed([])) },
+          networkTime: true, watchBinary: true)
+case let .devLauncher(directory), let .devServe(directory):
+    // No launchd job to start here: the dev daemon runs in the foreground.
+    let dir = URL(fileURLWithPath: directory, isDirectory: true)
+    let uid = getuid()
+    serve(store: Store(directory: dir), socket: DaemonSocket.dev(directory: dir),
+          access: { PeerPolicy(daemonUID: uid, owner: nil, agent: .anyClient) }, onlyUID: uid,
+          backstop: options.backstop, watchBinary: options.watchBinary)
+}
