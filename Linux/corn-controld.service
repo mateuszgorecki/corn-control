@@ -1,11 +1,12 @@
 # corn-control's root daemon on Linux: configuration, locks, schedule and trusted time; answers cornctl on
 # /run/corn-control/daemon.sock and closes the applications an active block catches.
 #
-# Install (as root): copy corn-controld and cornctl to /usr/local/bin, this file to /etc/systemd/system, then
+# Install (as root): copy corn-controld and cornctl to /usr/local/bin, this file and corn-control-dns.service to
+# /etc/systemd/system, install the distribution's dnscrypt-proxy and nftables, then
 #   corn-controld --set-owner USER && systemctl daemon-reload && systemctl enable --now corn-controld
 
 [Unit]
-Description=corn-control daemon (schedules, locks, app blocking)
+Description=corn-control daemon (schedules, locks, app blocking, DNS filters)
 Documentation=https://github.com/mateuszgorecki/corn-control
 After=local-fs.target
 
@@ -19,13 +20,23 @@ StateDirectory=corn-control
 StateDirectoryMode=0700
 RuntimeDirectory=corn-control
 RuntimeDirectoryMode=0755
+# The folder of the systemd-resolved drop-in, which a system may not have yet: made by a step outside the sandbox
+# before the daemon's own sandbox binds it writable (optional below, so this step's start doesn't need it), and
+# readable to systemd-resolved's own user despite the UMask. Only when it is missing: an existing one keeps its mode.
+ExecStartPre=+/usr/bin/sh -c 'test -d /etc/systemd/resolved.conf.d || install -d -m 0755 /etc/systemd/resolved.conf.d'
 
 # Hardening. The daemon must still see every process in /proc and signal other users' processes: it keeps
-# CAP_KILL and CAP_SYS_PTRACE (reading another user's /proc/PID/exe and fd needs it) and leaves /proc visible.
-CapabilityBoundingSet=CAP_KILL CAP_SYS_PTRACE
+# CAP_KILL and CAP_SYS_PTRACE (reading another user's /proc/PID/exe and fd links needs it) and leaves /proc
+# visible. CAP_DAC_READ_SEARCH lists another user's /proc/PID/fd, which is that user's and mode 0500: without it
+# the session guard can't see which process listens on the session's sockets, and `ss -p` can't name what holds
+# port 53. CAP_NET_ADMIN loads and removes its nftables table (inet corn_control).
+CapabilityBoundingSet=CAP_KILL CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_NET_ADMIN
 AmbientCapabilities=
 NoNewPrivileges=yes
 ProtectSystem=strict
+# Its drop-ins pin system DNS to the resolver: systemd-resolved's, and NetworkManager's where it is installed. The
+# resolver unit, systemd-resolved and NetworkManager are started and reloaded through systemctl (D-Bus, no file).
+ReadWritePaths=-/etc/systemd/resolved.conf.d -/etc/NetworkManager/conf.d
 ProtectHome=read-only
 PrivateTmp=yes
 PrivateDevices=yes
@@ -43,8 +54,8 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
-# Unix for the socket, IP for network time.
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Unix for the socket and systemctl, IP for network time, lists and the resolver probe, netlink for nft and ss.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 UMask=0077
 
 [Install]

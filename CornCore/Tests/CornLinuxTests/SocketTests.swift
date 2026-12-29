@@ -165,10 +165,10 @@ import Testing
         _ = try SocketServer(path: stale, admit: { _ in nil }, failure: { _ in Data() }, handle: { _, _, _ in })
     }
 
-    @Test func theDaemonAnswersAMalformedRequestAndRefusesFilters() throws {
+    @Test func theDaemonAnswersAMalformedRequestTakesFiltersAndRefusesTheMigration() throws {
         let store = Store(directory: folder.appendingPathComponent("store"))
         let service = try DaemonService(store: store, access: { PeerPolicy(daemonUID: getuid(), owner: nil, agent: .anyClient) },
-                                        time: TrustedTime(store: store))
+                                        time: TrustedTime(store: store), presets: true)
         let s = try SocketServer(path: path, admit: { service.admit($0) }, failure: { _ in Data() },
                                  handle: { service.handle($0, from: $1, reply: $2) })
         s.start()
@@ -177,8 +177,14 @@ import Testing
             Issue.record("no failure for a malformed request"); return
         }
         #expect(why.hasPrefix("bad request"))
-        guard case let .failed(filters) = try client.send(.refreshFilters) else { Issue.record("filters pretended to work"); return }
-        #expect(filters.contains("not available on Linux"))
+        guard case let .failed(migration) = try client.send(.migrateFromScript) else { Issue.record("the migration pretended to work"); return }
+        #expect(migration.contains("macOS only"))
+        // A store without filters got the built-in ones, as on macOS, and filter requests are served.
+        guard case let .snapshot(state) = try client.send(.snapshot) else { Issue.record("no snapshot"); return }
+        #expect(state.configuration.filters.map(\.id) == Filter.presets.map(\.id))
+        guard case .done = try client.send(.setFilterEnabled(filter: Filter.adsID.uuidString, enabled: true)) else {
+            Issue.record("a filter request was refused"); return
+        }
         guard case .status = try client.send(.status) else { Issue.record("no status"); return }
     }
 }

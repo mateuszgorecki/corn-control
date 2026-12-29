@@ -4,7 +4,7 @@ import Foundation
 
 /// Owns the state: serves socket requests, ticks the schedule and persists every change. All state is touched on
 /// `queue` only. The Linux counterpart of `Daemon/Sources/DaemonService.swift`, without the parts that are not on
-/// Linux yet: the DNS resolver and its filters, the migration from the script, uninstalling, the agent.
+/// Linux yet: browser policies, the migration from the macOS script, the agent.
 final class DaemonService: @unchecked Sendable {
     let queue = DispatchQueue(label: "pl.mateusz.corncontrol.daemon.state")
     private var controller: DaemonController
@@ -16,9 +16,14 @@ final class DaemonService: @unchecked Sendable {
     let time: TrustedTime
     /// Watches the executable for an update (when the daemon watches it at all).
     var update: BinaryWatcher?
+    /// Writes the resolver's files and keeps the resolver up; told about every change.
+    var resolver: ResolverService?
     private let version = ComponentVersion.current
+    /// Whether a store without filters gets the built-in ones (production).
+    private let presets: Bool
 
-    init(store: Store, access: @escaping @Sendable () -> PeerPolicy, time: TrustedTime) throws {
+    /// `presets` adds the built-in filters to a store that has no filters (the production daemon), as on macOS.
+    init(store: Store, access: @escaping @Sendable () -> PeerPolicy, time: TrustedTime, presets: Bool = false) throws {
         self.store = store
         self.access = access
         self.time = time
@@ -28,15 +33,50 @@ final class DaemonService: @unchecked Sendable {
         if let gap = beat.outages.last, gap.to == start.date { say(gap.summary) }
         let state = try store.load()
         var stats = BlockStats()
-        do { stats = try store.loadStats() } catch {
-            logError("can't read the statistics, starting them afresh: \(error)")
+        if state.isTombstone {
+            do { try store.removeStats() } catch { logError("can't remove the statistics: \(error)") }
+        } else {
+            do { stats = try store.loadStats() } catch {
+                logError("can't read the statistics, starting them afresh: \(error)")
+            }
         }
         controller = DaemonController(state: state, engine: LockEngine(clock: .system(), observed: start.observed),
                                       lastUsageReport: start.date, heartbeat: beat, stats: stats)
         do { try store.saveHeartbeat(beat) } catch {
             logError("can't save the heartbeat: \(error)")
         }
-        if state.isTombstone { say("the store holds an uninstalled state; `cornctl import` sets a configuration again") }
+        self.presets = presets
+        if state.isTombstone { say("uninstalled: setting nothing up (`cornctl uninstall --cancel` sets it up again)") }
+        addPresets(at: start.date)
+    }
+
+    /// Adds the built-in filters that are missing (none to the tombstone), in one saved change.
+    private func addPresets(at now: Date) {
+        let missing = presets ? controller.presetsToAdd : []
+        guard !missing.isEmpty else { return }
+        var config = controller.state.configuration
+        config.filters += missing
+        var rng = SystemRandomNumberGenerator()
+        let (reply, _) = controller.handle(.importConfiguration(config), at: now, rng: &rng) { [store] in try store.save($0) }
+        if case .done = reply {
+            say("added the built-in filters: \(missing.map(\.name).joined(separator: ", "))")
+        } else {
+            say("can't add the built-in filters (\(reply)); running without them")
+        }
+    }
+
+    /// The daemon is uninstalled (its state is the tombstone). Call on `queue`.
+    var isUninstalled: Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return controller.state.isTombstone
+    }
+
+    /// The filters and the pure domains of the blocks blocking now, for the resolver. Call on `queue`.
+    func resolverInputs() -> (filters: [Filter], blockDomains: Set<String>) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        // An uninstall aims the resolver at no filter: those that were on wait out their cooldown.
+        return (Uninstall.resolverFilters(controller.state.configuration.filters, phase: controller.state.uninstall),
+                controller.policy(at: now()).dnsDomains)
     }
 
     // MARK: Socket
@@ -85,16 +125,54 @@ final class DaemonService: @unchecked Sendable {
             }
         }
         if case .reportUsage = request { saveStats() }
+        if case .refreshFilters = request { resolver?.sync(refreshAll: true) }
         if case var .status(report) = answer {
+            report.resolver = resolver?.status()
             report.clock = time.tamper
             report.daemonVersion = version
             report.updateWait = update?.replaced == true ? updateExitPutOff : nil
+            if case .waiting(nil) = report.uninstall { report.uninstall = .waiting(until: resolver?.cooldownEnds) }
             return .status(report)
         }
         guard changed else { return answer }
+        if case .cancelUninstall = request, controller.state.uninstall == nil { addPresets(at: now()) }
+        resolver?.sync()
         if case .done = answer { say("change: \(request.summary)") }
         report()
+        if case .requestUninstall = request { finishUninstallIfReady() }
         return answer
+    }
+
+    // MARK: Uninstall
+
+    /// An uninstall that waits is being finished (the resolver is taking everything down).
+    private var finishing = false
+
+    /// Finishes a waiting uninstall once the resolver enforces no filter any more and everything is down: takes the
+    /// rest down, removes the resolver's side of the store and writes the tombstone. A locked block that became
+    /// active meanwhile drops the uninstall instead. Call on `queue`.
+    func finishUninstallIfReady() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard case .requested = controller.state.uninstall, !finishing else { return }
+        guard controller.uninstallRefusal(at: now()) == nil, let resolver else { return finishUninstall() }
+        guard resolver.uninstallReady else { return }
+        finishing = true
+        say("uninstall: nothing is enforced any more; taking everything down")
+        resolver.takeDown { [self] removed in
+            finishing = false
+            if removed { finishUninstall() }
+        }
+    }
+
+    private func finishUninstall() {
+        if let why = controller.finishUninstall(at: now(), removeStats: { [store] in try store.removeStats() },
+                                                persist: { [store] in try store.save($0) }) {
+            say(why)
+            resolver?.sync()
+        } else {
+            say("uninstalled: the unit can be disabled and the package removed")
+        }
+        report()
     }
 
     /// Trusted time now; hands the observed time of the same reading to the lock engine. Call on `queue`.
@@ -154,7 +232,7 @@ final class DaemonService: @unchecked Sendable {
     func exitForUpdate(noticed: TimeInterval) {
         dispatchPrecondition(condition: .onQueue(queue))
         refreshClock()
-        let outcome = UpdateHandoff.prepare(blocked: nil, drain: {}, now: { self.now() }, saves: [
+        let outcome = UpdateHandoff.prepare(blocked: nil, drain: { try resolver?.drainGuard() }, now: { self.now() }, saves: [
             ("the trusted clock", { _ in try self.time.saveOrThrow() }),
             ("the state", { _ in try self.store.save(self.controller.state) }),
             ("the heartbeat", { try self.store.saveHeartbeat(self.controller.updateExitHeartbeat(at: $0)) }),
@@ -194,6 +272,8 @@ final class DaemonService: @unchecked Sendable {
         controller.pruneStats(at: now)
         saveStats()
         report(reason: reason)
+        resolver?.sync()
+        finishUninstallIfReady()
     }
 
     /// Logs blocks whose activity changed since the last report.
@@ -207,17 +287,13 @@ final class DaemonService: @unchecked Sendable {
     }
 }
 
-/// What the Linux daemon doesn't do yet. DNS filters (with the resolver they need), taking over from the macOS
-/// script and uninstalling come with the DNS stage; their requests say so instead of pretending to work.
+/// What the Linux daemon doesn't do: taking over from the macOS script. Its request says so instead of pretending
+/// to work.
 enum LinuxScope {
     static func unavailable(_ request: DaemonRequest) -> String? {
         switch request {
-        case .saveFilter, .deleteFilter, .setFilterEnabled, .unlockFilter, .lockFilter, .refreshFilters:
-            "DNS filters are not available on Linux yet; nothing was changed"
         case .migrateFromScript:
             "taking over from corn-control-macos.sh is macOS only; nothing was changed"
-        case .requestUninstall, .cancelUninstall:
-            "uninstalling through corn-controld is not available on Linux yet; nothing was changed"
         default:
             nil
         }
@@ -232,6 +308,8 @@ extension DaemonRequest {
         case let .unlock(block, text): "unlock \(block)" + (text == nil ? "" : " (answer)")
         case let .saveBlock(block): "save \(block.name)"
         case let .deleteBlock(block): "delete \(block)"
+        case let .saveFilter(filter): "save filter \(filter.name)"
+        case let .unlockFilter(filter, text): "unlock filter \(filter)" + (text == nil ? "" : " (answer)")
         case .reportUsage: "usage report"
         default: "\(self)"
         }

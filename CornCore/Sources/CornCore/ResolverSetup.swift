@@ -17,9 +17,18 @@ public struct ResolverNames: Hashable, Sendable {
     }
 }
 
+/// Which system the resolver's files are written for: pf rules and a launchd plist, or an nftables table (the
+/// systemd unit is shipped, not written).
+public enum ResolverPlatform: Hashable, Sendable {
+    case macOS
+    case linux
+}
+
 /// Where the resolver's binary, generated files and runtime files live under the daemon's store.
 public struct ResolverPaths: Hashable, Sendable {
     public var names: ResolverNames
+    /// `.macOS` unless set (`ResolverPaths.linux`).
+    public var platform: ResolverPlatform = .macOS
     /// `<store>/resolver`: the list files, the config, the pf rules and the launchd plist.
     public var directory: URL
     public var binary: URL

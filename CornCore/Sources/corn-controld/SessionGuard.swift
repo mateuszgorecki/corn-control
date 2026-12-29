@@ -78,31 +78,52 @@ struct SessionGuard {
 }
 
 /// The session's sockets in `/proc/net/unix`: the Wayland display (`$XDG_RUNTIME_DIR/wayland-N`), the X server
-/// (`/tmp/.X11-unix/XN`, also abstract) and the session bus (`$XDG_RUNTIME_DIR/bus`).
+/// (`/tmp/.X11-unix/XN`, also abstract) and the session bus (`$XDG_RUNTIME_DIR/bus`). A compositor that names its
+/// Wayland socket otherwise (`WAYLAND_DISPLAY` not `wayland-N`) is recognised by what it does instead: it listens on
+/// a socket directly in a runtime folder and drives a display (holds a DRM primary node `/dev/dri/cardN` open; apps
+/// and games draw through render nodes). A nested compositor in a window drives no display and is spared only under
+/// the `wayland-N` name.
 enum SessionSockets {
     /// `__SO_ACCEPTCON` in the flags column: a listening socket.
     private static let listening: UInt32 = 0x10000
 
+    /// Listening sockets by what makes their holder a session process.
+    struct Listening: Equatable {
+        /// Session sockets by their name: holding one is enough.
+        var session: Set<UInt64> = []
+        /// Other sockets directly in a runtime folder: enough together with a display device.
+        var runtime: Set<UInt64> = []
+    }
+
     static func isSessionSocket(_ path: String) -> Bool {
         let p = path.hasPrefix("@") ? String(path.dropFirst()) : path
         if p.hasPrefix("/tmp/.X11-unix/X") { return Int(p.dropFirst("/tmp/.X11-unix/X".count)) != nil }
-        guard p.hasPrefix("/run/user/") else { return false }
-        let parts = p.split(separator: "/", omittingEmptySubsequences: true)
-        guard parts.count == 4, UInt32(parts[2]) != nil else { return false }
-        let name = parts[3]
-        return name == "bus" || (name.hasPrefix("wayland-") && !name.hasSuffix(".lock"))
+        guard let name = runtimeSocketName(p) else { return false }
+        return name == "bus" || name.hasPrefix("wayland-")
     }
 
-    /// The inodes of the listening session sockets in the text of `/proc/net/unix`.
-    static func listeningInodes(_ table: String) -> Set<UInt64> {
-        var out: Set<UInt64> = []
+    /// The name of a socket directly in `/run/user/<uid>/` (not a `.lock` file), or `nil`.
+    static func runtimeSocketName(_ path: String) -> Substring? {
+        guard path.hasPrefix("/run/user/") else { return nil }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: true)
+        guard parts.count == 4, UInt32(parts[2]) != nil, !parts[3].hasSuffix(".lock") else { return nil }
+        return parts[3]
+    }
+
+    /// The listening sockets in the text of `/proc/net/unix`.
+    static func listeningInodes(_ table: String) -> Listening {
+        var out = Listening()
         for line in table.split(separator: "\n").dropFirst() {
             let f = line.split(separator: " ", omittingEmptySubsequences: true)
             // Num RefCount Protocol Flags Type St Inode Path
-            guard f.count >= 8, let flags = UInt32(f[3], radix: 16), flags & listening != 0,
-                  let inode = UInt64(f[6]), isSessionSocket(f[7...].joined(separator: " "))
+            guard f.count >= 8, let flags = UInt32(f[3], radix: 16), flags & listening != 0, let inode = UInt64(f[6])
             else { continue }
-            out.insert(inode)
+            let path = f[7...].joined(separator: " ")
+            if isSessionSocket(path) {
+                out.session.insert(inode)
+            } else if runtimeSocketName(path) != nil {
+                out.runtime.insert(inode)
+            }
         }
         return out
     }
@@ -113,18 +134,37 @@ enum SessionSockets {
         return UInt64(link.dropFirst(8).dropLast())
     }
 
-    /// The pids that hold one of `inodes` open.
-    static func holders(of inodes: Set<UInt64>, proc: ProcFS) -> Set<Int32> {
-        guard !inodes.isEmpty else { return [] }
+    /// Whether an fd link is a display device, a DRM primary node (`/dev/dri/cardN`; render nodes don't count).
+    static func isDisplayDevice(link: String) -> Bool {
+        link.hasPrefix("/dev/dri/card") && Int(link.dropFirst("/dev/dri/card".count)) != nil
+    }
+
+    /// Whether a process with these fd links holds the session: a session socket, or a runtime socket together with
+    /// a display device.
+    static func holdsSession(links: [String], listening: Listening) -> Bool {
+        var runtime = false
+        var display = false
+        for link in links {
+            if let inode = inode(link: link) {
+                if listening.session.contains(inode) { return true }
+                if listening.runtime.contains(inode) { runtime = true }
+            } else if isDisplayDevice(link: link) {
+                display = true
+            }
+        }
+        return runtime && display
+    }
+
+    /// The pids that hold the session (`holdsSession`).
+    static func holders(of listening: Listening, proc: ProcFS) -> Set<Int32> {
+        guard !listening.session.isEmpty || !listening.runtime.isEmpty else { return [] }
         var out: Set<Int32> = []
         for pid in proc.pids() {
             let dir = "\(proc.root)/\(pid)/fd"
-            for fd in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] {
-                if let link = ProcFS.readLink("\(dir)/\(fd)"), let inode = inode(link: link), inodes.contains(inode) {
-                    out.insert(pid)
-                    break
-                }
+            let links = ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).compactMap {
+                ProcFS.readLink("\(dir)/\($0)")
             }
+            if holdsSession(links: links, listening: listening) { out.insert(pid) }
         }
         return out
     }
@@ -140,8 +180,8 @@ extension SessionGuard {
             list.append(Process(pid: pid, ppid: s.ppid, uid: ids.real, euid: ids.effective,
                                 path: proc.executable(pid)))
         }
-        let inodes = ProcFS.read("\(proc.root)/net/unix").map(SessionSockets.listeningInodes) ?? []
-        return SessionGuard(processes: list, listeners: SessionSockets.holders(of: inodes, proc: proc),
+        let listening = ProcFS.read("\(proc.root)/net/unix").map(SessionSockets.listeningInodes) ?? .init()
+        return SessionGuard(processes: list, listeners: SessionSockets.holders(of: listening, proc: proc),
                             initPath: proc.executable(1))
     }
 }

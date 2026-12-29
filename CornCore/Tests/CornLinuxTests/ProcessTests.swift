@@ -46,8 +46,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: folder) }
         // Named `sleep`: the system's coreutils may be one program that picks its tool by its own name.
         let copy = folder.appendingPathComponent("sleep")
-        let binary = try #require(FileManager.default.contents(atPath: "/usr/bin/sleep"))
-        #expect(FileManager.default.createFile(atPath: copy.path, contents: binary, attributes: [.posixPermissions: 0o755]))
+        try ExecutableCopy.make(from: "/usr/bin/sleep", to: copy)
         let child = Process()
         child.executableURL = copy
         child.arguments = ["10"]
@@ -229,9 +228,32 @@ import Testing
             0000000000000000: 00000002 00000000 00010000 0001 01 1005 /run/user/1000/pipewire-0
             0000000000000000: 00000002 00000000 00010000 0001 01 1006
             """
-        #expect(SessionSockets.listeningInodes(table) == [1001, 1003, 1004])
+        #expect(SessionSockets.listeningInodes(table) == .init(session: [1001, 1003, 1004], runtime: [1005]))
         #expect(SessionSockets.inode(link: "socket:[1001]") == 1001)
         #expect(SessionSockets.inode(link: "/dev/null") == nil)
+    }
+
+    /// A compositor whose Wayland socket has another name counts when it also drives a display; a nested one in a
+    /// window, or an app listening in the runtime folder, doesn't.
+    @Test func aCompositorWithAnotherSocketNameIsRecognisedByItsDisplay() {
+        let table = """
+            Num       RefCount Protocol Flags    Type St Inode Path
+            0000000000000000: 00000002 00000000 00010000 0001 01 2001 /run/user/1000/compositor-0
+            0000000000000000: 00000002 00000000 00010000 0001 01 2002 /run/user/1000/wayland-0
+            0000000000000000: 00000002 00000000 00010000 0001 01 2003 /run/user/1000/app/inner.sock
+            0000000000000000: 00000002 00000000 00010000 0001 01 2004 /run/user/1000/compositor-0.lock
+            """
+        let listening = SessionSockets.listeningInodes(table)
+        #expect(listening == .init(session: [2002], runtime: [2001]))
+        #expect(SessionSockets.holdsSession(links: ["socket:[2001]", "/dev/dri/card1"], listening: listening))
+        #expect(SessionSockets.holdsSession(links: ["/dev/dri/card0", "socket:[2001]"], listening: listening))
+        #expect(!SessionSockets.holdsSession(links: ["socket:[2001]", "/dev/dri/renderD128"], listening: listening))
+        #expect(!SessionSockets.holdsSession(links: ["socket:[2001]"], listening: listening))
+        #expect(!SessionSockets.holdsSession(links: ["/dev/dri/card0", "socket:[9999]"], listening: listening))
+        #expect(SessionSockets.holdsSession(links: ["socket:[2002]"], listening: listening))
+        #expect(!SessionSockets.isDisplayDevice(link: "/dev/dri/card0-HDMI-A-1"))
+        #expect(SessionSockets.runtimeSocketName("/run/user/1000/compositor-0") == "compositor-0")
+        #expect(SessionSockets.runtimeSocketName("/run/user/1000/compositor-0.lock") == nil)
     }
 
     @Test func systemAccounts() {

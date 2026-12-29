@@ -54,9 +54,12 @@ public enum Uninstall {
     /// What an uninstall removes from the store once everything is down: the resolver's files and binary,
     /// the list copies, the browser policies' copies and the cooldown. `state.json` (the tombstone) and
     /// `clock.json` stay.
+    /// The binary's folder only when it is in the store: on Linux the binary is the distribution's.
     public static func storeItems(_ store: URL, resolver: ResolverPaths) -> [URL] {
-        [resolver.directory, resolver.binary.deletingLastPathComponent(), store.appendingPathComponent("lists", isDirectory: true),
-         PolicyPaths(store: store).directory, resolver.cooldownState]
+        let bin = resolver.binary.deletingLastPathComponent()
+        let ownBinary = bin.standardizedFileURL.path.hasPrefix(store.standardizedFileURL.path + "/")
+        return [resolver.directory] + (ownBinary ? [bin] : []) + [store.appendingPathComponent("lists", isDirectory: true),
+                                                                  PolicyPaths(store: store).directory, resolver.cooldownState]
     }
 
     /// Removes `items` (files or folders), clearing the immutable flag of every file in them first; a

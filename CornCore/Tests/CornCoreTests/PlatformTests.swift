@@ -59,8 +59,7 @@ import Testing
     func copyOfSleep(in dir: URL) throws -> URL {
         // Named `sleep`: a multicall build of the tools picks what to do from its name.
         let copy = dir.appendingPathComponent("sleep")
-        try FileManager.default.copyItem(atPath: URL(fileURLWithPath: "/usr/bin/sleep").resolvingSymlinksInPath().path,
-                                         toPath: copy.path)
+        try ExecutableCopy.make(from: URL(fileURLWithPath: "/usr/bin/sleep").resolvingSymlinksInPath().path, to: copy)
         return copy
     }
 
@@ -70,7 +69,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: dir) }
         let file = try copyOfSleep(in: dir)
         let other = dir.appendingPathComponent("other")
-        try FileManager.default.copyItem(at: file, to: other)
+        try ExecutableCopy.make(from: file.path, to: other)
         try running(file) { pid in
             #expect(!RunningCode.changedOnDisk(pid: pid))
             #expect(rename(other.path, file.path) == 0)

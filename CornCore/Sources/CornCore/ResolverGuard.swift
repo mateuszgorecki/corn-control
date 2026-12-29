@@ -42,6 +42,24 @@ public protocol ResolverSystem: AnyObject {
     /// Releases an enable reference (`pfctl -X`); pf goes off when no reference is left.
     func releasePF(token: String) throws
     var flags: any FileFlags { get }
+    /// Whether DNS settings of the daemon are in place even without its service (Linux: a drop-in left by a crash or
+    /// a reboot), so taking down removes them anyway.
+    func dnsPinned() -> Bool
+    /// Whether anything answers on 127.0.0.1:53 at all, also while the machine is offline (Linux: a name the resolver
+    /// answers itself). `nil` where the system can't tell: a resolver that doesn't answer is then left as it is.
+    func resolverAlive() -> Bool?
+    /// Why protection is only partly in place although every step succeeded (Linux: system DNS can't be pinned, only
+    /// the firewall is on), or `nil`.
+    func protectionGap() -> String?
+}
+
+extension ResolverSystem {
+    /// macOS: the DNS settings are only ever taken down with the service.
+    public func dnsPinned() -> Bool { false }
+    /// macOS: a resolver that stops answering is not told from a machine that is offline.
+    public func resolverAlive() -> Bool? { nil }
+    /// macOS: every step that succeeds is in place.
+    public func protectionGap() -> String? { nil }
 }
 
 /// Keeps the daemon's resolver in step with the enforced resolver settings: writes the config, the pf
@@ -115,8 +133,16 @@ public final class ResolverGuard {
         try GuardedFile.write(Data(DnscryptConfig.render(settings, paths: paths).utf8), to: paths.config, flags: flags) {
             restartPending = true
         }
-        try GuardedFile.write(Data(ResolverJob.plist(paths: paths).utf8), to: paths.plist, flags: flags)
-        try GuardedFile.write(Data(PFAnchor.render(bootstrap: settings.bootstrap).utf8), to: paths.anchorRules, flags: flags) {
+        let rules: String
+        switch paths.platform {
+        case .macOS:
+            try GuardedFile.write(Data(ResolverJob.plist(paths: paths).utf8), to: paths.plist, flags: flags)
+            rules = PFAnchor.render(bootstrap: settings.bootstrap)
+        case .linux:
+            // The unit is shipped, not written; the firewall is the nftables table.
+            rules = NFTable.render(table: paths.names.anchor, bootstrap: settings.bootstrap)
+        }
+        try GuardedFile.write(Data(rules.utf8), to: paths.anchorRules, flags: flags) {
             anchorChanged = true
         }
     }
@@ -214,9 +240,24 @@ public final class ResolverGuard {
             reloadPending = false
         }
         guard system.resolverAnswers() else {
+            // Its unit was up the whole pass, yet nothing answers even a name it answers itself: hung, not offline.
+            if loaded, system.resolverAlive() == false {
+                deadPasses += 1
+                guard deadPasses >= restartAfterDeadPasses else {
+                    state = .failed("the resolver doesn't answer on 127.0.0.1:53")
+                    return
+                }
+                deadPasses = 0
+                say("nothing answered on 127.0.0.1:53 in \(restartAfterDeadPasses) passes in a row; restarting dnscrypt-proxy")
+                try system.restartService(label)
+                state = .failed("the resolver stopped answering on 127.0.0.1:53; restarted it")
+                return
+            }
+            deadPasses = 0
             if state != .running { state = .starting }
             return
         }
+        deadPasses = 0
         if try system.pinDNS() { say("pointed the network services' DNS at 127.0.0.1") }
         if anchorChanged || !system.anchorLoaded(paths.names.anchor) {
             try system.loadAnchor(paths.names.anchor, rules: paths.anchorRules)
@@ -239,8 +280,17 @@ public final class ResolverGuard {
             state = .failed("can't keep pf's enable reference on disk: \(error)")
             return
         }
+        if let gap = system.protectionGap() {
+            state = .failed(gap)
+            return
+        }
         state = .running
     }
+
+    /// Passes in a row in which the resolver's unit was up but nothing answered on 127.0.0.1:53 (`resolverAlive`).
+    private var deadPasses = 0
+    /// After this many such passes the resolver is restarted.
+    public var restartAfterDeadPasses = 3
 
     /// Saves what the guard holds only in memory (a pf enable reference whose save failed), so the daemon that
     /// starts next reads it from disk and can release it; throws while the disk doesn't take it. The daemon
@@ -258,6 +308,7 @@ public final class ResolverGuard {
         guard let system else { return true }
         guard let held = try? heldReferences(system) else { return false }
         return held.isEmpty && !system.serviceLoaded(paths.names.label) && !system.anchorPresent(paths.names.anchor)
+            && !system.dnsPinned()
     }
 
     /// Takes down pf, the DNS settings and the service (no enforced filter has resolver settings).
@@ -271,8 +322,11 @@ public final class ResolverGuard {
                 try system.unloadAnchor(anchor)
                 say("removed the pf anchor \(anchor)")
             }
-            if system.serviceLoaded(label) {
+            let loaded = system.serviceLoaded(label)
+            if loaded || system.dnsPinned() {
                 try system.unpinDNS()
+            }
+            if loaded {
                 try system.unloadService(label)
                 say("stopped dnscrypt-proxy")
             }

@@ -296,7 +296,11 @@ public struct ResolverStatus: Codable, Hashable, Sendable {
         case .starting: "starting"
         case .running: "running"
         case .noProtection: "off (no filter with resolver settings is on)"
+        #if os(Linux)
+        case let .scriptInstall(why): "not started: corn-control-arch.sh's resolver is installed (\(why))"
+        #else
         case let .scriptInstall(why): "not started: corn-control-macos.sh's resolver is installed (\(why))"
+        #endif
         case let .failed(why): "failed: \(why)"
         case let .migrating(step): "migrating from corn-control-macos.sh: \(step)"
         case let .migrationFailed(why): "migration from corn-control-macos.sh failed: \(why)"

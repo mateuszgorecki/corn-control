@@ -1,0 +1,54 @@
+# corn-control's DNS filter: the distribution's dnscrypt-proxy with the config corn-controld writes into its store.
+# corn-controld starts, restarts and stops it; it is never enabled, and the distribution's dnscrypt-proxy.service is
+# not touched.
+#
+# Install (as root) next to corn-controld.service: copy this file to /etc/systemd/system, then
+#   systemctl daemon-reload
+
+[Unit]
+Description=corn-control DNS filter (dnscrypt-proxy, run by corn-controld)
+Documentation=https://github.com/mateuszgorecki/corn-control
+After=network.target
+Before=nss-lookup.target
+Wants=nss-lookup.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/dnscrypt-proxy -config /var/lib/corn-control/resolver/dnscrypt-proxy.toml
+Restart=always
+RestartSec=1
+
+# Unprivileged as far as port 53 allows: a user of its own with only the right to bind it.
+DynamicUser=yes
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+# The store is root only: the resolver sees an empty /var/lib with just its folder, read only.
+TemporaryFileSystem=/var/lib
+BindReadOnlyPaths=/var/lib/corn-control/resolver
+# Where it keeps the public resolver list it downloads (removed with `systemctl clean`).
+CacheDirectory=corn-control-dns
+CacheDirectoryMode=0700
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# IP for DNS; netlink for the interfaces it listens on.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+UMask=0077
