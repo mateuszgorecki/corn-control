@@ -306,6 +306,75 @@ private func matches(_ s: String?, _ pattern: String) -> Bool { s?.range(of: pat
         #expect(w.policies("chrome") == nil && w.json(w.file("chrome")) != nil)
     }
 
+    @Test func aFileThatAlreadyEqualsOurContentStillKeepsItsKeysOverALaterShippedChange() throws {
+        let w = try PolicyWorld()
+        defer { w.remove() }
+        try w.write(#"{"policies": {"DisableTelemetry": true}}"#, to: w.shippedFirefox)
+        let first = w.makeGuard(["firefox"])
+        first.reconcile(protection: true)
+        let rendered = try #require(w.text(w.file("firefox")))
+        first.reconcile(protection: false)
+        #expect(w.text(w.file("firefox")) == nil)
+        // The user's file is byte for byte what the daemon would write now.
+        try w.write(rendered, to: w.file("firefox"))
+        let g = w.makeGuard(["firefox"])
+        g.reconcile(protection: true)
+        #expect(g.isTakenOver("firefox"))
+        #expect(w.exists(w.paths.userLayer("firefox")), "recorded although nothing needed writing")
+        try w.write(#"{"policies": {"DisableTelemetry": false, "Homepage": {"URL": "https://shipped.example"}}}"#, to: w.shippedFirefox)
+        g.reconcile(protection: true)
+        let p = try #require(w.policies("firefox"))
+        #expect(p["DisableTelemetry"] as? Bool == true, "the user's key keeps its place over the shipped one")
+        #expect((p["Homepage"] as? [String: Any])?["URL"] as? String == "https://shipped.example")
+        g.reconcile(protection: false)
+        #expect(w.text(w.file("firefox")) == rendered)
+    }
+
+    @Test func aLinkInPlaceOfTheFileIsReplacedOnRestoreAndNothingIsWrittenThroughIt() throws {
+        let w = try PolicyWorld()
+        defer { w.remove() }
+        let outside = w.dir.appendingPathComponent("outside.json")
+        try w.write(#"{"policies": {"Homepage": {"URL": "https://outside.example"}}}"#, to: outside)
+        try w.write(#"{"policies": {"Homepage": {"URL": "https://user.example"}}}"#, to: w.file("firefox"))
+        let g = w.makeGuard(["firefox", "zen"])
+        g.reconcile(protection: true)
+        // Someone swaps both files for links out of the folder.
+        for name in ["firefox", "zen"] {
+            try FileManager.default.removeItem(at: w.file(name))
+            try FileManager.default.createSymbolicLink(at: w.file(name), withDestinationURL: outside)
+        }
+        g.reconcile(protection: false)
+        #expect(g.state == .off)
+        #expect(w.text(outside) == #"{"policies": {"Homepage": {"URL": "https://outside.example"}}}"#, "nothing written through the link")
+        #expect(w.text(w.file("firefox")) == #"{"policies": {"Homepage": {"URL": "https://user.example"}}}"#, "the original is back in place of the link")
+        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: w.file("firefox").path)) == nil)
+        #expect(!w.exists(w.file("zen")) && (try? FileManager.default.destinationOfSymbolicLink(atPath: w.file("zen").path)) == nil,
+                "no original: the link goes, the target of it stays")
+    }
+
+    @Test func aLinkOnTheWayStopsTheRestoreAndItIsReported() throws {
+        let w = try PolicyWorld()
+        defer { w.remove() }
+        try w.write(#"{"policies": {"Homepage": {"URL": "https://user.example"}}}"#, to: w.file("firefox"))
+        let g = w.makeGuard(["firefox"])
+        g.reconcile(protection: true)
+        let folder = w.file("firefox").deletingLastPathComponent()
+        let elsewhere = w.dir.appendingPathComponent("elsewhere", isDirectory: true)
+        try FileManager.default.moveItem(at: folder, to: elsewhere)
+        try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: elsewhere)
+        let before = try Data(contentsOf: elsewhere.appendingPathComponent("policies.json"))
+        g.reconcile(protection: false)
+        guard case let .failed(why) = g.state else { Issue.record("\(g.state)"); return }
+        #expect(why.contains("\(folder.path) is a link"))
+        #expect(try Data(contentsOf: elsewhere.appendingPathComponent("policies.json")) == before, "nothing written through the link")
+        #expect(g.isTakenOver("firefox"), "the original is kept for when the link is gone")
+        try FileManager.default.removeItem(at: folder)
+        try FileManager.default.moveItem(at: elsewhere, to: folder)
+        g.reconcile(protection: false)
+        #expect(g.state == .off)
+        #expect(w.text(w.file("firefox")) == #"{"policies": {"Homepage": {"URL": "https://user.example"}}}"#)
+    }
+
     @Test func theArchScriptKeepsTheGuardAway() throws {
         let w = try PolicyWorld()
         defer { w.remove() }

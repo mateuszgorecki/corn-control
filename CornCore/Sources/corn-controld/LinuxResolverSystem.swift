@@ -186,14 +186,27 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
                 ? "/etc/resolv.conf names \(servers.isEmpty ? "no server" : servers.joined(separator: ", ")), not systemd-resolved"
                 : "systemd-resolved is not running"
             // Pinning worked before (a plain resolv.conf came later): the drop-ins of ours go, so nothing of ours is left.
-            let tookBack = try takeBackDropIns()
-            if !servers.isEmpty, servers.allSatisfy({ $0 == "127.0.0.1" }) {
+            let tookBack: Bool
+            let failure: Error?
+            do { tookBack = try takeBackDropIns(); failure = nil } catch { tookBack = true; failure = error }
+            let loopbackOnly = !servers.isEmpty && servers.allSatisfy { $0 == "127.0.0.1" }
+            if let failure, loopbackOnly { throw failure }
+            if loopbackOnly {
                 gap = "only the firewall is on: system DNS can't be pinned (\(why)); programs ask the resolver as long as /etc/resolv.conf says so"
                     + (tookBack ? "; took back the DNS drop-ins of corn-controld" : "")
                 return false
             }
             let anchor = paths.names.anchor
-            if anchorPresent(anchor) { try unloadAnchor(anchor) }
+            // The table goes also where systemd-resolved didn't come back up without the drop-ins: it would refuse
+            // the servers it asks now. Both problems are reported.
+            var firewall = ""
+            if anchorPresent(anchor) {
+                do { try unloadAnchor(anchor) } catch { firewall = "; the firewall is still up: \(error)" }
+            }
+            if let failure {
+                throw ResolverFailure("DNS protection is off: system DNS can't be pinned (\(why)); \(failure)\(firewall)")
+            }
+            if !firewall.isEmpty { throw ResolverFailure("DNS protection is off: system DNS can't be pinned (\(why))\(firewall)") }
             let changed = tookBack ? "took back the DNS drop-ins of corn-controld" : "nothing about it was changed"
             throw ResolverFailure("DNS protection is off: system DNS can't be pinned (\(why)); \(changed), "
                                   + "and the firewall stays off, since it would cut off the DNS servers in use")

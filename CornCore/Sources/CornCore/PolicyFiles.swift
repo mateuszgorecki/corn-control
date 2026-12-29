@@ -84,7 +84,8 @@ extension PolicyGuard {
             return o
         }
         try fm.createDirectory(at: paths.originals, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        if !isTakenOver(name) {
+        let firstPass = !isTakenOver(name)
+        if firstPass {
             try AtomicFile.write(Data(dst.path.utf8), to: paths.targetFile(name), mode: 0o600)
             if let current {
                 // The original keeps its mode on its copy (the store is root's only), so a restore gives it back.
@@ -99,8 +100,10 @@ extension PolicyGuard {
         }
         let lastWritten = try? Data(contentsOf: paths.copy(name))
         var data = try render((try? Data(contentsOf: paths.userLayer(name))).flatMap(Self.jsonObject) ?? [:])
-        if let current, let currentObject, current != data, current != lastWritten {
+        if let current, let currentObject, current != lastWritten, current != data || firstPass {
             // Not what the daemon wrote: the file from before, or the user's change since, is the layer under ours.
+            // The file found when the target is taken over is the layer also when it already equals what we would
+            // write, so a later change of the shipped file can't win over its keys.
             try AtomicFile.write(current, to: paths.userLayer(name), mode: 0o600)
             data = try render(currentObject)
         }

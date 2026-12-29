@@ -631,6 +631,35 @@ struct LinuxWorld {
         #expect(why.contains("took back the DNS drop-ins") && !why.contains("nothing about it was changed"))
     }
 
+    @Test func aResolvedThatWontStartWhenTheDropInsAreTakenBackStillLosesTheFirewall() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        #expect(g.state == .running && w.host.table != nil)
+        try w.plainResolvConf("nameserver 192.0.2.1\n")
+        // Neither a restart nor a start of systemd-resolved works from here on.
+        w.host.resolvedStartFailures = 10
+        g.reconcile(settings: w.settings, at: t0 + 30)
+        #expect(!w.system.dnsPinned(), "the drop-ins are gone")
+        #expect(w.host.table == nil, "the table would refuse the server the machine uses now")
+        guard case let .failed(why) = g.state else { Issue.record("\(g.state)"); return }
+        #expect(why.contains("systemd-resolved didn't come back up without the drop-ins"))
+    }
+
+    @Test func aFirewallThatWontComeDownIsReportedTogetherWithAResolvedThatWontStart() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        try w.plainResolvConf("nameserver 192.0.2.1\n")
+        w.host.resolvedStartFailures = 10
+        w.host.failing = ["nft delete"]
+        g.reconcile(settings: w.settings, at: t0 + 30)
+        guard case let .failed(why) = g.state else { Issue.record("\(g.state)"); return }
+        #expect(why.contains("systemd-resolved didn't come back up without the drop-ins") && why.contains("the firewall is still up"))
+    }
+
     @Test func aResolvedThatGoesDownWhilePinnedIsStartedAgain() throws {
         let w = try LinuxWorld()
         defer { w.remove() }
