@@ -9,10 +9,13 @@ public enum LinuxBrowserEngine: String, Codable, Hashable, Sendable {
 /// Which processes are browsers on Linux, without a list of browser names (the agent and the daemon's backstop):
 /// an executable that ships a browser engine next to it, or one a `.desktop` file registers for both `http` and
 /// `https`. Electron and CEF apps carry Chromium's files too and are no browsers; a few programs on a browser engine
-/// that are no browsers (mail clients) are left out by name, and the user's not-a-browser list wins over everything.
+/// that are no browsers (mail clients) are left out by name, terminals, editors and mail clients registered for web
+/// links by their entry's category, and the user's not-a-browser list wins over everything.
 public enum LinuxBrowsers {
     /// Executables on a browser engine that are no browsers.
     public static let nonBrowsers: Set<String> = ["thunderbird", "betterbird"]
+    /// `.desktop` categories of programs that open web links but are no browsers.
+    public static let nonBrowserCategories: Set<String> = ["terminalemulator", "texteditor", "ide", "email"]
 
     /// The engine of `executable` (its real path), by what `exists` finds in its folder: Gecko's `libxul.so`, or
     /// Chromium's resource packs without Electron's app archive or CEF's library.
@@ -52,8 +55,27 @@ public enum LinuxBrowsers {
                                  notBrowsers: [String]) -> Bool {
         let name = (executable as NSString).lastPathComponent.lowercased()
         let registered = desktop[executable]
-        guard (engine != nil && !nonBrowsers.contains(name)) || registered != nil else { return false }
+        guard engine != nil || registered != nil, !nonBrowsers.contains(name) else { return false }
         return !listed(executable: executable, desktopID: registered, notBrowsers: notBrowsers)
+    }
+
+    /// The browsers `.desktop` files register, as real executable paths to desktop file IDs, for the daemon: every
+    /// system entry (earlier folders first), then the user's entries only for executables no system entry names.
+    /// So a user entry can add a browser, but never take one away or rename it (`listed` goes by the ID).
+    /// `resolve` gives the real path of an entry's program.
+    public static func registrations(system: [(id: String, entry: DesktopEntry)], user: [(id: String, entry: DesktopEntry)],
+                                     resolve: (String) -> String?) -> [String: String] {
+        var found: [String: String] = [:]
+        for (id, entry) in system where entry.registersBrowser {
+            guard let program = entry.program, let real = resolve(program), found[real] == nil else { continue }
+            found[real] = id
+        }
+        var added: [String: String] = [:]
+        for (id, entry) in user where entry.registersBrowser {
+            guard let program = entry.program, let real = resolve(program), found[real] == nil, added[real] == nil else { continue }
+            added[real] = id
+        }
+        return found.merging(added) { system, _ in system }
     }
 }
 
@@ -63,12 +85,19 @@ public struct DesktopEntry: Hashable, Sendable {
     public var program: String?
     /// It handles both `x-scheme-handler/http` and `x-scheme-handler/https`.
     public var opensWebLinks: Bool
+    /// Its `Categories=`, lowercased.
+    public var categories: Set<String>
+
+    /// It registers a browser: it opens web links and is not a terminal, editor or mail client
+    /// (`LinuxBrowsers.nonBrowserCategories`).
+    public var registersBrowser: Bool { opensWebLinks && categories.isDisjoint(with: LinuxBrowsers.nonBrowserCategories) }
 
     /// Reads the `[Desktop Entry]` group of `contents`; other groups (actions) are skipped.
     public init(contents: String) {
         var inEntry = false
         var exec: String?
         var mime: [String] = []
+        var categories: [String] = []
         var hidden = false
         for raw in contents.split(whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespaces)
@@ -82,11 +111,13 @@ public struct DesktopEntry: Hashable, Sendable {
             switch key {
             case "Exec": exec = value
             case "MimeType": mime = value.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            case "Categories": categories = value.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
             case "Hidden": hidden = value.lowercased() == "true"
             default: break
             }
         }
         opensWebLinks = !hidden && mime.contains("x-scheme-handler/http") && mime.contains("x-scheme-handler/https")
+        self.categories = Set(categories.filter { !$0.isEmpty })
         program = exec.flatMap(Self.program(of:))
     }
 

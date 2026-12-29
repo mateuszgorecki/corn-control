@@ -124,7 +124,7 @@ public final class BrowserScanner {
             for file in (try? fm.contentsOfDirectory(atPath: folder)) ?? [] where file.hasSuffix(".desktop") {
                 guard let text = try? String(contentsOfFile: folder + "/" + file, encoding: .utf8) else { continue }
                 let entry = DesktopEntry(contents: text)
-                guard entry.opensWebLinks, let program = entry.program, let real = resolve(program) else { continue }
+                guard entry.registersBrowser, let program = entry.program, let real = resolve(program) else { continue }
                 found[real] = file
             }
         }

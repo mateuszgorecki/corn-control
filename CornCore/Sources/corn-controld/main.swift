@@ -74,8 +74,13 @@ func serve(store: Store, socket: String, access: @escaping @Sendable () -> PeerP
     }
     if networkTime { check.start() }
     let session = SessionGuardCache()
+    // The session's user: the owner in production, the dev daemon's own user.
+    let user = { @Sendable () -> UInt32? in
+        let policy = access()
+        return policy.owner ?? (policy.daemonUID == 0 ? nil : policy.daemonUID)
+    }
     let watch = ProcessWatch(queue: service.queue, backstop: .linux(onlyUID: onlyUID, session: session), session: session,
-                             now: time.now, stopped: { service.recordStop($0) }) { service.backstopInputs() }
+                             user: user, now: time.now, stopped: { service.recordStop($0) }) { service.backstopInputs() }
     // The heartbeat tells the next start how long the daemon was not running.
     let heartbeat = DispatchSource.makeTimerSource(queue: service.queue)
     heartbeat.schedule(deadline: .now() + Heartbeat.interval, repeating: Heartbeat.interval, leeway: .seconds(1))

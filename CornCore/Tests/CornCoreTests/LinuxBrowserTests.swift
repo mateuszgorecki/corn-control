@@ -59,6 +59,30 @@ import Testing
         #expect(DesktopEntry(contents: "[Desktop Entry]\nExec=browser\n").program == "browser")
     }
 
+    @Test func terminalsEditorsAndMailClientsRegisteredForWebLinksAreNoBrowsers() {
+        let web = "[Desktop Entry]\nExec=prog %U\nMimeType=x-scheme-handler/http;x-scheme-handler/https;\n"
+        #expect(DesktopEntry(contents: web).registersBrowser)
+        #expect(DesktopEntry(contents: web + "Categories=Network;WebBrowser;\n").registersBrowser)
+        for category in ["System;TerminalEmulator;", "Utility;TextEditor;", "Development;IDE;", "Office;Email;"] {
+            let entry = DesktopEntry(contents: web + "Categories=\(category)\n")
+            #expect(entry.opensWebLinks && !entry.registersBrowser)
+        }
+        // A mail client on a browser engine is no browser when an entry registers it either.
+        #expect(!LinuxBrowsers.isBrowser(executable: "/usr/lib/thunderbird/thunderbird", engine: nil,
+                                         desktop: ["/usr/lib/thunderbird/thunderbird": "thunderbird.desktop"], notBrowsers: []))
+    }
+
+    @Test func systemEntriesComeFirstAndTheUsersOnlyAddBrowsers() {
+        let web = "\nMimeType=x-scheme-handler/http;x-scheme-handler/https;\n"
+        func entry(_ exec: String, _ extra: String = "") -> DesktopEntry { DesktopEntry(contents: "[Desktop Entry]\nExec=\(exec)" + web + extra) }
+        let resolve: (String) -> String? = { $0.hasPrefix("/") ? $0 : "/usr/bin/" + $0 }
+        let found = LinuxBrowsers.registrations(
+            system: [("a.desktop", entry("browser")), ("b.desktop", entry("/usr/bin/browser")), ("t.desktop", entry("term", "Categories=TerminalEmulator;"))],
+            user: [("mine.desktop", entry("browser")), ("own.desktop", entry("/home/u/bin/own")), ("own2.desktop", entry("/home/u/bin/own"))],
+            resolve: resolve)
+        #expect(found == ["/usr/bin/browser": "a.desktop", "/home/u/bin/own": "own.desktop"])
+    }
+
     @Test func theStatusSaysWhetherTheAgentRunsAndWhatItReads() {
         let zen = AgentBrowser(name: "zen-bin", pid: 40, reading: "reading through AT-SPI", unreadable: false)
         let plain = AgentBrowser(name: "chromium", pid: 50, reading: "unreadable: started without --force-renderer-accessibility",

@@ -6,9 +6,11 @@ import Glibc
 
 /// The browser part of the backstop on Linux: while the agent is silent and a block needs to see paths or
 /// exceptions (`BrowserBackstop`), the daemon closes browsers. A browser here is the main process of an executable
-/// with a browser engine beside it (`LinuxBrowsers`), or one the agent last reported, unless the user listed it as not
-/// a browser; it is named by its executable's path, the code identity the core's backstop matches. Helper processes
-/// (content processes, renderers) are left alone: they end with the browser.
+/// with a browser engine beside it or registered for web links by a `.desktop` file (`LinuxBrowsers`, the files read
+/// by the daemon itself: `DesktopFolders`), or one the agent last reported, unless the user listed it as not a
+/// browser by path, file name or desktop ID: that list wins over an earlier report too. It is named by its
+/// executable's path, the code identity the core's backstop matches. Helper processes (content processes, renderers)
+/// are left alone: they end with the browser.
 struct LinuxBrowserBackstop {
     private var engines: [String: LinuxBrowserEngine?] = [:]
     var exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
@@ -17,16 +19,19 @@ struct LinuxBrowserBackstop {
         return data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
     }
 
-    /// `browsers` with the browsers among `processes` added to the reported ones, and the code identity of each
-    /// browser's main process.
-    mutating func prepare(_ browsers: BrowserBackstop, processes: [ProcessEntry], notBrowsers: [String])
-        -> (BrowserBackstop, [Int32: CodeIdentity]) {
+    /// `browsers` with the browsers among `processes` added to the reported ones and the listed ones taken out, and
+    /// the code identity of each browser's main process. `desktop` maps real executable paths to the IDs of the
+    /// `.desktop` files that register them as browsers.
+    mutating func prepare(_ browsers: BrowserBackstop, processes: [ProcessEntry], notBrowsers: [String],
+                          desktop: [String: String] = [:]) -> (BrowserBackstop, [Int32: CodeIdentity]) {
         var browsers = browsers
         var mains: [Int32: CodeIdentity] = [:]
+        browsers.reportedIDs = browsers.reportedIDs.filter {
+            !LinuxBrowsers.listed(executable: $0, desktopID: desktop[$0], notBrowsers: notBrowsers)
+        }
         for p in processes where !p.isUnlinked {
-            let engine = engine(p.path)
             let reported = browsers.reportedIDs.contains(p.path)
-            guard reported || LinuxBrowsers.isBrowser(executable: p.path, engine: engine, desktop: [:], notBrowsers: notBrowsers)
+            guard reported || LinuxBrowsers.isBrowser(executable: p.path, engine: engine(p.path), desktop: desktop, notBrowsers: notBrowsers)
             else { continue }
             let args = arguments(p.pid)
             guard !args.isEmpty, !LinuxBrowsers.isHelper(arguments: args) else { continue }
@@ -57,11 +62,15 @@ final class ProcessWatch: @unchecked Sendable {
     private let session: SessionGuardCache
     private let proc = ProcFS()
     private var linuxBrowsers = LinuxBrowserBackstop()
+    private var desktop = DesktopFolders()
+    private let user: () -> UInt32?
     private var timer: DispatchSourceTimer?
 
+    /// `user` is the session's user, whose own `.desktop` files count too (`DesktopFolders`).
     init(queue: DispatchQueue, backstop: ProcessBackstop, session: SessionGuardCache, interval: TimeInterval = 2,
-         now: @escaping () -> Date, stopped: @escaping (StopEvent) -> Void = { _ in },
+         user: @escaping () -> UInt32? = { nil }, now: @escaping () -> Date, stopped: @escaping (StopEvent) -> Void = { _ in },
          inputs: @escaping () -> (policy: EffectivePolicy, browsers: BrowserBackstop?)) {
+        self.user = user
         self.queue = queue
         self.backstop = backstop
         self.session = session
@@ -88,7 +97,10 @@ final class ProcessWatch: @unchecked Sendable {
         let processes = ProcessBackstop.needsProcesses(policy: policy, browsers: offered) ? proc.all() : []
         var browsers = offered
         var mains: [Int32: CodeIdentity] = [:]
-        if let offered { (browsers, mains) = linuxBrowsers.prepare(offered, processes: processes, notBrowsers: configured.configuration.notBrowsers) }
+        if let offered {
+            (browsers, mains) = linuxBrowsers.prepare(offered, processes: processes, notBrowsers: configured.configuration.notBrowsers,
+                                                      desktop: desktop.registrations(user: user()))
+        }
         // The pid of a browser's main process names it only while the same executable runs there.
         let code: (ProcessEntry) -> CodeIdentity? = { p in mains[p.pid].flatMap { $0.identifier == p.path ? $0 : nil } }
         let noBundleID: (String) -> String? = { _ in nil }
