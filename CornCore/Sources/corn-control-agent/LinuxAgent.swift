@@ -19,6 +19,9 @@ final class LinuxAgent {
         var settled = false
         var logged: TierState?
         var front = FrontTabRecord()
+        /// The last read was answered (`ReadPlan` reads the others every tick).
+        var answered = false
+        var lastRead = Date.distantPast
     }
 
     private let feed: PolicyFeed
@@ -32,6 +35,8 @@ final class LinuxAgent {
     private var counting: Set<UUID> = []
     private var timers: [DispatchSourceTimer] = []
     private var wakePending = false
+    private var plan = ReadPlan()
+    private var lastEnvironmentCheck = Date.distantPast
     private var notBrowsers: [String] = []
     /// Whether the user is there (the compositor's idle notification, logind), for the meter.
     private var presence = Presence()
@@ -71,19 +76,39 @@ final class LinuxAgent {
         say("agent started")
     }
 
-    /// A compositor event: reads the browsers soon (a tab switch or a page load changes the window title).
+    /// A compositor event: reads the browsers soon (a tab switch or a page load changes the window title; a new
+    /// window may be a new browser). Events close together give one read.
     private func wake(_ event: CompositorEvent) {
-        if case .focus = event { refreshActive() }
+        // The meter matches the focused window by its title: a new title of that window is read too.
+        switch event {
+        case .focus: refreshActive()
+        case let .title(address) where address == active?.address: refreshActive()
+        default: break
+        }
+        var processes = false
+        switch event {
+        case .opened, .closed: processes = true
+        case .focus, .title: break
+        }
+        if processes { processesChanged = true }
         guard !wakePending else { return }
         wakePending = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             MainActor.assumeIsolated {
                 self.wakePending = false
                 guard let policy = self.feed.policy(at: self.feed.now()) else { return }
+                if self.processesChanged {
+                    self.processesChanged = false
+                    self.refreshBrowsers(policy)
+                }
+                self.plan.readAll(at: Date())
                 self.scanAll(policy)
             }
         }
     }
+
+    /// A window opened, closed or took focus since the last look at the processes.
+    private var processesChanged = false
 
     /// The settings browsers need to show their pages over AT-SPI (`AccessibilitySettings`); the Chromium switch
     /// can't be given this way (see `Linux/README.md`).
@@ -114,13 +139,23 @@ final class LinuxAgent {
             feed.flush(final: true) { _ in exit(0) }
             return
         }
-        giveEnvironment()
+        let wall = Date()
+        if abs(wall.timeIntervalSince(lastEnvironmentCheck)) >= ReadPlan.safetyInterval {
+            lastEnvironmentCheck = wall
+            giveEnvironment()
+        }
         let now = feed.now()
         guard let policy = feed.policy(at: now) else { return }
-        refreshActive()
-        refreshBrowsers(policy)
+        let due = plan.due(at: wall, policy: policy,
+                           browsers: browsers.mapValues { ReadPlan.Browser(answered: $0.answered, lastRead: $0.lastRead) },
+                           front: active?.pid, away: presence.away)
+        if due.all {
+            // The safety poll, or the policy changed: look at the focus and the processes again too.
+            refreshActive()
+            refreshBrowsers(policy)
+        }
         closeUnreadable(policy)
-        scanAll(policy)
+        if due.all { scanAll(policy) } else if !due.some.isEmpty { scanAll(policy, only: due.some) }
         meter(policy, at: now)
         notices.post(policy: policy, clock: feed.clock(), now: feed.now())
         report()
@@ -143,10 +178,11 @@ final class LinuxAgent {
         feed.setBrowsers(Set(browsers.values.map(\.process.executable)))
     }
 
-    private func scanAll(_ policy: EffectivePolicy) {
+    private func scanAll(_ policy: EffectivePolicy, only: Set<Int32>? = nil) {
         guard policy.hasWebRules else { return }
-        for (pid, b) in browsers where !b.scanning && !b.tracker.state.isUnavailable {
+        for (pid, b) in browsers where !b.scanning && !b.tracker.state.isUnavailable && only.map({ $0.contains(pid) }) ?? true {
             browsers[pid]?.scanning = true
+            browsers[pid]?.lastRead = Date()
             b.session.scan(policy: policy, compositor: compositor, now: { [feed] in feed.now() }) { result in
                 MainActor.assumeIsolated { self.finished(pid: pid, started: b.process.started, result) }
             }
@@ -156,6 +192,7 @@ final class LinuxAgent {
     private func finished(pid: Int32, started: UInt64, _ result: BrowserScan) {
         guard var b = browsers[pid], b.process.started == started else { return }
         b.scanning = false
+        b.answered = result.outcome == .answered
         if let outcome = result.outcome {
             if outcome == .unreadable, let missing = b.process.missingSettings {
                 // Started without the settings AT-SPI needs: no later read will show more.
@@ -189,7 +226,7 @@ final class LinuxAgent {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 MainActor.assumeIsolated {
                     guard let policy = self.feed.policy(at: self.feed.now()) else { return }
-                    self.scanAll(policy)
+                    self.scanAll(policy, only: [pid])
                 }
             }
         }
