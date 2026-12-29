@@ -135,11 +135,8 @@ public final class DBusConnection: DBusLink, @unchecked Sendable {
     /// which waits its default of 25 seconds.
     public static func open(address: String, until deadline: Date) throws -> DBusConnection {
         _ = threads
-        var error = DBusError()
-        dbus_error_init(&error)
-        defer { dbus_error_free(&error) }
-        guard let c = dbus_connection_open_private(address, &error) else { throw DBusFailure.gone(Self.text(error, "can't connect")) }
-        let connection = DBusConnection(raw: c)
+        let connection = DBusConnection(raw: try connect(address, until: deadline))
+        let c = connection.raw
         // libdbus waits for the handshake inside a call without any limit, so it is driven here in short steps.
         while dbus_connection_get_is_authenticated(c) == 0 {
             let left = deadline.timeIntervalSinceNow
@@ -155,6 +152,56 @@ public final class DBusConnection: DBusLink, @unchecked Sendable {
               dbus_bus_set_unique_name(c, name) != 0
         else { throw DBusFailure.rejected("can't register on \(address)") }
         return connection
+    }
+
+    /// Addresses whose socket connection is still under way on an abandoned thread (`connect`).
+    private static let stuck = Locked<Set<String>>([])
+
+    /// libdbus's own connection to `address` (`dbus_connection_open_private`), by `deadline`. libdbus connects a Unix
+    /// socket blocking, without a time limit: a bus whose listen queue is full holds the caller as long as it likes.
+    /// So the connection is made on a thread of its own, and given up at the deadline; that thread ends with the
+    /// connect (the connection it gets then is closed). While one is stuck on an address, no other is started there.
+    static func connect(_ address: String, until deadline: Date) throws -> OpaquePointer {
+        guard stuck.withLock({ $0.insert(address).inserted }) else {
+            throw DBusFailure.timedOut("an earlier connection to the bus at \(address) still hangs")
+        }
+        final class Attempt: @unchecked Sendable {
+            let lock = NSLock()
+            let done = DispatchSemaphore(value: 0)
+            var raw: OpaquePointer?
+            var failure: String?
+            var abandoned = false
+        }
+        let attempt = Attempt()
+        Thread.detachNewThread {
+            var error = DBusError()
+            dbus_error_init(&error)
+            let raw = dbus_connection_open_private(address, &error)
+            let failure = raw == nil ? text(error, "can't connect") : nil
+            dbus_error_free(&error)
+            stuck.withLock { _ = $0.remove(address) }
+            let late = attempt.lock.withLock {
+                attempt.raw = raw
+                attempt.failure = failure
+                return attempt.abandoned
+            }
+            if late, let raw {
+                dbus_connection_close(raw)
+                dbus_connection_unref(raw)
+            }
+            attempt.done.signal()
+        }
+        let left = max(0, deadline.timeIntervalSinceNow)
+        if attempt.done.wait(timeout: .now() + left) == .timedOut {
+            let finished = attempt.lock.withLock {
+                if attempt.raw == nil, attempt.failure == nil { attempt.abandoned = true; return false }
+                return true
+            }
+            if !finished { throw DBusFailure.timedOut("no connection to the bus at \(address) in time") }
+        }
+        let (raw, failure) = attempt.lock.withLock { (attempt.raw, attempt.failure) }
+        guard let raw else { throw DBusFailure.gone(failure ?? "can't connect") }
+        return raw
     }
 
     /// The session bus's address: `DBUS_SESSION_BUS_ADDRESS`, else the systemd user session's socket.
@@ -303,5 +350,19 @@ public final class DBusConnection: DBusLink, @unchecked Sendable {
         default:
             return .other
         }
+    }
+}
+
+/// A value behind a lock.
+final class Locked<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) { self.value = value }
+
+    func withLock<T>(_ body: (inout Value) throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body(&value)
     }
 }

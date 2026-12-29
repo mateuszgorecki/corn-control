@@ -1,4 +1,4 @@
-import CornAgent
+@testable import CornAgent
 import CornCore
 @testable import corn_controld
 import Foundation
@@ -147,13 +147,71 @@ import Testing
         try tree.entry(tree.user, "renamed.desktop", exec: browser)
         var folders = tree.folders()
         #expect(folders.registrations(user: nil) == [browser: "org.example.Browser.desktop"])
-        #expect(folders.registrations(user: 1000) == [browser: "org.example.Browser.desktop", own: "own.desktop"])
+        #expect(folders.registrations(user: 1000) == [browser: "org.example.Browser.desktop", own: LinuxBrowsers.userAdded])
         _ = term
 
         // A new entry counts once its folder changed.
         let later = try tree.program("later")
         try tree.entry(tree.user, "later.desktop", exec: later)
-        #expect(folders.registrations(user: 1000)[later] == "later.desktop")
+        #expect(folders.registrations(user: 1000)[later] == LinuxBrowsers.userAdded)
+    }
+
+    @Test func anEntryEditedInPlaceCountsWithinTheRefreshTime() throws {
+        let tree = try DesktopTree()
+        defer { try? FileManager.default.removeItem(at: tree.root) }
+        let browser = try tree.program("browser")
+        let renamed = try tree.program("renamed")
+        try tree.entry(tree.system, "org.example.Browser.desktop", exec: "browser")
+        var folders = tree.folders()
+        var clock = Date(timeIntervalSince1970: 1000)
+        folders.now = { clock }
+        let folderTime = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: folderTime], ofItemAtPath: tree.system.path)
+        #expect(folders.registrations(user: 1000) == [browser: "org.example.Browser.desktop"])
+        // The same file rewritten in place, its folder's time put back: not seen at once.
+        let file = tree.system.appendingPathComponent("org.example.Browser.desktop")
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: Data("[Desktop Entry]\nExec=renamed %U\nMimeType=x-scheme-handler/http;x-scheme-handler/https;\n".utf8))
+        try handle.close()
+        try FileManager.default.setAttributes([.modificationDate: folderTime], ofItemAtPath: tree.system.path)
+        clock += DesktopFolders.refreshAfter - 1
+        #expect(folders.registrations(user: 1000) == [browser: "org.example.Browser.desktop"])
+        clock += 1
+        #expect(folders.registrations(user: 1000) == [renamed: "org.example.Browser.desktop"])
+    }
+
+    @Test func theAgentReadsDesktopEntriesByTheDaemonsRules() throws {
+        let tree = try DesktopTree()
+        defer { try? FileManager.default.removeItem(at: tree.root) }
+        let browser = try tree.program("browser")
+        let term = try tree.program("term")
+        let own = try tree.program("own")
+        let renamed = try tree.program("renamed")
+        try tree.entry(tree.system, "org.example.Browser.desktop", exec: "browser")
+        try tree.entry(tree.system, "org.example.Term.desktop", exec: "term", extra: "Categories=System;TerminalEmulator;\n")
+        // The user's entries: the terminal as a browser, and one named after a program the list holds.
+        try tree.entry(tree.user, "term-web.desktop", exec: term)
+        try tree.entry(tree.user, "kitty.desktop", exec: own)
+        let scanner = BrowserScanner(environment: ["HOME": tree.home.path, "XDG_DATA_DIRS": tree.root.path, "PATH": tree.bin.path])
+        try FileManager.default.moveItem(at: tree.system, to: tree.root.appendingPathComponent("applications"))
+        let system = tree.root.appendingPathComponent("applications")
+        var clock = Date(timeIntervalSince1970: 1000)
+        scanner.now = { clock }
+        let folderTime = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: folderTime], ofItemAtPath: system.path)
+        #expect(scanner.desktopRegistrations() == [browser: "org.example.Browser.desktop", own: LinuxBrowsers.userAdded])
+
+        // Edited in place, the folder's time put back: seen within the refresh time.
+        let handle = try FileHandle(forWritingTo: system.appendingPathComponent("org.example.Browser.desktop"))
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: Data("[Desktop Entry]\nExec=renamed %U\nMimeType=x-scheme-handler/http;x-scheme-handler/https;\n".utf8))
+        try handle.close()
+        try FileManager.default.setAttributes([.modificationDate: folderTime], ofItemAtPath: system.path)
+        clock += BrowserScanner.desktopRefresh - 1
+        #expect(scanner.desktopRegistrations()[renamed] == nil)
+        clock += 1
+        #expect(scanner.desktopRegistrations()[renamed] == "org.example.Browser.desktop")
     }
 
     @Test func theDaemonFollowsNoLinkIntoOrInTheUsersFolderAndSkipsBigFiles() throws {
@@ -173,7 +231,7 @@ import Testing
         try FileManager.default.createSymbolicLink(at: tree.system.appendingPathComponent("linked.desktop"),
                                                    withDestinationURL: outside.appendingPathComponent("linked.desktop"))
         var folders = tree.folders()
-        #expect(folders.registrations(user: 1000) == [plain: "plain.desktop", linked: "linked.desktop"])
+        #expect(folders.registrations(user: 1000) == [plain: LinuxBrowsers.userAdded, linked: "linked.desktop"])
 
         // A link on the way into the folder: nothing of the user's is read.
         let share = tree.home.appendingPathComponent(".local/share")

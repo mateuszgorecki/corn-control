@@ -174,6 +174,47 @@ final class FakeBus: DBusLink, @unchecked Sendable {
         #expect(Date().timeIntervalSince(started) < 1.5)
     }
 
+    @Test func aBusWhoseSocketDoesntTakeTheConnectionGivesUpAtTheDeadline() throws {
+        // A socket that never accepts, its listen queue full: libdbus's connect itself blocks.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-bus-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("bus").path
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &address.sun_path) { raw in
+            for (i, byte) in path.utf8.enumerated() { raw[i] = byte }
+        }
+        func connecting(_ fd: Int32) -> Int32 {
+            withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+            }
+        }
+        let listener = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        #expect(bound == 0 && listen(listener, 0) == 0)
+        var fillers: [Int32] = []
+        defer { for fd in fillers { close(fd) } }
+        for _ in 0 ..< 8 {
+            let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue) | Int32(SOCK_NONBLOCK.rawValue), 0)
+            fillers.append(fd)
+            if connecting(fd) != 0 { break }
+        }
+        let started = Date()
+        #expect(throws: DBusFailure.self) { try DBusConnection.open(address: "unix:path=\(path)", until: started.addingTimeInterval(0.3)) }
+        #expect(Date().timeIntervalSince(started) < 1)
+        // While that connect still hangs, the next one gives up at once.
+        let again = Date()
+        #expect(throws: DBusFailure.timedOut("an earlier connection to the bus at unix:path=\(path) still hangs")) {
+            try DBusConnection.open(address: "unix:path=\(path)", until: again.addingTimeInterval(5))
+        }
+        #expect(Date().timeIntervalSince(again) < 0.5)
+        // Closing the socket ends the hung connect.
+        close(listener)
+    }
+
     @Test func theSessionBusAddressComesFromTheEnvironmentOrTheUserSession() {
         #expect(DBusConnection.sessionAddress(["DBUS_SESSION_BUS_ADDRESS": "unix:path=/x/bus", "XDG_RUNTIME_DIR": "/run/user/5"]) == "unix:path=/x/bus")
         #expect(DBusConnection.sessionAddress(["XDG_RUNTIME_DIR": "/run/user/5"]) == "unix:path=/run/user/5/bus")

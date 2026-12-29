@@ -58,14 +58,22 @@ public final class BrowserScanner {
     private var engines: [String: LinuxBrowserEngine?] = [:]
     private var desktop: [String: String] = [:]
     private var desktopStamp: [String: Date] = [:]
-    private let folders: [String]
+    private var desktopReadAt = Date.distantPast
+    /// The user's folder of `.desktop` files, then the system's in XDG order.
+    let userFolder: String
+    let systemFolders: [String]
+    /// The clock of `DesktopFolders`-like refreshes (`desktopRefresh`; tests move it).
+    var now: () -> Date = Date.init
+    /// The longest an entry edited in place (its folder unchanged) goes unnoticed.
+    public static let desktopRefresh: TimeInterval = 60
 
     public init(environment: [String: String] = ProcessInfo.processInfo.environment) {
         let home = environment["HOME"] ?? NSHomeDirectory()
         let dataHome = environment["XDG_DATA_HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? home + "/.local/share"
         let dataDirs = (environment["XDG_DATA_DIRS"].flatMap { $0.isEmpty ? nil : $0 } ?? "/usr/local/share:/usr/share")
             .split(separator: ":").map(String.init)
-        folders = ([dataHome] + dataDirs).map { $0 + "/applications" }
+        userFolder = dataHome + "/applications"
+        systemFolders = dataDirs.map { $0 + "/applications" }
         path = (environment["PATH"] ?? "/usr/local/bin:/usr/bin").split(separator: ":").map(String.init)
     }
 
@@ -111,24 +119,31 @@ public final class BrowserScanner {
         return data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
     }
 
-    /// Reads the `.desktop` files again when a folder of them changed.
+    /// The programs `.desktop` files register as browsers, by real path (`LinuxBrowsers.registrations`).
+    func desktopRegistrations() -> [String: String] {
+        refreshDesktop()
+        return desktop
+    }
+
+    /// Reads the `.desktop` files again when a folder of them changed, and at least every `desktopRefresh` seconds.
+    /// The same rules as the daemon's: the user's entries only add browsers, without an ID the not-a-browser list
+    /// matches, and never turn a program a system entry excludes into one.
     private func refreshDesktop() {
         let fm = FileManager.default
+        let folders = [userFolder] + systemFolders
         var stamps: [String: Date] = [:]
         for folder in folders { stamps[folder] = (try? fm.attributesOfItem(atPath: folder))?[.modificationDate] as? Date ?? .distantPast }
-        guard stamps != desktopStamp else { return }
+        let time = now()
+        guard stamps != desktopStamp || abs(time.timeIntervalSince(desktopReadAt)) >= Self.desktopRefresh else { return }
         desktopStamp = stamps
-        var found: [String: String] = [:]
-        // Earlier folders win, as in the XDG lookup.
-        for folder in folders.reversed() {
-            for file in (try? fm.contentsOfDirectory(atPath: folder)) ?? [] where file.hasSuffix(".desktop") {
-                guard let text = try? String(contentsOfFile: folder + "/" + file, encoding: .utf8) else { continue }
-                let entry = DesktopEntry(contents: text)
-                guard entry.registersBrowser, let program = entry.program, let real = resolve(program) else { continue }
-                found[real] = file
+        desktopReadAt = time
+        func entries(_ folder: String) -> [(id: String, entry: DesktopEntry)] {
+            ((try? fm.contentsOfDirectory(atPath: folder)) ?? []).filter { $0.hasSuffix(".desktop") }.sorted().compactMap { file in
+                guard let text = try? String(contentsOfFile: folder + "/" + file, encoding: .utf8) else { return nil }
+                return (file, DesktopEntry(contents: text))
             }
         }
-        desktop = found
+        desktop = LinuxBrowsers.registrations(system: systemFolders.flatMap(entries), user: entries(userFolder), resolve: resolve)
     }
 
     /// The real path of `program`, looked up in `PATH` when it has no slash.

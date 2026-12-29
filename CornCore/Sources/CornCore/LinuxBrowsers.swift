@@ -40,9 +40,10 @@ public enum LinuxBrowsers {
 
     /// Whether the user listed the browser as not a browser (`Configuration.notBrowsers`): by its executable's
     /// path, its file name, or the ID of the `.desktop` file that registers it (with or without `.desktop`).
+    /// An empty `desktopID` (a program only a user's entry registers, `userAdded`) matches no entry of the list.
     public static func listed(executable: String, desktopID: String?, notBrowsers: [String]) -> Bool {
         let name = (executable as NSString).lastPathComponent.lowercased()
-        let names = Set([executable.lowercased(), name]).union(desktopID.map { id in
+        let names = Set([executable.lowercased(), name]).union(desktopID.flatMap { $0.isEmpty ? nil : $0 }.map { id in
             let lower = id.lowercased()
             return [lower, lower.hasSuffix(".desktop") ? String(lower.dropLast(8)) : lower + ".desktop"]
         } ?? [])
@@ -59,23 +60,31 @@ public enum LinuxBrowsers {
         return !listed(executable: executable, desktopID: registered, notBrowsers: notBrowsers)
     }
 
-    /// The browsers `.desktop` files register, as real executable paths to desktop file IDs, for the daemon: every
-    /// system entry (earlier folders first), then the user's entries only for executables no system entry names.
-    /// So a user entry can add a browser, but never take one away or rename it (`listed` goes by the ID).
-    /// `resolve` gives the real path of an entry's program.
+    /// The ID given to a program that only a user's entry registers: it counts as registered, but its ID matches no
+    /// entry of `notBrowsers`, since the user chose it.
+    public static let userAdded = ""
+
+    /// The browsers `.desktop` files register, as real executable paths to desktop file IDs (the daemon and the
+    /// agent): every system entry (earlier folders first), then the user's entries only for executables no system
+    /// entry names as a browser, under `userAdded`. So a user entry can add a browser, but never take one away,
+    /// rename it, or give it an ID that the not-a-browser list matches (`listed` goes by the ID). A program a system
+    /// entry calls a terminal, editor or mail client (`nonBrowserCategories`) stays no browser, whatever a user entry
+    /// says. `resolve` gives the real path of an entry's program.
     public static func registrations(system: [(id: String, entry: DesktopEntry)], user: [(id: String, entry: DesktopEntry)],
                                      resolve: (String) -> String?) -> [String: String] {
         var found: [String: String] = [:]
-        for (id, entry) in system where entry.registersBrowser {
-            guard let program = entry.program, let real = resolve(program), found[real] == nil else { continue }
+        var excluded: Set<String> = []
+        for (id, entry) in system {
+            guard let program = entry.program, let real = resolve(program) else { continue }
+            if !entry.categories.isDisjoint(with: nonBrowserCategories) { excluded.insert(real) }
+            guard entry.registersBrowser, found[real] == nil else { continue }
             found[real] = id
         }
-        var added: [String: String] = [:]
-        for (id, entry) in user where entry.registersBrowser {
-            guard let program = entry.program, let real = resolve(program), found[real] == nil, added[real] == nil else { continue }
-            added[real] = id
+        for (_, entry) in user where entry.registersBrowser {
+            guard let program = entry.program, let real = resolve(program), found[real] == nil, !excluded.contains(real) else { continue }
+            found[real] = userAdded
         }
-        return found.merging(added) { system, _ in system }
+        return found
     }
 }
 

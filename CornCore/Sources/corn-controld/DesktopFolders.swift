@@ -7,8 +7,9 @@ import Glibc
 /// The browsers `.desktop` files register, read by the daemon itself so the backstop knows them without an agent
 /// report (`LinuxBrowsers.registrations`): the system's folders, and the session user's
 /// `~/.local/share/applications` read as root can do it safely there: regular files only, at most `maxSize` bytes
-/// and `maxFiles` files, and no link followed, neither on the way into the folder nor to a file. Read again only when
-/// a folder changed.
+/// and `maxFiles` files, and no link followed, neither on the way into the folder nor to a file. Read again when a
+/// folder changed (an entry added, removed or replaced), and at least every `refreshAfter` seconds, so an entry edited
+/// in place counts within that time.
 struct DesktopFolders {
     /// Real entries are a few kilobytes; a bigger file is skipped.
     static let maxSize = 64 << 10
@@ -16,6 +17,8 @@ struct DesktopFolders {
     static let maxFiles = 4000
     /// The user's folder below the home folder, entered one component at a time.
     static let userFolder = [".local", "share", "applications"]
+    /// The longest an entry edited in place (its folder unchanged) goes unnoticed.
+    static let refreshAfter: TimeInterval = 60
 
     var systemFolders = ["/usr/local/share/applications", "/usr/share/applications"]
     /// Where an entry's program without a slash is looked up: the system's folders, never the user's `PATH`.
@@ -30,7 +33,11 @@ struct DesktopFolders {
         var device: UInt64, inode: UInt64, modified: Int, modifiedNanos: Int
     }
 
+    /// The clock of `refreshAfter` (monotonic is not needed: a jump only reads the folders once more or later).
+    var now: () -> Date = Date.init
+
     private var stamps: [Stamp?] = []
+    private var readAt = Date.distantPast
     private var user: UInt32?
     private var known: [String: String] = [:]
 
@@ -42,8 +49,10 @@ struct DesktopFolders {
         let all = system + [own]
         defer { for fd in all where fd >= 0 { close(fd) } }
         let now = all.map(Self.stamp)
-        if now == stamps, user == self.user, !stamps.isEmpty { return known }
+        let time = self.now()
+        if now == stamps, user == self.user, !stamps.isEmpty, abs(time.timeIntervalSince(readAt)) < Self.refreshAfter { return known }
         stamps = now
+        readAt = time
         self.user = user
         let systemEntries = system.flatMap { Self.entries($0, followingLinks: true) }
         let userEntries = Self.entries(own, followingLinks: false)
