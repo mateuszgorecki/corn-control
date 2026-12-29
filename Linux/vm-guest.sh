@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+# The guest side of the VM test (Linux/vm-test.sh): runs as root in a CachyOS live session whose overlay survives a
+# reboot. Phase 1 installs the daemon and checks DNS filtering, the firewall, repairs, NetworkManager, WireGuard and
+# uninstalling, then sets up again and forces a reboot in the middle of it. Phase 2 checks the recovery, a kill -9 in
+# the middle of a setup, and a last uninstall. Each phase ends with `PHASEn passed=N failed=M`.
+#
+# Checks that need the internet (packages, the encrypted upstream, the block lists) say so. Synthetic data only.
+set -uo pipefail
+phase=${1:?usage: vm-guest.sh phase1|phase2}
+payload=http://10.0.2.2:8099
+owner=liveuser
+blocked=example.org     # a block's domain: must not resolve while the block blocks
+free=example.com        # resolves
+passed=0
+failed=0
+ok() { passed=$((passed + 1)); echo "ok: $*"; }
+fail() { failed=$((failed + 1)); echo "FAIL: $*"; }
+step() { echo "step: $*"; }
+check() { local what=$1; shift; if "$@"; then ok "$what"; else fail "$what"; fi; }
+# A check of DNS: a failure also prints the diagnosis.
+dns_check() { local what=$1; shift; if "$@"; then ok "$what"; else fail "$what"; diag; fi; }
+as_owner() { runuser -u "$owner" -- "$@"; }
+# Waits up to $1 seconds for the command to succeed.
+within() { local end=$((SECONDS + $1)); shift; while ! "$@"; do [ $SECONDS -ge $end ] && return 1; sleep 1; done; }
+finish() { echo "PHASE${phase#phase} passed=$passed failed=$failed"; }
+# What the units logged, for a failed check that leaves nothing else to look at.
+journal() { journalctl -b --no-pager -o cat -n "${2:-40}" -u "$1" 2>&1 | sed 's/^/note: /'; }
+# The DNS side as it is now, once per phase, after the first failed DNS check.
+diagnosed=
+diag() {
+  [ -n "$diagnosed" ] && return; diagnosed=1
+  { echo "--- resolvectl dns"; resolvectl dns; echo "--- resolvectl query $free"; resolvectl query "$free"
+    echo "--- dig @127.0.0.1 $free"; dig +time=3 +tries=1 @127.0.0.1 "$free" A | grep -E 'status:|IN'
+    echo "--- drop-ins"; ls -l /etc/systemd/resolved.conf.d /etc/NetworkManager/conf.d
+    echo "--- cornctl status"; status; echo "--- /etc/resolv.conf"; ls -l /etc/resolv.conf
+  } 2>&1 | sed 's/^/note: /'
+  journal corn-controld 40; journal corn-control-dns 25; journal systemd-resolved 15
+}
+
+# --- what the checks look at ---
+status() { as_owner cornctl status 2>&1; }
+resolver_running() { status | grep -q "^resolver: running"; }
+uninstalled() { status | grep -q "^uninstalled at"; }
+table() { nft list table inet corn_control >/dev/null 2>&1; }
+no_table() { ! table; }
+dropins() { [ -f /etc/systemd/resolved.conf.d/zz-corn-control.conf ] && [ -f /etc/NetworkManager/conf.d/zz-corn-control.conf ]; }
+any_dropin() { [ -e /etc/systemd/resolved.conf.d/zz-corn-control.conf ] || [ -e /etc/NetworkManager/conf.d/zz-corn-control.conf ]; }
+global_local() { resolvectl dns | grep -q "^Global: 127.0.0.1$"; }
+# IPv4 addresses for $1 through systemd-resolved (resolvectl) and through a plain query to its stub.
+v4_resolved() { resolvectl query --legend=no -4 "$1" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -1; }
+v4_stub() { dig +time=3 +tries=2 +short @127.0.0.53 "$1" A 2>/dev/null | grep -E '^[0-9.]+$' | head -1; }
+resolves() { [ -n "$(v4_resolved "$1")" ] && [ -n "$(v4_stub "$1")" ]; }
+resolves_any() { [ -n "$(v4_resolved "$1")" ] || [ -n "$(v4_stub "$1")" ]; }
+blocked_now() { ! resolves_any "$blocked"; }
+# A plain query that gets an answer (any status) from SERVER.
+answers_at() { dig +time=2 +tries=1 @"$1" "$free" A 2>&1 | grep -q "status:"; }
+refused_at() { ! answers_at "$1"; }
+filtering() { blocked_now && resolves "$free"; }
+working() { resolver_running && table && dropins && global_local && filtering; }
+clean() {
+  no_table && ! any_dropin && [ ! -e /var/lib/corn-control/resolver ] && [ ! -e /var/lib/corn-control/lists ] \
+    && [ ! -e /var/cache/corn-control-dns ] && [ ! -e /var/cache/private/corn-control-dns ] \
+    && ! systemctl is-active -q corn-control-dns.service && ! global_local
+}
+wait_uninstalled() { within 240 uninstalled; }
+# Asks for an uninstall and waits until everything is down.
+uninstall() { as_owner cornctl uninstall >/dev/null 2>&1; wait_uninstalled; }
+first_dropin() { within 120 any_dropin; }
+ufw_rules() { nft list ruleset 2>/dev/null | sed '/^table inet corn_control/,/^}/d' | sed -E 's/counter packets [0-9]+ bytes [0-9]+/counter/'; }
+ufw_intact() { diff <(ufw_rules) /root/ufw-before.txt >/dev/null; }
+# A VPN's answer (10.99.0.99) or the block's domain resolving would be a bypass.
+no_vpn_bypass() { blocked_now && [ -n "$(v4_resolved "$free")" ] && [ "$(v4_resolved "$free")" != 10.99.0.99 ]; }
+
+if [ "$phase" = phase1 ]; then
+  step "preparing the live session"
+  # systemd-resolved as on the target laptop, with the stub in /etc/resolv.conf.
+  systemctl enable --now systemd-resolved >/dev/null 2>&1
+  ln -sfn /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+  systemctl restart NetworkManager
+  within 60 bash -c 'getent hosts archlinux.org >/dev/null' || echo "note: no name resolution yet"
+  step "installing packages (internet)"
+  if pacman -Sy --noconfirm --needed dnscrypt-proxy nftables ufw wireguard-tools bind dnsmasq >/root/pacman.log 2>&1; then
+    ok "packages installed (internet)"
+  else
+    fail "packages installed (internet)"; tail -5 /root/pacman.log; finish; exit 1
+  fi
+  systemctl disable --now dnscrypt-proxy.socket dnscrypt-proxy.service >/dev/null 2>&1
+  ufw --force enable >/dev/null
+  ufw allow 2222/tcp >/dev/null
+  ufw_rules >/root/ufw-before.txt
+  baseline_dns=$(resolvectl dns | grep '^Global:')
+  echo "$baseline_dns" >/root/baseline-dns.txt
+  readlink /etc/resolv.conf >/root/baseline-resolv.txt
+
+  step "installing corn-controld"
+  for f in corn-controld cornctl corn-controld.service corn-control-dns.service; do curl -fsS "$payload/$f" -o "/root/$f" || fail "download $f"; done
+  install -m 755 /root/corn-controld /root/cornctl /usr/local/bin/
+  install -m 644 /root/corn-controld.service /root/corn-control-dns.service /etc/systemd/system/
+  # The test switch of Debug builds: loosening filter changes (an uninstall) wait 20 s instead of 30 min.
+  mkdir -p /etc/systemd/system/corn-controld.service.d
+  printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/corn-controld --cooldown 20\n' >/etc/systemd/system/corn-controld.service.d/test.conf
+  systemctl daemon-reload
+  corn-controld --set-owner "$owner" >/dev/null
+
+  systemctl enable --now corn-controld >/dev/null 2>&1
+  if ! within 30 bash -c "runuser -u $owner -- cornctl status >/dev/null 2>&1"; then
+    fail "the daemon runs"
+    systemctl status --no-pager corn-controld 2>&1 | sed 's/^/note: /'; journal corn-controld 60
+    finish; exit 1
+  fi
+  ok "the daemon runs"
+
+  step "a block with a domain and an app folder (synthetic) while something else holds port 53"
+  systemctl start dnscrypt-proxy.service
+  within 20 bash -c 'ss -Hlnu "sport = :53" | grep -q 127.0.0.1:53' || echo "note: the distribution's dnscrypt-proxy did not listen"
+  mkdir -p "/home/$owner/blocked"
+  cp /usr/bin/sleep "/home/$owner/blocked/sleep"
+  cat >"/home/$owner/vm-config.json" <<EOF
+{"version": 1, "blocks": [
+  {"id": "00000000-0000-4000-8000-0000000000a1", "name": "VM test", "enabled": true, "mode": "continuous",
+   "web": ["$blocked"], "exceptions": [], "segments": [], "continuousBreak": {"none": {}}, "lock": {"none": {}},
+   "apps": [{"folder": {"path": "/home/$owner/blocked"}}]}
+]}
+EOF
+  chown -R "$owner:" "/home/$owner/blocked" "/home/$owner/vm-config.json"
+  check "cornctl import as the owner" as_owner cornctl import --from "/home/$owner/vm-config.json"
+  check "status says what holds the port" \
+    within 90 bash -c "runuser -u $owner -- cornctl status | grep -q '^resolver: failed: 127.0.0.1:53 is taken by dnscrypt-proxy'"
+  status | sed -n '/^resolver/s/^/note: /p'
+  status | grep -q '^resolver: failed: 127.0.0.1:53 is taken' || {
+    { systemctl is-active dnscrypt-proxy.service dnscrypt-proxy.socket; ss -Hlnup 'sport = :53'; } 2>&1 | sed 's/^/note: /'
+    journal corn-controld 25; journal dnscrypt-proxy 10
+  }
+  check "with the port taken, no drop-in, table or DNS change" bash -c '! [ -e /etc/systemd/resolved.conf.d/zz-corn-control.conf ] && ! nft list table inet corn_control >/dev/null 2>&1 && [ "$(resolvectl dns | grep "^Global:")" = "$(cat /root/baseline-dns.txt)" ]'
+  systemctl stop dnscrypt-proxy.service
+  check "the resolver runs once the port is free (internet: upstream)" within 240 resolver_running
+  status | sed -n '/^resolver/s/^/note: /p'
+  resolver_running || { journal corn-controld; journal corn-control-dns; }
+
+  step "units and hardening"
+  check "corn-controld runs under its unit" systemctl is-active -q corn-controld.service
+  check "the resolver runs under corn-control-dns.service" systemctl is-active -q corn-control-dns.service
+  check "the daemon keeps only its capabilities" bash -c '[ "$(systemctl show -p CapabilityBoundingSet --value corn-controld)" = "cap_kill cap_net_admin cap_sys_ptrace" ]'
+  check "the daemon's /etc is read-only but for the drop-in folders" bash -c 'systemctl show -p ProtectSystem --value corn-controld | grep -qx strict && systemctl show -p ReadWritePaths --value corn-controld | grep -q resolved.conf.d'
+  pid=$(systemctl show -p MainPID --value corn-control-dns)
+  check "dnscrypt-proxy runs as a user of its own with only CAP_NET_BIND_SERVICE" \
+    bash -c "[ \$(stat -c %u /proc/$pid) -ne 0 ] && [ \"\$(grep CapEff /proc/$pid/status | awk '{print \$2}')\" = 0000000000000400 ]"
+  check "the distribution's dnscrypt-proxy.service is untouched" bash -c '! systemctl is-enabled -q dnscrypt-proxy.service && ! systemctl is-active -q dnscrypt-proxy.service'
+  systemd-analyze security corn-control-dns.service 2>/dev/null | tail -1 | sed 's/^/note: /'
+  systemd-analyze security corn-controld.service 2>/dev/null | tail -1 | sed 's/^/note: /'
+
+  step "blocking"
+  runuser -u "$owner" -- "/home/$owner/blocked/sleep" 300 &
+  app=$!
+  check "an app of the active block is closed" within 10 bash -c "! kill -0 $app 2>/dev/null"
+  check "the block's domain doesn't resolve through resolvectl" bash -c "[ -z \"\$(resolvectl query --legend=no -4 $blocked 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+')\" ]"
+  check "nor through a plain query to 127.0.0.53" bash -c "[ -z \"\$(dig +short @127.0.0.53 $blocked A | grep -E '^[0-9.]+$')\" ]"
+  dns_check "another domain resolves through both (internet: upstream)" resolves "$free"
+  check "a public server on port 53 is refused" refused_at 9.9.9.9
+  check "QEMU's own DNS server is refused" refused_at 10.0.2.3
+  check "a known DoH address is refused" bash -c '! curl -sS --max-time 5 -o /dev/null https://1.1.1.1/dns-query 2>/dev/null'
+  dns_check "system DNS asks only 127.0.0.1" global_local
+  check "ufw stays on" bash -c 'ufw status | grep -q "Status: active"'
+  check "ufw's rules are intact" ufw_intact
+  ufw_intact || diff <(ufw_rules) /root/ufw-before.txt | head -20
+
+  step "NetworkManager reconnect"
+  conn=$(nmcli -t -f NAME,TYPE connection show --active | awk -F: '$2 ~ /ethernet/ {print $1; exit}')
+  nmcli connection down "$conn" >/dev/null 2>&1; nmcli connection up "$conn" >/dev/null 2>&1
+  sleep 3
+  dns_check "after a reconnect DNS still asks only 127.0.0.1" global_local
+  check "after a reconnect the block's domain still doesn't resolve" within 20 filtering
+
+  step "WireGuard with its own DNS server (two network namespaces)"
+  ip netns add cornpeer
+  ip link add vcorn0 type veth peer name vcorn1
+  ip link set vcorn1 netns cornpeer
+  nmcli device set vcorn0 managed no >/dev/null 2>&1
+  ip addr add 10.98.0.1/24 dev vcorn0 && ip link set vcorn0 up
+  ip -n cornpeer addr add 10.98.0.2/24 dev vcorn1 && ip -n cornpeer link set vcorn1 up && ip -n cornpeer link set lo up
+  wg genkey >/root/wg-a.key; wg pubkey </root/wg-a.key >/root/wg-a.pub
+  wg genkey >/root/wg-b.key; wg pubkey </root/wg-b.key >/root/wg-b.pub
+  ip -n cornpeer link add wgpeer type wireguard
+  ip netns exec cornpeer wg set wgpeer listen-port 51820 private-key /root/wg-b.key peer "$(cat /root/wg-a.pub)" allowed-ips 10.99.0.2/32
+  ip -n cornpeer addr add 10.99.0.1/24 dev wgpeer && ip -n cornpeer link set wgpeer up
+  # The VPN's DNS server answers every name with 10.99.0.99.
+  ip netns exec cornpeer dnsmasq --no-resolv --no-hosts --bind-interfaces --listen-address=10.99.0.1 --address=/#/10.99.0.99 --pid-file=/root/dnsmasq.pid
+  cat >/root/wgcorn.conf <<EOF
+[Interface]
+PrivateKey = $(cat /root/wg-a.key)
+Address = 10.99.0.2/24
+DNS = 10.99.0.1
+
+[Peer]
+PublicKey = $(cat /root/wg-b.pub)
+Endpoint = 10.98.0.2:51820
+AllowedIPs = 10.99.0.0/24
+PersistentKeepalive = 5
+EOF
+  nmcli connection import type wireguard file /root/wgcorn.conf >/dev/null && nmcli connection up wgcorn >/dev/null 2>&1
+  check "the tunnel works" within 20 ping -c1 -W2 10.99.0.1
+  check "the VPN's DNS server answers inside its namespace" bash -c '[ "$(ip netns exec cornpeer dig +short @10.99.0.1 example.org A)" = 10.99.0.99 ]'
+  dns_check "with the VPN up, DNS still asks only 127.0.0.1" global_local
+  check "with the VPN up, the block's domain still doesn't resolve" no_vpn_bypass
+  check "the VPN's DNS server on port 53 is refused" refused_at 10.99.0.1
+  # A VPN client that hands its server to systemd-resolved itself, for every domain.
+  resolvectl dns wgcorn 10.99.0.1; resolvectl domain wgcorn '~.'
+  resolvectl flush-caches
+  check "a VPN server pushed into resolved for every domain doesn't bypass it" no_vpn_bypass
+  nmcli connection delete wgcorn >/dev/null 2>&1
+  kill "$(cat /root/dnsmasq.pid)" 2>/dev/null
+  ip netns del cornpeer; ip link del vcorn0 2>/dev/null
+
+  step "repairs"
+  nft flush ruleset
+  check "after nft flush ruleset the table is back within the guard interval" within 40 table
+  ufw reload >/dev/null
+  rm -f /etc/systemd/resolved.conf.d/zz-corn-control.conf
+  check "a deleted drop-in is back within the guard interval" within 40 bash -c '[ -f /etc/systemd/resolved.conf.d/zz-corn-control.conf ] && resolvectl dns | grep -q "^Global: 127.0.0.1$"'
+  check "still filtering after the repairs" within 20 filtering
+  systemctl stop corn-control-dns.service
+  check "a stopped resolver doesn't leave DNS dead once the guard ran" within 45 resolves "$free"
+
+  step "uninstall"
+  check "uninstall finishes (cooldown 20 s)" uninstall
+  check "after uninstall names resolve (internet)" within 30 resolves "$free"
+  check "after uninstall the block's domain resolves again" within 30 resolves "$blocked"
+  check "after uninstall no table, drop-in, store file, cache or running unit of ours remains" clean
+  check "after uninstall system DNS is as before" bash -c '[ "$(resolvectl dns | grep "^Global:")" = "$(cat /root/baseline-dns.txt)" ] && [ "$(readlink /etc/resolv.conf)" = "$(cat /root/baseline-resolv.txt)" ]'
+  check "ufw is still on" bash -c 'ufw status | grep -q "Status: active"'
+
+  step "set up again, then a forced reboot in the middle of it"
+  as_owner cornctl uninstall --cancel >/dev/null 2>&1
+  if first_dropin; then
+    ok "setup reached its first drop-in"
+    finish
+    sync
+    systemctl reboot --force
+    sleep 60
+  else
+    fail "setup reached its first drop-in"
+    finish
+  fi
+  exit 0
+fi
+
+# --- phase 2: after the reboot ---
+step "after a forced reboot in the middle of setup"
+check "the daemon came back" within 60 systemctl is-active -q corn-controld.service
+check "the setup finishes after the reboot (internet: upstream)" within 240 working
+check "an app of the active block is still closed" bash -c "runuser -u $owner -- /home/$owner/blocked/sleep 300 & p=\$!; for i in \$(seq 10); do kill -0 \$p 2>/dev/null || exit 0; sleep 1; done; kill \$p; exit 1"
+
+step "kill -9 in the middle of setup"
+check "uninstall finishes" uninstall
+as_owner cornctl uninstall --cancel >/dev/null 2>&1
+if first_dropin; then
+  kill -9 "$(systemctl show -p MainPID --value corn-controld)"
+  ok "killed the daemon once its first drop-in was there"
+else
+  fail "setup reached its first drop-in"
+fi
+check "after kill -9 systemd restarts the daemon and the setup finishes" within 240 working
+
+step "kill -9 in the middle of taking down"
+as_owner cornctl uninstall >/dev/null 2>&1
+if within 120 no_table; then
+  kill -9 "$(systemctl show -p MainPID --value corn-controld)"
+  ok "killed the daemon once its table was gone"
+else
+  fail "taking down removed the table"
+fi
+check "after kill -9 the uninstall finishes" wait_uninstalled
+check "after it names resolve (internet)" within 30 resolves "$free"
+check "and nothing of ours remains" clean
+finish

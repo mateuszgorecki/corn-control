@@ -152,8 +152,7 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
             reloadNetworkManager()
         }
         if resolved {
-            try FileManager.default.createDirectory(at: resolvedDropIn.deletingLastPathComponent(), withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o755])
+            try makeReadableFolder(resolvedDropIn.deletingLastPathComponent())
             // Also when the file was there but resolved never read it (a restart that failed, or a daemon killed
             // in between).
             if try write(LinuxDNSFiles.resolved, to: resolvedDropIn) || !resolvedUsesOnlyLocal() {
@@ -191,6 +190,14 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
         guard !isLink, ours(url) else {
             throw ResolverFailure("\(url.path) exists and was not written by corn-controld; nothing was changed")
         }
+    }
+
+    /// Makes `folder` if it is missing, readable to everyone (systemd-resolved reads it as a user of its own; the
+    /// daemon's UMask would leave it root only).
+    private func makeReadableFolder(_ folder: URL) throws {
+        guard !FileManager.default.fileExists(atPath: folder.path) else { return }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
     }
 
     private func write(_ contents: String, to url: URL) throws -> Bool {

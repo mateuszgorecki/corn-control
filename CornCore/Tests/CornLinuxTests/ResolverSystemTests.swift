@@ -238,6 +238,9 @@ struct LinuxWorld {
         #expect(w.read(w.system.resolvedDropIn) == LinuxDNSFiles.resolved)
         #expect(w.read(w.system.networkManagerDropIn) == LinuxDNSFiles.networkManager)
         #expect(w.changes == ["systemctl reload NetworkManager.service", "systemctl restart systemd-resolved.service"])
+        let folder = w.system.resolvedDropIn.deletingLastPathComponent().path
+        #expect((try FileManager.default.attributesOfItem(atPath: folder)[.posixPermissions] as? Int) == 0o755,
+                "systemd-resolved reads the folder as a user of its own")
         #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: w.resolvConf.path)) != nil, "the stub link stays")
         #expect(w.system.dnsPinned())
         // A second pass changes nothing.

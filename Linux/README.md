@@ -5,10 +5,10 @@ and trusted time, answers `cornctl` over a Unix socket and closes the applicatio
 rules are the macOS daemon's (`CornCore`); the Linux parts live in `CornCore/Sources/corn-controld` and
 `CornCore/Sources/CornSocket`, which the package declares on Linux only.
 
-DNS filters, the firewall, browser policies, the agent (browsers, allowances, notifications) and a package come
-later. Until then:
+It also runs the DNS filters with the macOS presets, through the distribution's `dnscrypt-proxy` (see DNS filters
+below). Browser policies, the agent (browsers, allowances, notifications) and a package come later. Until then:
 
-- filter, migration and uninstall requests answer that they are not available on Linux;
+- migration from the macOS script answers that it is not available on Linux;
 - there is no agent, so the daemon always sees it as silent: a block with an allowance blocks as if the allowance
   were used up, and the browser part of the backstop is off (`LinuxBrowserBackstop`).
 
@@ -17,7 +17,8 @@ later. Until then:
 ```sh
 cd CornCore && swift build -c release --product corn-controld && swift build -c release --product cornctl
 sudo install -m 755 .build/release/corn-controld .build/release/cornctl /usr/local/bin/
-sudo install -m 644 ../Linux/corn-controld.service /etc/systemd/system/
+sudo pacman -S --needed dnscrypt-proxy nftables     # or the distribution's packages of the same name
+sudo install -m 644 ../Linux/corn-controld.service ../Linux/corn-control-dns.service /etc/systemd/system/
 sudo corn-controld --set-owner "$USER"
 sudo systemctl daemon-reload && sudo systemctl enable --now corn-controld
 cornctl status
@@ -32,6 +33,9 @@ Configurations exported on macOS import here (`cornctl import --from FILE`).
 |---|---|
 | `/var/lib/corn-control` | the store (root only), in the macOS format: `state.json`, `clock.json`, `heartbeat.json`, `stats.json`, plus `owner` |
 | `/run/corn-control/daemon.sock` | the socket; who may talk is decided per connection |
+| `/var/lib/corn-control/resolver` | the resolver's configuration, block lists and `corn_control.nft`, written by the daemon |
+| `/var/cache/corn-control-dns` | the resolver unit's cache (the public resolver list) |
+| `/etc/systemd/resolved.conf.d/zz-corn-control.conf`, `/etc/NetworkManager/conf.d/zz-corn-control.conf` | the DNS drop-ins while DNS protection is on |
 | `corn-controld --dev DIR` | a dev daemon in the foreground as the current user, store and socket (`DIR/daemon.sock`) in `DIR`; `cornctl --dev DIR` reaches it |
 
 ## Who may connect
@@ -41,6 +45,38 @@ Requests only the agent sends (usage reports) are refused until there is a Linux
 from its root-owned installed executable. Unlike the macOS code-signature check, any program the owner runs can
 send what `cornctl` sends; the lock rules apply to all of it. One user's clients hold at most 16 connections at
 once, and the last 8 of the 64 are kept for root, so idle clients never lock root out.
+
+## DNS filters and the firewall
+
+While a filter is on, the daemon keeps four things in place, in this order, and takes them down in reverse:
+
+1. the resolver: `corn-control-dns.service` (shipped, not enabled; the daemon starts it) runs `/usr/bin/dnscrypt-proxy`
+   on 127.0.0.1:53 with the configuration and block lists the daemon writes, as a user of its own with only
+   `CAP_NET_BIND_SERVICE`. The distribution's `dnscrypt-proxy.service` is left alone. If something else listens on
+   127.0.0.1:53, `cornctl status` names it and nothing is changed;
+2. once the resolver answers, system DNS: a systemd-resolved drop-in that asks only 127.0.0.1 for every domain
+   (`Domains=~.`), with no fallback, and a NetworkManager drop-in that keeps connections and VPNs from handing their
+   DNS servers to systemd-resolved (`dns=none`). systemd-resolved stays on, so `/etc/resolv.conf` keeps pointing at
+   its stub. A drop-in of the same name the daemon didn't write is never overwritten: DNS protection stays off and
+   status says why;
+3. the firewall: the nftables table `inet corn_control` refuses DNS (53) and DoT (853) that bypasses the resolver,
+   and the well-known DoH servers, the rules of the macOS pf anchor. Other tables (ufw's, NetworkManager's) are not
+   touched;
+4. the guard, every 30 s: a flushed table, a deleted drop-in or a stopped resolver are put back.
+
+`cornctl uninstall` (after the cooldown) takes all of it down, removes the daemon's resolver files, the cache and
+the drop-ins, and puts system DNS back as it was. The lock rules of filters apply as on macOS.
+
+Limitations:
+
+- Without systemd-resolved, the daemon would pin `/etc/resolv.conf` to 127.0.0.1 and put the original back
+  afterwards, but its sandbox (`ProtectSystem=strict`) doesn't let it write `/etc`: on such a system DNS protection
+  covers only the firewall and the resolver. Status says DNS isn't pinned.
+- After a reboot, the table and the resolver come back when the daemon starts (`multi-user.target`), not earlier.
+- A DNS server that a program asks directly on a port other than 53/853, or DoH to a server not on the list, is not
+  refused (as on macOS).
+- `corn-control-arch.sh`, if installed, keeps its own resolver and table; the daemon leaves DNS to it (status says so).
+- The units stay installed after an uninstall; disable and remove them with the package.
 
 ## App rules
 
@@ -79,4 +115,10 @@ session.
 - `swift test` in `CornCore` runs the unit tests (`CornLinuxTests` on Linux).
 - `Linux/live-test.sh` builds both executables and runs the daemon as root in a throwaway, unprivileged Docker
   container with an owner and a third user.
-- `Linux/verify-unit.sh` checks the unit with `systemd-analyze verify` without installing it.
+- `Linux/verify-unit.sh` checks both units with `systemd-analyze verify` without installing them.
+- `Linux/vm-test.sh ISO [OUT]` is the live test of DNS filters and the firewall on a real systemd system: it boots
+  an Arch-based live ISO (CachyOS) in QEMU/KVM inside a Docker container, installs the daemon and both units in the
+  guest and checks blocking, refusals, repairs, ufw, NetworkManager, a WireGuard VPN with its own DNS server,
+  uninstalling, a forced reboot and a `kill -9` in the middle of a setup (`Linux/vm-guest.sh` lists every check).
+  Nothing changes on the machine that runs it. Checks marked "internet" need the guest's network (packages, the
+  encrypted upstream).
