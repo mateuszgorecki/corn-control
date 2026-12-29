@@ -1,5 +1,9 @@
 import Foundation
+#if canImport(Security)
 import Security
+#endif
+
+#if canImport(Security)
 
 /// A running process's code against the file at its path. The production daemon checks every XPC connection
 /// against our team's code requirement, and that check reads the code on disk: once an update replaced the
@@ -33,3 +37,26 @@ public enum RunningCode {
         return validity == errSecCSStaticCodeChanged || gone.contains(validity)
     }
 }
+
+#else
+
+/// A running process's code against the file at its path. On Linux the kernel tells: once an update has
+/// replaced or deleted the file a process runs from, `/proc/<pid>/exe` names it with a " (deleted)" suffix.
+public enum RunningCode {
+    /// Whether the code that process `pid` runs no longer matches its file on disk, or its file is gone.
+    /// False when it matches or can't be read for another reason.
+    public static func changedOnDisk(pid: Int32) -> Bool {
+        guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: "/proc/\(pid)/exe") else {
+            return false
+        }
+        return changed(exeLink: target)
+    }
+
+    /// Whether this process's own code no longer matches its file on disk, or its file is gone.
+    public static func ownChangedOnDisk() -> Bool { changedOnDisk(pid: getpid()) }
+
+    /// Reads the target of the `/proc/<pid>/exe` link.
+    static func changed(exeLink target: String) -> Bool { target.hasSuffix(" (deleted)") }
+}
+
+#endif

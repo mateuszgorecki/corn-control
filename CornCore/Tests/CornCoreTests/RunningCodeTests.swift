@@ -1,3 +1,4 @@
+#if canImport(Security)
 import Foundation
 import Testing
 
@@ -94,3 +95,4 @@ import Testing
         }
     }
 }
+#endif

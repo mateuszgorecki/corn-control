@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(Security)
 import Security
+#endif
 import Testing
 
 @testable import CornCore
@@ -222,6 +224,8 @@ import Testing
         #expect(!StaleAgents.unlinkedPath(name: "CornControlAgent").hasPrefix("/"))
     }
 
+    // The Security status codes are macOS-only; `RunningCodeLinuxTests` covers Linux's reading of a deleted file.
+    #if canImport(Security)
     @Test func runningCodeCountsAMissingFileAsChanged() {
         #expect(RunningCode.changed(copied: errSecSuccess, validity: errSecCSStaticCodeChanged))
         #expect(RunningCode.changed(copied: RunningCode.fileNotFound, validity: nil))
@@ -232,6 +236,7 @@ import Testing
         #expect(!RunningCode.changed(copied: errSecCSNoSuchCode, validity: nil))
         #expect(!RunningCode.changed(copied: errSecSuccess, validity: errSecCSUnsigned))
     }
+    #endif
 
     // MARK: The backstop closes browsers only
 

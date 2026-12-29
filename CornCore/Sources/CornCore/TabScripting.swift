@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationXML)
+import FoundationXML
+#endif
 
 /// How a browser's scripting dictionary reaches the tab the user is looking at.
 public enum TabAccess: String, Hashable, Sendable {

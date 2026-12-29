@@ -1,4 +1,8 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 import Foundation
 
 /// Checks minisign signatures (Ed25519, over the file or over its BLAKE2b-512 hash), as dnscrypt-proxy's
