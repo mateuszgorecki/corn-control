@@ -128,7 +128,12 @@ public final class PolicyGuard {
         if (try? Data(contentsOf: paths.copy(domain))) != data {
             try AtomicFile.write(data, to: paths.copy(domain), mode: 0o600)
         }
-        if let currentDict, NSDictionary(dictionary: currentDict).isEqual(to: merged) {
+        #if canImport(Darwin)
+        let unchanged = currentDict.map { NSDictionary(dictionary: $0).isEqual(to: merged) } ?? false
+        #else
+        let unchanged = currentDict.map { Self.sameValues($0, merged) } ?? false
+        #endif
+        if unchanged {
             try system.flags.setImmutable(dst, true)
             return false
         }
@@ -174,6 +179,14 @@ public final class PolicyGuard {
             return nil
         }
         return Array(Set(domains)).sorted()
+    }
+
+    /// Whether two property list dictionaries hold the same values. Where `NSDictionary.isEqual` can't compare
+    /// Swift values (Linux), they are compared as sorted JSON, which tells a boolean from a number.
+    static func sameValues(_ a: [String: Any], _ b: [String: Any]) -> Bool {
+        guard let x = try? JSONSerialization.data(withJSONObject: a, options: .sortedKeys),
+              let y = try? JSONSerialization.data(withJSONObject: b, options: .sortedKeys) else { return false }
+        return x == y
     }
 
     /// A property list file's top-level dictionary, or `nil` when it isn't one.

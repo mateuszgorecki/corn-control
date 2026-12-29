@@ -12,6 +12,25 @@ private func flatten(_ policy: DomainPolicy) -> [String: Any] {
     Dictionary(uniqueKeysWithValues: policy.settings.map { ($0.path.joined(separator: "."), $0.value.plist) })
 }
 
+/// Whether two property list values are equal (`NSObject.isEqual` doesn't compare Swift values on Linux).
+private func sameValue(_ a: Any?, _ b: Any) -> Bool {
+    #if canImport(Darwin)
+    (a as? NSObject)?.isEqual(b) == true
+    #else
+    guard let a, let x = try? JSONSerialization.data(withJSONObject: [a], options: .sortedKeys),
+          let y = try? JSONSerialization.data(withJSONObject: [b], options: .sortedKeys) else { return false }
+    return x == y
+    #endif
+}
+
+private func sameDictionary(_ a: [String: Any], _ b: [String: Any]) -> Bool {
+    #if canImport(Darwin)
+    NSDictionary(dictionary: a).isEqual(to: b)
+    #else
+    PolicyGuard.sameValues(a, b)
+    #endif
+}
+
 private func plist(_ data: Data) -> [String: Any]? { PolicyGuard.dictionary(data) }
 
 @Suite struct BrowserPoliciesTests {
@@ -77,7 +96,7 @@ private func plist(_ data: Data) -> [String: Any]? { PolicyGuard.dictionary(data
             #expect(Set(ours.keys) == Set(wanted.keys), "\(policy.domain)")
             for (key, json) in wanted {
                 let value = try JSONSerialization.jsonObject(with: Data(json.utf8), options: .fragmentsAllowed)
-                #expect((ours[key] as? NSObject)?.isEqual(value) == true, "\(policy.domain) \(key): \(json)")
+                #expect(sameValue(ours[key], value), "\(policy.domain) \(key): \(json)")
             }
         }
         #expect(try array("GECKO_DOMAINS") == BrowserPolicies.geckoDomains)
@@ -152,7 +171,7 @@ final class FakePolicySystem: PolicySystem, @unchecked Sendable {
         #expect(system.reloads == 1)
         for policy in targets {
             let written = try #require(file(policy.domain))
-            #expect(NSDictionary(dictionary: written).isEqual(to: policy.merged(into: [:])))
+            #expect(sameDictionary(written, policy.merged(into: [:])))
             #expect(system.fakeFlags.immutable.contains(paths.managedFile(policy.domain).path))
             #expect(FileManager.default.fileExists(atPath: paths.noOriginal(policy.domain).path))
         }

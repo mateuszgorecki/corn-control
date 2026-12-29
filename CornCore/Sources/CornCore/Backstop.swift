@@ -427,7 +427,11 @@ public struct BundleIDReader {
         var data = Data(count: size)
         var done = 0
         while done < size {
+            #if canImport(Darwin)
             let n = data.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress! + done, size - done) }
+            #else
+            let n = data.withUnsafeMutableBytes { Glibc.read(fd, $0.baseAddress! + done, size - done) }
+            #endif
             if n <= 0 { break }
             done += n
         }

@@ -68,7 +68,7 @@ public final class PolicyFeed: @unchecked Sendable {
     }
 
     /// Seconds of a clock that keeps running through sleep and ignores the date.
-    public static func monotonic() -> TimeInterval { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9 }
+    public static func monotonic() -> TimeInterval { Double(SleepInclusiveClock.nanoseconds(CLOCK_MONOTONIC_RAW)) / 1e9 }
 
     /// The policy at `date` from the last known daemon state plus unreported use, with the configuration it
     /// was worked out from (`EffectivePolicy.configuration`); `nil` before the first answer.

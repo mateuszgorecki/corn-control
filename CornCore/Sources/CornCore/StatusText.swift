@@ -86,5 +86,5 @@ public struct DaemonTimeAnchor: Sendable {
     public func now(monotonic reading: TimeInterval) -> Date { at.addingTimeInterval(max(0, reading - monotonic)) }
 
     /// Seconds on a clock that only moves forward, also across sleep.
-    public static func monotonicNow() -> TimeInterval { TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1e9 }
+    public static func monotonicNow() -> TimeInterval { TimeInterval(SleepInclusiveClock.nanoseconds(CLOCK_MONOTONIC)) / 1e9 }
 }

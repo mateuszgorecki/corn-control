@@ -1,5 +1,7 @@
 import CornCore
+#if canImport(CornXPC)
 import CornXPC
+#endif
 import Foundation
 
 let usage = """

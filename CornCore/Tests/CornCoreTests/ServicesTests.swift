@@ -1,8 +1,21 @@
+#if canImport(ServiceManagement)
 import ServiceManagement
+#endif
 import Testing
 @testable import CornCore
 
 @Suite struct ServiceStateTests {
+    #if !canImport(ServiceManagement)
+    // `SMAppService` is macOS-only: the same mapping by its documented raw values (0 not registered, 1 enabled,
+    // 2 requires approval, 3 not found).
+    @Test func mapsEverySMAppServiceStatus() {
+        #expect(ServiceState(rawStatus: 0) == .notRegistered)
+        #expect(ServiceState(rawStatus: 1) == .enabled)
+        #expect(ServiceState(rawStatus: 2) == .requiresApproval)
+        #expect(ServiceState(rawStatus: 3) == .notFound)
+        #expect(ServiceState(rawStatus: 42) == .unknown(42))
+    }
+    #else
     @Test func mapsEverySMAppServiceStatus() {
         #expect(ServiceState(rawStatus: SMAppService.Status.notRegistered.rawValue) == .notRegistered)
         #expect(ServiceState(rawStatus: SMAppService.Status.enabled.rawValue) == .enabled)
@@ -10,6 +23,7 @@ import Testing
         #expect(ServiceState(rawStatus: SMAppService.Status.notFound.rawValue) == .notFound)
         #expect(ServiceState(rawStatus: 42) == .unknown(42))
     }
+    #endif
 
     @Test func registersOnlyWhatIsNotRegistered() {
         #expect(ServiceState.notRegistered.needsRegistration)
@@ -35,12 +49,15 @@ import Testing
             == .requirement("anchor apple generic and certificate leaf[subject.OU] = \"ABCDE12345\""))
     }
 
+    // Needs `SecRequirementCreateWithString`, which Linux doesn't have.
+    #if canImport(Security)
     @Test func requirementParsesAsCodeSigningRequirement() throws {
         var req: SecRequirement?
         let text = ClientCheck.clientRequirement(team: "ABCDE12345") as CFString
         #expect(SecRequirementCreateWithString(text, [], &req) == errSecSuccess)
         #expect(req != nil)
     }
+    #endif
 
     @Test func unsignedOrMalformedTeamRefusesEveryone() {
         #expect(ClientCheck.production(team: nil) == .nobody)
@@ -52,6 +69,17 @@ import Testing
 }
 
 @Suite struct ServiceErrorTextTests {
+    #if !canImport(ServiceManagement)
+    // The `kSMError…` constants are macOS-only: the same codes by value (1 launch denied by user … 12 already
+    // registered, as `serviceErrorText` lists them).
+    @Test func everyRegistrationErrorHasWords() {
+        for code in 1...12 { #expect(serviceErrorText(code: code) != nil, "code \(code)") }
+        #expect(serviceErrorText(code: 3)!.contains("signature"))
+        #expect(serviceErrorText(code: 1)!.contains("Login Items"))
+        #expect(serviceErrorText(code: 0) == nil)
+        #expect(serviceErrorText(code: 99) == nil)
+    }
+    #else
     @Test func everyRegistrationErrorHasWords() {
         let codes = [kSMErrorInternalFailure, kSMErrorInvalidSignature, kSMErrorAuthorizationFailure, kSMErrorToolNotValid,
                      kSMErrorJobNotFound, kSMErrorServiceUnavailable, kSMErrorJobPlistNotFound, kSMErrorJobMustBeEnabled,
@@ -62,6 +90,7 @@ import Testing
         #expect(serviceErrorText(code: 0) == nil)
         #expect(serviceErrorText(code: 99) == nil)
     }
+    #endif
 }
 
 @Suite struct AgentRunTests {

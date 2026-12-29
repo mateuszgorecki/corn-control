@@ -1,5 +1,14 @@
+#if canImport(CoreServices)
 import CoreServices
+#endif
 import Foundation
+
+#if !canImport(CoreServices)
+// The `OSStatus` values `AutomationConsent(status:)` reads, where CoreServices doesn't define them.
+private let errAEEventNotPermitted = -1743
+private let errAEEventWouldRequireUserConsent = -1744
+private let procNotFound = -600
+#endif
 
 /// The Automation (Apple Events) permission to one app, as `AEDeterminePermissionToAutomateTarget` answers it.
 ///
@@ -27,6 +36,7 @@ public enum AutomationConsent: Hashable, Sendable {
         }
     }
 
+#if canImport(CoreServices)
     /// The consent to the process `pid`; `ask` prompts when nobody asked yet and blocks until the user answers.
     public static func of(pid: pid_t, ask: Bool = false) -> AutomationConsent {
         determine(NSAppleEventDescriptor(processIdentifier: pid), ask: ask)
@@ -36,6 +46,7 @@ public enum AutomationConsent: Hashable, Sendable {
         guard let desc = target.aeDesc else { return .failed(Int32(errAEWrongDataType)) }
         return AutomationConsent(status: AEDeterminePermissionToAutomateTarget(desc, typeWildCard, typeWildCard, ask))
     }
+#endif
 
     /// The state as the app and the log show it.
     public var label: String {

@@ -69,7 +69,11 @@ public final class BinaryWatcher: @unchecked Sendable {
     private var watch: BinaryWatch
     private let onReplaced: @Sendable (TimeInterval) -> Void
     private var timer: DispatchSourceTimer?
+    #if canImport(CoreServices)
     private var stream: FSEventStreamRef?
+    #else
+    private var inotify: InotifyWatch?
+    #endif
     /// When (monotonic, ns) a different file was first read; `nil` while the running one is on disk.
     private var noticed: UInt64?
     private var followUp = false
@@ -86,18 +90,26 @@ public final class BinaryWatcher: @unchecked Sendable {
 
     deinit {
         timer?.cancel()
+        #if canImport(CoreServices)
         if let stream {
             FSEventStreamStop(stream)
             FSEventStreamInvalidate(stream)
             FSEventStreamRelease(stream)
         }
+        #endif
     }
 
     /// Whether the file this process started from could be read; without it nothing is ever watched.
     public var watching: Bool { watch.running != nil }
 
     /// Whether file-system events reach the watcher (otherwise it only polls).
-    public var hasEvents: Bool { stream != nil }
+    public var hasEvents: Bool {
+        #if canImport(CoreServices)
+        stream != nil
+        #else
+        inotify != nil
+        #endif
+    }
 
     /// Whether a different file is on disk (read at the last check). Call on `queue`.
     public var replaced: Bool { watch.replacement != nil }
@@ -136,6 +148,15 @@ public final class BinaryWatcher: @unchecked Sendable {
         }
     }
 
+    #if !canImport(CoreServices)
+    /// Events on the executable's folder (symlinks resolved) and on the path to it, through inotify.
+    private func startEvents() {
+        guard let path, let real = realpath((path as NSString).deletingLastPathComponent, nil) else { return }
+        let folder = String(cString: real)
+        free(real)
+        inotify = InotifyWatch(folder: folder, queue: queue) { [weak self] in self?.checkNow() }
+    }
+    #else
     /// Events on the executable's folder (symlinks resolved, as FSEvents reports real paths) and on the path to it.
     private func startEvents() {
         guard let path, let real = realpath((path as NSString).deletingLastPathComponent, nil) else { return }
@@ -159,6 +180,7 @@ public final class BinaryWatcher: @unchecked Sendable {
         }
         self.stream = stream
     }
+    #endif
 }
 
 /// The daemon's way out for an update, as steps passed in: wait for the guard's writes in flight (so no file
