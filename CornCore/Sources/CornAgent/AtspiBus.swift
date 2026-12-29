@@ -32,11 +32,11 @@ public enum AccessibilityBus {
 /// (`begin(limit:)`) stops with `DBusFailure.timedOut` once its time is up, so a slow browser can't keep the reader
 /// busy beyond that either.
 public final class AtspiTree: AccessibleTree, @unchecked Sendable {
-    private let bus: DBusConnection
+    private let bus: DBusCaller
     public var callLimit: TimeInterval
     private var deadline = Date.distantFuture
 
-    public init(bus: DBusConnection, callLimit: TimeInterval = 0.5) {
+    public init(bus: DBusCaller, callLimit: TimeInterval = 0.5) {
         self.bus = bus
         self.callLimit = callLimit
     }

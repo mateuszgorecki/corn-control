@@ -61,7 +61,7 @@ public enum Hyprland {
     /// classic `sendshortcut` dispatcher. Only a plain address (`0x` and hex digits) is put into them.
     public static func shortcutRequests(_ mods: String, _ key: String, to address: String) -> [String] {
         let plain = { (s: String, extra: String) in !s.isEmpty && s.allSatisfy { $0.isLetter || $0.isNumber || extra.contains($0) } }
-        guard address.hasPrefix("0x"), address.dropFirst(2).allSatisfy(\.isHexDigit), plain(mods, "_ "), plain(key, "_") else { return [] }
+        guard address.hasPrefix("0x"), address.count > 2, address.dropFirst(2).allSatisfy(\.isHexDigit), plain(mods, "_ "), plain(key, "_") else { return [] }
         return ["dispatch hl.dsp.send_shortcut({mods=\"\(mods)\", key=\"\(key)\", window=\"address:\(address)\"})",
                 "dispatch sendshortcut \(mods),\(key),address:\(address)"]
     }

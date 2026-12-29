@@ -103,9 +103,15 @@ public enum DBusFailure: Error, Hashable, Sendable, CustomStringConvertible {
     }
 }
 
+/// A D-Bus method call that waits at most `timeout` seconds (`DBusConnection`; tests answer from a fake).
+public protocol DBusCaller: AnyObject {
+    func call(_ destination: String, _ path: String, _ interface: String, _ method: String,
+              _ arguments: [DBusArgument], timeout: TimeInterval) throws -> [DBusValue]
+}
+
 /// One private connection to a D-Bus bus (libdbus, safe to use from any thread, but each connection here is used
 /// from one queue). Every call blocks for at most its time limit.
-public final class DBusConnection: @unchecked Sendable {
+public final class DBusConnection: DBusCaller, @unchecked Sendable {
     private let raw: OpaquePointer
     private static let threads: Void = { _ = dbus_threads_init_default() }()
 
