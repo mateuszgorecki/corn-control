@@ -41,7 +41,7 @@ case "$bin" in "$top"/*) ;; *) echo "vm-test: unexpected build folder $bin" >&2;
 # What the guest downloads: the executables, the units and its script.
 mkdir -p "$work/payload"
 cp "$bin/corn-controld" "$bin/cornctl" "$here/corn-controld.service" "$here/corn-control-dns.service" \
-  "$here/vm-guest.sh" "$work/payload/"
+  "$here/vm-guest.sh" "$here/vm-policies.py" "$work/payload/"
 # The persistent overlay of the live session (sparse; archiso finds it by its label).
 truncate -s 6G "$work/overlay.img"
 docker run --rm --name "$name" --device /dev/kvm --cpus 4 --memory 5g \

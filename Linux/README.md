@@ -5,8 +5,9 @@ and trusted time, answers `cornctl` over a Unix socket and closes the applicatio
 rules are the macOS daemon's (`CornCore`); the Linux parts live in `CornCore/Sources/corn-controld` and
 `CornCore/Sources/CornSocket`, which the package declares on Linux only.
 
-It also runs the DNS filters with the macOS presets, through the distribution's `dnscrypt-proxy` (see DNS filters
-below). Browser policies, the agent (browsers, allowances, notifications) and a package come later. Until then:
+It also runs the DNS filters with the macOS presets, through the distribution's `dnscrypt-proxy`, and keeps the
+browsers' policies while DNS protection is on (see below). The agent (browsers, allowances, notifications) and a
+package come later. Until then:
 
 - migration from the macOS script answers that it is not available on Linux;
 - there is no agent, so the daemon always sees it as silent: a block with an allowance blocks as if the allowance
@@ -36,6 +37,8 @@ Configurations exported on macOS import here (`cornctl import --from FILE`).
 | `/var/lib/corn-control/resolver` | the resolver's configuration, block lists and `corn_control.nft`, written by the daemon |
 | `/var/cache/corn-control-dns` | the resolver unit's cache (the public resolver list) |
 | `/etc/systemd/resolved.conf.d/zz-corn-control.conf`, `/etc/NetworkManager/conf.d/zz-corn-control.conf` | the DNS drop-ins while DNS protection is on |
+| `/etc/{firefox,zen}/policies/policies.json`, `/etc/{chromium,brave,opt/chrome,opt/edge}/policies/managed/corn-control.json` | the browser policies while DNS protection is on |
+| `/var/lib/corn-control/policies` | what the daemon needs to put the policy files back: the originals, its last copy, the user's layer, the folders it made |
 | `corn-controld --dev DIR` | a dev daemon in the foreground as the current user, store and socket (`DIR/daemon.sock`) in `DIR`; `cornctl --dev DIR` reaches it |
 
 ## Who may connect
@@ -94,6 +97,51 @@ Limitations:
   refused (as on macOS).
 - `corn-control-arch.sh`, if installed, keeps its own resolver and table; the daemon leaves DNS to it (status says so).
 
+## Browser policies
+
+While DNS protection is on (a filter with resolver settings, cooldown included), the daemon keeps the browsers from
+going around it, with the policies of the macOS daemon: encrypted DNS in the browser off, the `proxy` permission
+blocked for extensions (Chromium: `vpnProvider` too), proxy settings locked to none (Chromium: direct), Firefox's
+built-in VPN off, and Brave's VPN and Tor windows off. The files are written whether or not the browser is
+installed, and taken back with protection, also by `cornctl uninstall`, which stays pending until they are.
+
+- **Firefox and Zen** read one system file, `/etc/<app>/policies/policies.json` (`/etc/firefox`, `/etc/zen`: the
+  folder is the browser's lowercased app name), and while it exists they ignore the `distribution/policies.json` in
+  their install folder (`/usr/lib/firefox`; Zen: `/opt/zen-browser-bin` or `/usr/lib/zen-browser`). So the daemon
+  writes the system file as three layers: the shipped file, then the user's own system file (what was there before,
+  or what someone wrote over the daemon's file since), then its own keys on top. The shipped file is read again on
+  every pass, so a package hook that rewrites it after an update (forced extensions, for example) is picked up within
+  the guard interval. Keys are merged at every depth; a key the daemon sets (`DNSOverHTTPS`, `Proxy`,
+  `ExtensionSettings."*".blocked_permissions`) wins whole.
+- **Chrome, Chromium, Brave and Edge** read every file in their `policies/managed` folder. The daemon writes a file of
+  its own there, `corn-control.json`, and never reads or changes the others. Ardia, a Chromium browser, reads
+  Chromium's folder (`/etc/chromium/policies`, the only policy path in its binary), so the same file covers it.
+- The guard puts back a file that was deleted or changed (keeping keys it didn't write), and a folder that was
+  deleted, every 30 s. When protection goes, each file is restored byte for byte with its mode, or removed if there
+  was none, and the folders the daemon made are removed once empty (a folder that holds something else by then
+  stays); folders that were there keep their mode.
+- A user's file that can't be read or isn't a JSON object is never overwritten: that browser keeps it, and
+  `cornctl status` says `browser policies: failed: …` with the path. The same for a link: the daemon writes nothing
+  through a symlink, neither the file nor a folder on the way below `/etc`.
+- `cornctl status` shows `browser policies: written`, `off`, `failed: …`, or that `corn-control-arch.sh` keeps them
+  (then the daemon touches nothing).
+- The sandbox: `/etc` stays read-only to the daemon. The policy folders that exist when it starts are writable
+  (`ReadWritePaths`); a missing one is made by a one-command transient unit (`systemd-run install -d -m 0755`, and
+  `rmdir` when it goes) and opened in the daemon's sandbox with `systemctl bind`. Only these folders are ever made.
+
+Limitations:
+
+- An extension with its own entry in `ExtensionSettings` (a forced extension, for example) does not inherit
+  `"*"."blocked_permissions"`, in Firefox and Chromium alike (per-extension settings replace the defaults; Chromium
+  inherits only `installation_mode` and `update_url`). Forced extensions therefore keep working, and such an extension
+  is not blocked from the `proxy` permission: only extensions without an entry of their own are.
+- In a Chromium managed folder, when two files set the same policy the file whose name sorts last wins, and a
+  dictionary policy such as `ExtensionSettings` is taken whole from it. A file that sorts after `corn-control.json`
+  (`policy.json`, for example) can therefore override the daemon's keys; `chrome://policy` shows the conflict.
+- A key the shipped file sets stays in the user's layer for good once someone writes over the daemon's file, since
+  that whole file becomes the user's layer; a later change of the shipped file then can't remove it.
+- Browsers read their policies when they start: a browser already running picks up a change at its next start.
+
 ## App rules
 
 - `.binary` and `.folder` rules match the executable's path (`/proc/PID/exe`). A binary deleted after it started is
@@ -135,6 +183,8 @@ session.
 - `Linux/vm-test.sh ISO [OUT]` is the live test of DNS filters and the firewall on a real systemd system: it boots
   an Arch-based live ISO (CachyOS) in QEMU/KVM inside a Docker container, installs the daemon and both units in the
   guest and checks blocking, refusals, repairs, ufw, NetworkManager, a WireGuard VPN with its own DNS server,
-  uninstalling, a forced reboot and a `kill -9` in the middle of a setup (`Linux/vm-guest.sh` lists every check).
+  uninstalling, a forced reboot and a `kill -9` in the middle of a setup, and the browser policies, read back from a
+  real Firefox and Zen started headless (`Linux/vm-policies.py`, through Marionette) (`Linux/vm-guest.sh` lists every
+  check).
   Nothing changes on the machine that runs it. `CORN_QEMU_IMAGE` names the container image with QEMU and OVMF.
-  Checks marked "internet" need the guest's network (packages, the encrypted upstream).
+  Checks marked "internet" need the guest's network (packages, Zen, the encrypted upstream).

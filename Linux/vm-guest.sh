@@ -54,7 +54,7 @@ v4_stub() { dig +time=3 +tries=2 +short @127.0.0.53 "$1" A 2>/dev/null | grep -E
 resolves() { [ -n "$(v4_resolved "$1")" ] && [ -n "$(v4_stub "$1")" ]; }
 resolves_any() { [ -n "$(v4_resolved "$1")" ] || [ -n "$(v4_stub "$1")" ]; }
 # Resolves with systemd-resolved's cache emptied first, so an old answer doesn't count.
-fresh_resolves() { resolvectl flush-caches; resolves "$1"; }
+fresh_resolves() { resolvectl flush-caches && resolves "$1"; }
 pid_of() { systemctl show -p MainPID --value "$1"; }
 # The resolver runs under a main process other than $1.
 new_resolver_pid() { local p; p=$(pid_of corn-control-dns); [ "$p" != 0 ] && [ "$p" != "$1" ]; }
@@ -96,6 +96,30 @@ ufw_rules() { nft list ruleset 2>/dev/null | sed '/^table inet corn_control/,/^}
 ufw_intact() { diff <(ufw_rules) /root/ufw-before.txt >/dev/null; }
 # A VPN's answer (10.99.0.99) or the block's domain resolving would be a bypass.
 no_vpn_bypass() { blocked_now && [ -n "$(v4_resolved "$free")" ] && [ "$(v4_resolved "$free")" != 10.99.0.99 ]; }
+# --- browser policies ---
+firefox_policies=/etc/firefox/policies/policies.json
+zen_policies=/etc/zen/policies/policies.json
+policy_files="$firefox_policies $zen_policies /etc/opt/chrome/policies/managed/corn-control.json
+  /etc/chromium/policies/managed/corn-control.json /etc/brave/policies/managed/corn-control.json
+  /etc/opt/edge/policies/managed/corn-control.json"
+zen_shipped=/opt/zen-browser-bin/distribution/policies.json
+# Every path, type and mode under the policy folders and every file's checksum, to compare the whole tree with before.
+policy_tree() {
+  local top
+  for top in /etc/firefox /etc/zen /etc/chromium /etc/opt /etc/brave; do
+    if [ -e "$top" ]; then find "$top" -printf '%p %y %m %U:%G\n' | sort; find "$top" -type f -exec sha256sum {} + | sort
+    else echo "absent $top"; fi
+  done
+}
+policies_as_before() { diff <(policy_tree) /root/policies-before.txt >/dev/null; }
+policy_files_there() { local f; for f in $policy_files; do [ -f "$f" ] || return 1; done; }
+policies_readable() { local f; for f in $policy_files; do as_owner cat "$f" >/dev/null || return 1; done; }
+# Whether the JSON file $1 makes the Python expression $2 true (the file is `d`).
+json_true() { python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); sys.exit(0 if eval(sys.argv[2]) else 1)' "$1" "$2" 2>/dev/null; }
+# Changes the JSON file $1 with the Python statement $2 (the file is `d`).
+json_edit() { python3 -c 'import json, sys; p = sys.argv[1]; d = json.load(open(p)); exec(sys.argv[2]); json.dump(d, open(p, "w"), indent=2)' "$1" "$2"; }
+# A real browser, headless, says which policies are active (Linux/vm-policies.py), as the owner.
+browser_policies() { as_owner python3 /usr/local/lib/vm-policies.py "$@"; }
 
 if [ "$phase" = phase1 ]; then
   step "preparing the live session"
@@ -111,6 +135,24 @@ if [ "$phase" = phase1 ]; then
     fail "packages installed (internet)"; tail -5 /root/pacman.log; finish; exit 1
   fi
   systemctl disable --now dnscrypt-proxy.socket dnscrypt-proxy.service >/dev/null 2>&1
+  # Firefox comes with the ISO; Zen from the distribution's repository.
+  if pacman -S --noconfirm --needed zen-browser-bin >>/root/pacman.log 2>&1 && command -v zen-browser >/dev/null; then
+    ok "Zen installed (internet)"
+  else
+    fail "Zen installed (internet)"; tail -3 /root/pacman.log
+  fi
+  # A policy of the browser's own file (which a package hook may rewrite after updates) and a forced extension entry,
+  # synthetic, which must stay active while the daemon's file replaces it.
+  mkdir -p "$(dirname "$zen_shipped")"; [ -f "$zen_shipped" ] || echo '{"policies": {}}' >"$zen_shipped"
+  cp "$zen_shipped" /root/zen-shipped-package.json
+  json_edit "$zen_shipped" 'd["policies"]["DisableFirefoxStudies"] = True; d["policies"].setdefault("ExtensionSettings", {})["vmtest@example"] = {"installation_mode": "blocked"}'
+  # What is there before the daemon: a Firefox file of the user's, and Chromium's folder with another program's file.
+  mkdir -p /etc/firefox/policies
+  printf '{"policies": {"DisableTelemetry": true}}\n' >"$firefox_policies"
+  mkdir -p /etc/chromium/policies/managed && chmod 0775 /etc/chromium/policies/managed
+  printf '{"HomepageLocation": "https://example.org/"}\n' >/etc/chromium/policies/managed/other.json
+  policy_tree >/root/policies-before.txt
+  sed 's/^/note: policies before: /' /root/policies-before.txt | grep -v sha256 | head -20
   ufw --force enable >/dev/null
   ufw allow 2222/tcp >/dev/null
   ufw_rules >/root/ufw-before.txt
@@ -128,7 +170,8 @@ if [ "$phase" = phase1 ]; then
   rmdir /etc/systemd/resolved.conf.d 2>/dev/null && echo "note: removed the empty /etc/systemd/resolved.conf.d"
 
   step "installing corn-controld"
-  for f in corn-controld cornctl corn-controld.service corn-control-dns.service; do curl -fsS "$payload/$f" -o "/root/$f" || fail "download $f"; done
+  for f in corn-controld cornctl corn-controld.service corn-control-dns.service vm-policies.py; do curl -fsS "$payload/$f" -o "/root/$f" || fail "download $f"; done
+  install -m 644 /root/vm-policies.py /usr/local/lib/vm-policies.py
   install -m 755 /root/corn-controld /root/cornctl /usr/local/bin/
   install -m 644 /root/corn-controld.service /root/corn-control-dns.service /etc/systemd/system/
   # The test switch of Debug builds: loosening filter changes (an uninstall) wait 20 s instead of 30 min.
@@ -198,6 +241,42 @@ EOF
   check "ufw stays on" bash -c 'ufw status | grep -q "Status: active"'
   check "ufw's rules are intact" ufw_intact
   ufw_intact || diff <(ufw_rules) /root/ufw-before.txt | head -20
+
+  step "browser policies"
+  check "the policy files are there once protection is on" within 40 policy_files_there
+  check "a normal user can read every one" policies_readable
+  check "status says the browser policies are written" bash -c "runuser -u $owner -- cornctl status | grep -qx 'browser policies: written'"
+  status | sed -n '/^browser policies/s/^/note: /p'
+  check "Firefox's file: the user's key stays under ours, no EnterprisePoliciesEnabled" json_true "$firefox_policies" \
+    'd["policies"]["DisableTelemetry"] is True and d["policies"]["DNSOverHTTPS"] == {"Enabled": False, "Locked": True} and "EnterprisePoliciesEnabled" not in d["policies"]'
+  check "Zen's file: the shipped policies and extension entry under ours" json_true "$zen_policies" \
+    'd["policies"]["DisableFirefoxStudies"] is True and "vmtest@example" in d["policies"]["ExtensionSettings"] and d["policies"]["ExtensionSettings"]["*"]["blocked_permissions"] == ["proxy"]'
+  check "Brave's file turns its VPN and Tor windows off" json_true /etc/brave/policies/managed/corn-control.json \
+    'd["BraveVPNDisabled"] is True and d["TorDisabled"] is True and d["DnsOverHttpsMode"] == "off"'
+  check "Chromium's folder keeps its mode and the other program's file" bash -c \
+    '[ "$(stat -c %a /etc/chromium/policies/managed)" = 775 ] && grep -q example.org /etc/chromium/policies/managed/other.json'
+  ours="DNSOverHTTPS.Enabled=false DNSOverHTTPS.Locked=true Proxy.Mode=none Proxy.Locked=true ExtensionSettings.*.blocked_permissions=proxy"
+  check "a real Firefox, headless, has our policies and the user's active" browser_policies firefox $ours DisableTelemetry=true
+  # Every policy of the package's own file stays active too.
+  shipped_keys=$(python3 -c 'import json; print(" ".join(json.load(open("/root/zen-shipped-package.json"))["policies"]))')
+  check "a real Zen, headless, has our policies and the shipped ones active" \
+    browser_policies zen-browser $ours DisableFirefoxStudies=true ExtensionSettings.vmtest@example.installation_mode=blocked $shipped_keys
+  json_edit "$zen_shipped" 'd["policies"]["DisableAppUpdate"] = True'
+  check "a change of the shipped file is picked up within the guard interval" within 40 json_true "$zen_policies" 'd["policies"].get("DisableAppUpdate") is True'
+  rm -f /etc/opt/edge/policies/managed/corn-control.json
+  rm -r /etc/brave
+  check "a deleted file and a deleted folder are back within the guard interval" within 40 bash -c \
+    '[ -f /etc/opt/edge/policies/managed/corn-control.json ] && [ -f /etc/brave/policies/managed/corn-control.json ] && [ "$(stat -c %a /etc/brave/policies/managed)" = 755 ]'
+  journal corn-controld 60 | grep -iE 'polic|bind|systemd-run' | tail -5
+  json_edit "$zen_policies" 'd["policies"]["DNSOverHTTPS"]["Enabled"] = True'
+  check "a changed file is put back within the guard interval" within 40 json_true "$zen_policies" \
+    'd["policies"]["DNSOverHTTPS"]["Enabled"] is False and d["policies"]["DisableFirefoxStudies"] is True'
+  printf '{ oops' >"$firefox_policies"
+  check "a user's file that isn't JSON: status says so" within 40 bash -c "runuser -u $owner -- cornctl status | grep -q '^browser policies: failed: .*$firefox_policies is not a JSON object'"
+  check "and the file is left as it is" bash -c "[ \"\$(cat $firefox_policies)\" = '{ oops' ]"
+  printf '{"policies": {"DisableTelemetry": true, "DisablePocket": true}}\n' >"$firefox_policies"
+  check "once it is JSON again ours is merged in within the guard interval" within 40 json_true "$firefox_policies" \
+    'd["policies"]["DisablePocket"] is True and d["policies"]["Proxy"]["Mode"] == "none"'
 
   step "the session's compositor is spared, also under another socket name"
   # Stand-ins for a compositor: a copy of python in the block's folder (so a rule catches it) that inherits a
@@ -316,6 +395,8 @@ EOF
   check "after uninstall every link's DNS servers are as before (resolvectl dns)" within 30 dns_as_before
   dns_as_before || diff <(resolvectl dns) /root/baseline-dns-all.txt | sed 's/^/note: /'
   check "after uninstall /etc/resolv.conf is as before" bash -c '[ "$(readlink /etc/resolv.conf)" = "$(cat /root/baseline-resolv.txt)" ]'
+  check "after uninstall every browser policy file and folder is as before" policies_as_before
+  policies_as_before || diff <(policy_tree) /root/policies-before.txt | sed 's/^/note: /'
   check "ufw is still on" bash -c 'ufw status | grep -q "Status: active"'
   check "the resolver unit is not enabled" bash -c '[ "$(systemctl is-enabled corn-control-dns.service)" != enabled ]'
 
@@ -377,4 +458,6 @@ check "after it names resolve (internet)" within 30 resolves "$free"
 check "and nothing of ours remains" clean
 check "and every link's DNS servers are as before (resolvectl dns)" within 30 dns_as_before
 dns_as_before || diff <(resolvectl dns) /root/baseline-dns-all.txt | sed 's/^/note: /'
+check "and every browser policy file and folder is as before" policies_as_before
+policies_as_before || diff <(policy_tree) /root/policies-before.txt | sed 's/^/note: /'
 finish

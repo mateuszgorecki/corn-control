@@ -269,14 +269,17 @@ public struct ResolverStatus: Codable, Hashable, Sendable {
     public var waiting: [Waiting]
     /// The downloads of the list sources of every filter; a source never tried yet has none.
     public var lists: [ListStatus]
+    /// What the browser policies are at (`PolicyGuard.State.summary`); `nil` from a daemon that doesn't say (macOS).
+    public var policies: String?
 
-    public init(state: State, waiting: [Waiting] = [], lists: [ListStatus] = []) {
+    public init(state: State, waiting: [Waiting] = [], lists: [ListStatus] = [], policies: String? = nil) {
         self.state = state
         self.waiting = waiting
         self.lists = lists
+        self.policies = policies
     }
 
-    enum CodingKeys: String, CodingKey { case state, waiting, lists }
+    enum CodingKeys: String, CodingKey { case state, waiting, lists, policies }
 
     /// A daemon that doesn't report lists sends none.
     public init(from decoder: any Decoder) throws {
@@ -284,6 +287,7 @@ public struct ResolverStatus: Codable, Hashable, Sendable {
         state = try c.decode(State.self, forKey: .state)
         waiting = try c.decode([Waiting].self, forKey: .waiting)
         lists = try c.decodeIfPresent([ListStatus].self, forKey: .lists) ?? []
+        policies = try c.decodeIfPresent(String.self, forKey: .policies)
     }
 
     /// The download state of `source`, `nil` when it was never tried.

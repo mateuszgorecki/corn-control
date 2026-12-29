@@ -10,8 +10,8 @@ import FoundationNetworking
 /// `<store>/resolver` when their contents change. A filter change that loosens what the resolver blocks
 /// waits out the cooldown first (`ResolverCooldown`). The resolver itself (config, unit, nftables table, system
 /// DNS) is kept up by a `ResolverGuard` on its own queue, since its system calls block. Everything else runs on
-/// `queue`. The Linux counterpart of `Daemon/Sources/ResolverService.swift`, without browser policies (a later
-/// stage) and without the migration from the macOS script.
+/// `queue`, except the browser policies (`PolicyGuard`, after each guard pass on the guard's queue). The Linux
+/// counterpart of `Daemon/Sources/ResolverService.swift`, without the migration from the macOS script.
 final class ResolverService: @unchecked Sendable {
     /// How often the block domains, due lists and waiting changes are checked.
     static let interval: TimeInterval = 2
@@ -59,11 +59,16 @@ final class ResolverService: @unchecked Sendable {
     private let cleanUp: (() throws -> Void)?
     /// Counts the teardowns; a download started before the latest one is dropped when it ends. On `queue`.
     private var generation = 0
+    /// Keeps the browser policies while protection is on; `nil` in dev mode. Used on the guard's queue.
+    private let policyGuard: PolicyGuard?
+    /// The policy guard's state, read on `queue` for status replies.
+    private var policyState: PolicyGuard.State?
 
     /// `system` nil: dev mode, only files are written. `cleanUp`: what an uninstall removes outside the store once
     /// the resolver is down. `cooldown`: how long a loosening change waits. `guardDelay`: a test switch that holds every
-    /// guard pass this long. `download`: nil downloads with a `URLSession`.
-    init(queue: DispatchQueue, paths: ResolverPaths, system: (any ResolverSystem)?, cleanUp: (() throws -> Void)? = nil,
+    /// guard pass this long. `download`: nil downloads with a `URLSession`. `policies`: the browser policy writer.
+    init(queue: DispatchQueue, paths: ResolverPaths, system: (any ResolverSystem)?, policies: PolicyGuard? = nil,
+         cleanUp: (() throws -> Void)? = nil,
          cooldown: TimeInterval = ResolverCooldown.standard, guardDelay: TimeInterval? = nil,
          instant: @escaping @Sendable () -> (date: Date, observed: TimeInterval),
          uninstalled: @escaping () -> Bool = { false },
@@ -86,6 +91,9 @@ final class ResolverService: @unchecked Sendable {
         resolverGuard = ResolverGuard(paths: paths, system: system)
         resolverGuard.log = { say($0) }
         guardState = resolverGuard.state
+        policyGuard = policies
+        policyGuard?.log = { say($0) }
+        policyState = policies?.state
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -134,7 +142,7 @@ final class ResolverService: @unchecked Sendable {
         let configured = Set(inputs().filters.flatMap(\.sources))
         let lists = cache.records.values.filter { configured.contains($0.source) }.map(ListStatus.init)
             .sorted { ($0.source.url, $0.source.format.rawValue) < ($1.source.url, $1.source.format.rawValue) }
-        return ResolverStatus(state: guardState, waiting: waiting, lists: lists)
+        return ResolverStatus(state: guardState, waiting: waiting, lists: lists, policies: policyState?.summary)
     }
 
     // MARK: Update exit
@@ -179,8 +187,9 @@ final class ResolverService: @unchecked Sendable {
         let store = paths.directory.deletingLastPathComponent()
         guardQueue.async { [self] in
             resolverGuard.reconcile(settings: nil, at: now())
+            policyGuard?.reconcile(protection: false)
             let removed: Bool
-            if resolverGuard.isDown {
+            if resolverGuard.isDown && policiesDown {
                 do {
                     try cleanUp?()
                     try Uninstall.remove(Uninstall.storeItems(store, resolver: paths), flags: system?.flags)
@@ -190,12 +199,14 @@ final class ResolverService: @unchecked Sendable {
                     removed = false
                 }
             } else {
-                say("the resolver is still up; trying again")
+                say("the resolver or the browser policies are still up; trying again")
                 removed = false
             }
             let state = resolverGuard.state
+            let policies = policyGuard?.state
             queue.async { [self] in
                 guardState = state
+                policyState = policies
                 takingDown = false
                 wiped = removed
                 if removed {
@@ -211,6 +222,14 @@ final class ResolverService: @unchecked Sendable {
     }
 
     private var takingDown = false
+
+    /// The browser policies are restored, or left to the script; true without a writer (dev mode). Call on the
+    /// guard's queue.
+    private var policiesDown: Bool {
+        guard let policyGuard else { return true }
+        if case .scriptInstall = policyGuard.state { return true }
+        return policyGuard.state == .off
+    }
 
     /// Fetches due sources (every source that is on when `refreshAll`) and rewrites the files if the
     /// enforced filters, a list or the block domains changed. Uninstalled, it only takes everything down
@@ -278,13 +297,22 @@ final class ResolverService: @unchecked Sendable {
             resolverGuard.reconcile(settings: settings, reload: reload, at: now())
             let state = resolverGuard.state
             if state != before { say("resolver: \(ResolverStatus(state: state).summary)") }
-            let down = settings == nil && resolverGuard.isDown
+            // Protection on (its filter enforced, cooldown included) means the policies are kept; every pass also
+            // puts back a file that was removed or changed.
+            if let policyGuard {
+                let before = policyGuard.state
+                policyGuard.reconcile(protection: settings != nil)
+                if policyGuard.state != before { say("browser policies: \(policyGuard.state.summary)") }
+            }
+            let policies = policyGuard?.state
+            let down = settings == nil && resolverGuard.isDown && policiesDown
             if let guardDelay {
                 Thread.sleep(forTimeInterval: guardDelay)
                 say("test switch: guard pass finished")
             }
             queue.async { [self] in
                 guardState = state
+                policyState = policies
                 systemDown = down
                 guardBusy = false
                 if let next = queuedPass {
