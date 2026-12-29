@@ -169,9 +169,9 @@ final class FakePoster: NotificationPoster, @unchecked Sendable {
         #expect(poster.posts.count == 1)
         notices.close(tab, now: t + CloseNoticeLimit.repeatAfter)
         #expect(poster.posts.count == 2)
-        // Many different ones: at most three a minute.
-        for i in 0 ..< 6 { notices.close(CloseNotice.tab(browser: "zen-bin", page: "d\(i).test", block: "Only"), now: t + 2000 + Double(i)) }
-        #expect(poster.posts.count == 5)
+        // Many different ones: at most five a minute.
+        for i in 0 ..< 7 { notices.close(CloseNotice.tab(browser: "zen-bin", page: "d\(i).test", block: "Only"), now: t + 2000 + Double(i)) }
+        #expect(poster.posts.count == 2 + CloseNoticeLimit.perMinute)
     }
 
     @Test func postedNoticesLiveInTheStateFolderOrTheDevDirectory() {

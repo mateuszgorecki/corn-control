@@ -128,7 +128,7 @@ public enum CloseNotice {
 /// `repeatAfter` seconds, and at most `perMinute` of all of them in a minute.
 public struct CloseNoticeLimit: Sendable {
     public static let repeatAfter: TimeInterval = 600
-    public static let perMinute = 3
+    public static let perMinute = 5
     private var last: [String: Date] = [:]
     private var recent: [Date] = []
 

@@ -7,13 +7,11 @@ rules are the macOS daemon's (`CornCore`); the Linux parts live in `CornCore/Sou
 
 It also runs the DNS filters with the macOS presets, through the distribution's `dnscrypt-proxy`, and keeps the
 browsers' policies while DNS protection is on (see below). The agent `corn-control-agent` reads the browsers' tabs in
-a Hyprland session and makes blocked pages go away (see "The agent"). Idle time, notifications and a package come
-later. Until then:
+a Hyprland session, makes blocked pages go away, counts allowances while the user is there and shows notifications
+(see "The agent"). A package comes later. Until then:
 
 - migration from the macOS script answers that it is not available on Linux;
-- the agent counts allowances for the program or page of the focused window, but takes the user as always active
-  (no idle time yet), so an allowance runs out sooner, never later; while the agent doesn't report, every allowance
-  counts as used up, as on macOS.
+- while the agent doesn't report, every allowance counts as used up, as on macOS.
 
 ## Build and install
 
@@ -96,16 +94,24 @@ from a process that lacks a capability it has.
 - **Windows.** Each browser gets its own connection to the accessibility bus and its own queue, so a hung browser holds
   up only its own reads. A read of a browser may take 2 s in all, connecting to the bus and finding the browser on it
   included, and 0.75 s per request; a browser that doesn't answer in time counts as timed out, and after the tier
-  tracker's limit as unreadable.
+  tracker's limit as unreadable. libdbus connects to a bus socket without a time limit (a bus whose listen queue is
+  full holds it), so the agent connects on a thread of its own and gives up at the deadline; while such a connect
+  still hangs, the next one to the same bus fails at once instead of starting another.
 - **Pages.** For every window the agent asks for its showing web documents in one request (`Collection.GetMatches`)
   and keeps those with no web document between them and the window: the tabs' own documents. A document inside
   another one (an iframe) is never taken for the tab. The address is the attribute the engine sets from the loaded
   document, never from its content: Gecko's `DocURL`, Chromium's `URI`. A page's text, its fields and its links are
   never read, so a field holding a blocked address in an allowed page changes nothing. A browser without `Collection`
   is walked breadth first, stopping at each web document (1500 objects per window at most).
-- **When it reads.** On every focus or title change Hyprland reports (`.socket2.sock`), and every second. Hyprland is
-  asked over its sockets (`$XDG_RUNTIME_DIR/hypr/<instance>/`), never through `hyprctl`; after a restart under a new
-  instance it is found again. Every window of every browser is read, not only the focused one.
+- **When it reads.** When something changed: a focus, title, window open or close event from Hyprland
+  (`.socket2.sock`), a new configuration, or a block starting or ending (all within a second); otherwise every 5 s as
+  a safety poll. In between, only a browser whose last read wasn't answered is read every second (so it is found
+  unreadable as fast as before), and the focused browser every 2 s while a web allowance counts and the user is there
+  (the meter takes a front tab read at most 3 s ago). The processes are looked at when a window opens or closes and at
+  the safety poll. Hyprland is asked over its sockets (`$XDG_RUNTIME_DIR/hypr/<instance>/`), never through `hyprctl`;
+  after a restart under a new instance it is found again. Every window of every browser is read, not only the focused
+  one. AT-SPI's own events are not used: a page that changes its address without changing its title is seen at the
+  next safety poll.
 - **Unreadable.** A browser whose window shows a page without a readable address, a window too large to search to the
   end (a blocked page found in it is acted on all the same), or a browser not on the accessibility bus is unreadable. It is closed only while a block needs to see paths or
   exceptions; with no such block it stays open. `cornctl status` names each browser with why.
@@ -139,7 +145,56 @@ The daemon reads the `.desktop` files itself, so a browser only a `.desktop` fil
 root reads only as far as is safe there: no link is followed on the way into the folder or to a file, only regular
 files of at most 64 KiB and 4000 files are read, and a program without a slash is looked up in the system's folders
 only. An entry of the owner can add a browser, never take one away: a program a system entry registers stays a browser
-under that entry's ID whatever the owner's entries say.
+under that entry's ID whatever the owner's entries say; a program only the owner's entry registers has no ID the
+not-a-browser list could match (only system entries give IDs for it); and a program a system entry calls a terminal,
+editor, IDE or mail client stays no browser, whatever an entry of the owner says. The folders are read again when
+one changes, and at least every 60 s, so an entry edited in place counts within a minute. The agent reads its
+`.desktop` files (`XDG_DATA_HOME` and `XDG_DATA_DIRS`) by the same rules.
+
+### Idle time
+
+An allowance counts only while the user is there, as on macOS: 180 s without input means idle. The agent asks the
+compositor with Wayland's `ext-idle-notify-v1` on one connection that stays open (the socket the Hyprland instance in use
+names in its `hyprland.lock`, else `WAYLAND_DISPLAY`): one notification after 180 s without input, then it only
+reads, no polling. Version 2 of the protocol has a notification that ignores idle inhibitors (a playing video, a
+program that keeps the screen on), so only the last input decides, as on macOS; a compositor with version 1 only gives
+the one that honours them, and then an inhibitor keeps the user active (counts more, never less). From logind on the
+system bus the agent takes the user's graphical session's `LockedHint` and `Active` and the manager's
+`PrepareForSleep`: a locked screen, another session in front and suspend count as idle too (the meter never counts
+more than 2 s for one tick, so time asleep never counts). When the compositor can't say (no such protocol, no Wayland
+socket, a connection that ended), the user counts as active and `cornctl status` says why on its `user:` line; the
+agent connects again after 1 s, waiting up to 30 s while it keeps failing.
+
+What a program of the owner can do to look idle:
+
+- Set its session's `LockedHint` (`busctl call org.freedesktop.login1 /org/freedesktop/login1/session/auto
+  org.freedesktop.login1.Session SetLockedHint b true`, which logind allows the session's owner): the agent counts no
+  allowance until it is cleared. A locker that doesn't set it gives no gain either: the 180 s apply then.
+- Point the agent at another Wayland socket: a forged `hyprland.lock`, or `WAYLAND_DISPLAY` in the user manager's
+  environment together with no Hyprland instance, leads it to a compositor (or a nested one) that never sees input.
+- Stop the agent's connection to the compositor or logind from working: then the user counts as active, which gains
+  nothing.
+
+The agent trusts the session it runs in, as it does for windows and the accessibility bus.
+
+### Notifications
+
+The agent posts the macOS notices with their texts and timing (`NoticePlanner`: a block starts in a few minutes,
+started, ended; an allowance has a few minutes left or is used up) through `org.freedesktop.Notifications` on the session
+bus. Each one is posted once: its key counts once the notification server took it and is kept in
+`$XDG_STATE_HOME/corn-control/notices.json` (`~/.local/state/…`; in `--dev DIR`, `DIR/notices.json`), so a restart repeats
+none. Without a notification server, or with one that refuses, a notice is tried again after 60 s, the wait doubling up
+to an hour, and at once when the server takes another notification. Every post runs on a queue of its own and waits at
+most 2 s, so a missing or hung server never holds up enforcement. The lead time is 5 minutes, or what
+`CORN_NOTICE_LEAD_MINUTES` (1 to 120) in the agent's environment says.
+
+What the agent closes is told as well, since no browser lets it show the block page: a closed tab ("News closed a tab":
+the domain is blocked by the block), a browser closed because its blocked page wouldn't go, and a browser closed
+because it can't be read, with what to do when it was started without the accessibility settings. The same notice
+comes at most once in 10 minutes (a page that opens itself again), and at most 5 of them in a minute. Notices name the
+block and at most the page's domain. A block's name is the user's text: the body is escaped when the server reads
+markup in it (`body-markup`), and in the title `<`, `>` and `&` become look-alikes, since some servers read markup there
+too.
 
 ### Who counts as the agent
 
@@ -174,7 +229,8 @@ What this leaves open:
 - Chromium rewrites its command line and environment (process titles), so only its accessibility switch is checked,
   in any word of its command line.
 - Measured in the VM test (software rendering): from a blocked page showing to its tab gone, Zen 0.2–0.5 s and
-  Chromium under 0.1 s; the idle agent 1.5–3% of a CPU with both browsers open.
+  Chromium under 0.1 s. The idle agent used 1.5–3% of a CPU with both browsers open while it read them every second;
+  reading on events with a 5 s safety poll, see "Tests" for the numbers of the latest run.
 
 Limitations:
 
@@ -327,6 +383,10 @@ session.
   that a blocked path goes while an allowed one stays, an exception, a background tab switched to, a field and an
   iframe holding a blocked address, two windows, a Chromium without its accessibility switch (closed only while a block
   needs it, and status says why), the agent coming back after `kill -9`, the daemon closing both browsers while the
-  agent is held stopped, a copy of the agent refused, and the other program's window untouched; it prints the time
-  from a page showing to its tab gone and the idle agent's CPU.
+  agent is held stopped, a copy of the agent refused, and the other program's window untouched. With a video player
+  counting an allowance it checks that the allowance stops 180 s after the last input and counts again with input
+  (QEMU's mouse and keyboard, asked for by the guest with a line `input: mouse`), also while the video inhibits idle;
+  and that a real notification server (mako, its calls recorded with `dbus-monitor`) got the planned notice and each
+  "closed" notice once. It prints the time from a page showing to its tab gone (each must stay within 1.4 s) and the
+  idle agent's CPU and wake-ups over 60 s; with `CORN_VM_BEFORE=REV` also those of the agent built from `REV`.
   Checks marked "internet" need the guest's network (packages, Zen, the encrypted upstream).
