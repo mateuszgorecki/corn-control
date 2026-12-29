@@ -162,7 +162,7 @@ bystander=$(windows | awk -F'\t' '$2 == "bystander" {print $1; exit}')
 # A real notification server, and a record of every notification sent to it.
 pkill -u "$owner" -x mako; pkill -u "$owner" -f "dbus-monitor --session"
 launch mako
-# mako takes the name, or the bus starts it for the first notification (its D-Bus service file).
+# mako, unless the live session's own server has the name already (the bus starts that one on demand).
 check "a notification server answers" within 20 bash -c "runuser -u $owner -- env DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus \
   busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications GetServerInformation >/dev/null 2>&1"
 note "notification server: $(as_owner busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications GetServerInformation 2>&1)"
@@ -295,17 +295,36 @@ within 60 has_title "OK page — "
 zen_pid=$(main_pid zen-bin)
 note "zen-bin pid $zen_pid"
 sleep 5
-# CPU and context switches (the agent's wake-ups) of the running agent over 60 s; sets $cpu.
+# CPU and context switches (the agent's wake-ups) of the running agent over 60 s; sets $cpu. The CPU time is the
+# unit's cgroup's (cpu.stat: exact, all threads); the kernel's per-process ticks, which a process waking on a timer
+# can be charged in whole, are printed next to it, and the threads' share (schedstat) after it.
 agent_cpu() {
-  local apid t0 t1 s0 s1 hz
+  local apid cg u0 u1 t0 t1 s0 s1 hz threads
   apid=$(agent_pid)
+  cg=/sys/fs/cgroup$(systemctl --user -M "$owner@" show -p ControlGroup --value corn-control-agent.service)
   switches() { cat /proc/"$apid"/task/*/status 2>/dev/null | awk '/ctxt_switches/ {s += $2} END {print s}'; }
-  read -r t0 < <(awk '{print $14 + $15}' "/proc/$apid/stat"); s0=$(switches)
+  usage() { awk '$1 == "usage_usec" {print $2}' "$cg/cpu.stat"; }
+  # Per thread: name and nanoseconds on a CPU.
+  threads() { for t in /proc/"$apid"/task/*; do printf '%s %s %s\n' "${t##*/}" "$(tr ' ' _ < "$t/comm")" "$(cut -d' ' -f1 "$t/schedstat")"; done 2>/dev/null; }
+  threads > /tmp/threads0
+  read -r t0 < <(awk '{print $14 + $15}' "/proc/$apid/stat"); s0=$(switches); u0=$(usage)
   sleep 60
-  read -r t1 < <(awk '{print $14 + $15}' "/proc/$apid/stat"); s1=$(switches)
+  read -r t1 < <(awk '{print $14 + $15}' "/proc/$apid/stat"); s1=$(switches); u1=$(usage)
+  threads > /tmp/threads1
   hz=$(getconf CLK_TCK)
-  cpu=$(python3 -c "print(f'{($t1 - $t0) / $hz / 60 * 100:.2f}')")
-  echo "note: CPU $1: ${cpu}% of one core over 60 s, $(python3 -c "print(f'{($s1 - $s0) / 60:.1f}')") wake-ups (context switches) per second, with Zen and Chromium open and two blocks active"
+  cpu=$(python3 -c "print(f'{($u1 - $u0) / 1e6 / 60 * 100:.2f}')")
+  echo "note: CPU $1: ${cpu}% of one core over 60 s (its process's ticks: $(python3 -c "print(f'{($t1 - $t0) / $hz / 60 * 100:.2f}')")%), $(python3 -c "print(f'{($s1 - $s0) / 60:.1f}')") wake-ups (context switches) per second, with Zen and Chromium open and two blocks active"
+  threads=$(python3 - /tmp/threads0 /tmp/threads1 <<'PY2'
+import sys
+def load(p): return {l.split()[0]: (l.split()[1], int(l.split()[2])) for l in open(p) if len(l.split()) == 3}
+a, b = load(sys.argv[1]), load(sys.argv[2])
+by = {}
+for tid, (name, ns) in b.items():
+    by[name] = by.get(name, 0) + ns - a.get(tid, (name, 0))[1]
+print(", ".join(f"{n} {ns / 1e6:.0f} ms" for n, ns in sorted(by.items(), key=lambda x: -x[1])))
+PY2
+)
+  echo "note: CPU $1 by thread (threads alive at the end): $threads"
 }
 # Waits until the agent unit runs a new process after its executable was replaced, and has enforced once.
 agent_replaced() {
