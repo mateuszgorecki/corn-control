@@ -37,6 +37,15 @@ ProtectSystem=strict
 # Its drop-ins pin system DNS to the resolver: systemd-resolved's, and NetworkManager's where it is installed. The
 # resolver unit, systemd-resolved and NetworkManager are started and reloaded through systemctl (D-Bus, no file).
 ReadWritePaths=-/etc/systemd/resolved.conf.d -/etc/NetworkManager/conf.d
+# The browser policies while DNS protection is on: the system policies.json of Firefox and Zen (each replaces the file
+# the browser ships, which the daemon only reads)...
+ReadWritePaths=-/etc/firefox/policies -/etc/zen/policies
+# ...and corn-control.json in the managed policy folders of Chrome, Chromium (Ardia reads it too), Brave and Edge.
+ReadWritePaths=-/etc/opt/chrome/policies/managed -/etc/chromium/policies/managed -/etc/brave/policies/managed
+ReadWritePaths=-/etc/opt/edge/policies/managed
+# A policy folder missing when the daemon starts is made, and once empty removed again, by a one-command transient
+# unit (systemd-run install -d / rmdir, only these folders and those above them in /etc); then `systemctl bind` opens
+# it in this sandbox. /etc itself stays read-only.
 ProtectHome=read-only
 PrivateTmp=yes
 PrivateDevices=yes

@@ -58,7 +58,7 @@ extension BrowserPolicies {
 /// Why a JSON policy file is left alone or can't be kept.
 public struct PolicyFailure: Error, CustomStringConvertible {
     public var description: String
-    init(_ description: String) { self.description = description }
+    public init(_ description: String) { self.description = description }
 }
 
 /// The JSON targets (Linux). The rules are those of the property lists: merge, keep foreign keys, keep the original
@@ -184,7 +184,7 @@ extension PolicyGuard {
     }
 
     /// The folders the daemon made, outermost first.
-    func createdFolders() -> [String] {
+    public func createdFolders() -> [String] {
         (try? Data(contentsOf: paths.createdFolders)).flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? []
     }
 

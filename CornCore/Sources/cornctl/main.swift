@@ -142,6 +142,7 @@ func status(_ client: DaemonClient) throws {
     }
     if let r = report.resolver {
         print("resolver: \(r.summary)")
+        if let p = r.policies { print("browser policies: \(p)") }
         for w in r.waiting {
             print("  \(w.filter): loosening change applies at \(w.at.formatted(date: .omitted, time: .standard))")
         }
