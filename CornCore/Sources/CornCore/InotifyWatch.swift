@@ -7,6 +7,11 @@ import Foundation
 /// `onEvent` runs on `queue` once per burst of events, `latency` seconds after the first of them (a rename
 /// arrives as several events, and the replacement is read once it is all in place, as the file-system events on
 /// macOS are coalesced); it only ever starts a check.
+///
+/// After a whole folder is swapped the watch stays on the folder that was moved away; it doesn't follow the new
+/// one. That is enough for its one user, `BinaryWatcher`: the swap itself is an event on the path, the check it
+/// starts reads a different executable and the exit follows; and if the daemon stays (a save failed), the
+/// watcher's poll every `BinaryWatch.interval` seconds still reads the new folder's executable.
 final class InotifyWatch: @unchecked Sendable {
     /// How long a burst of events is collected before `onEvent` runs.
     static let latency: TimeInterval = 0.2
@@ -45,8 +50,8 @@ final class InotifyWatch: @unchecked Sendable {
         }
         childOf = children
         source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-        source.setEventHandler { [unowned self] in
-            guard Self.drain(fd, folderWatch: folderWatch, childOf: childOf), !collecting else { return }
+        source.setEventHandler { [weak self] in
+            guard let self, Self.drain(fd, folderWatch: folderWatch, childOf: childOf), !collecting else { return }
             collecting = true
             queue.asyncAfter(deadline: .now() + Self.latency) { [weak self] in
                 self?.collecting = false

@@ -296,13 +296,15 @@ corn-control/
   UITests/                     # XCUITest of the app + ui-test.sh
   Agent/                       # corn-control-agent.app
   Daemon/                      # corn-controld + launchd plist
+  Linux/                       # Linux: corn-controld's systemd unit, its live test (see Linux/README.md)
   scripts/release.sh           # signed, notarized release build, Sparkle appcast, GitHub Release
   Resources/blocked.html
   corn-control-macos.sh        # current script, until the daemon takes over
   docs/
 ```
 
-The Linux script lives on the `linux` branch.
+The Linux script lives on the `linux` branch. The Linux daemon is built from `CornCore` (the `corn-controld` and
+`CornSocket` targets, declared only on Linux); `Linux/README.md` describes it.
 
 ## Stages
 

@@ -29,5 +29,17 @@ package.targets.removeAll { $0.name == "CornXPC" }
 for target in package.targets {
     target.dependencies.removeAll { if case .byNameItem("CornXPC", _) = $0 { true } else { false } }
     if target.name == "CornCore" || target.name == "CornCoreTests" { target.dependencies.append(crypto) }
+    // On Linux `cornctl` reaches the daemon over its Unix socket instead of XPC.
+    if target.name == "cornctl" { target.dependencies.append("CornSocket") }
 }
+// The Linux daemon: the socket (client and server) and `corn-controld`, which runs under systemd.
+package.products += [
+    .library(name: "CornSocket", targets: ["CornSocket"]),
+    .executable(name: "corn-controld", targets: ["corn-controld"]),
+]
+package.targets += [
+    .target(name: "CornSocket", dependencies: ["CornCore"]),
+    .executableTarget(name: "corn-controld", dependencies: ["CornCore", "CornSocket"]),
+    .testTarget(name: "CornLinuxTests", dependencies: ["CornCore", "CornSocket", "corn-controld"]),
+]
 #endif

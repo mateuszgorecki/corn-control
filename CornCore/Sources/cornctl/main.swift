@@ -176,6 +176,9 @@ func list(_ client: DaemonClient) throws {
     if state.configuration.blocks.isEmpty { print("no blocks") }
     for b in state.configuration.blocks {
         print(Describe.block(b))
+        #if os(Linux)
+        linuxRuleNotes(b).forEach { print($0) }
+        #endif
         print("  id: \(b.id.uuidString)")
     }
 }

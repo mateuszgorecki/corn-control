@@ -82,11 +82,15 @@ public struct ProtectedProcesses: Hashable, Sendable {
     public var ownPaths: Set<String>
     /// When set, only this user's processes may be closed (the dev daemon runs unprivileged).
     public var onlyUID: UInt32?
+    /// The folders whose executables are the system's (`isSystem`): macOS's `systemRoots` unless a daemon passes
+    /// its own. The Linux daemon passes none: its package manager installs apps in `/usr` too.
+    public var systemFolders: [String]
 
-    public init(ownPID: Int32, ownPaths: Set<String>, onlyUID: UInt32? = nil) {
+    public init(ownPID: Int32, ownPaths: Set<String>, onlyUID: UInt32? = nil, systemFolders: [String] = Self.systemRoots) {
         self.ownPID = ownPID
         self.ownPaths = Set(ownPaths.map(Self.standardized))
         self.onlyUID = onlyUID
+        self.systemFolders = systemFolders
     }
 
     /// Our executables when the daemon's executable is `daemon`: inside `CornControl.app/Contents/MacOS`
@@ -126,7 +130,7 @@ public struct ProtectedProcesses: Hashable, Sendable {
 
     /// Folders only the system can write to (the sealed system volume and its cryptexes). Matched from
     /// the start of the path, so a `System/Library` folder in a home folder is not one of them.
-    static let systemRoots = [
+    public static let systemRoots = [
         "/System/Library/", "/System/iOSSupport/", "/System/Cryptexes/OS/", "/System/Volumes/Preboot/Cryptexes/OS/",
         "/System/Cryptexes/App/System/Library/", "/System/Volumes/Preboot/Cryptexes/App/System/Library/",
         "/usr/", "/bin/", "/sbin/", "/Library/Apple/",
@@ -138,17 +142,20 @@ public struct ProtectedProcesses: Hashable, Sendable {
     /// Whether the process belongs to the system: the kernel and launchd, a system account as real or
     /// effective user, and executables in the system's own folders. Apps the system ships in
     /// `/System/Applications` are not system processes; they can be blocked like any other app.
-    public static func isSystem(_ p: ProcessEntry) -> Bool {
+    public static func isSystem(_ p: ProcessEntry) -> Bool { isSystem(p, folders: systemRoots) }
+
+    /// `isSystem` with `folders` as the system's folders.
+    static func isSystem(_ p: ProcessEntry, folders: [String]) -> Bool {
         if p.pid <= 1 || isSystemAccount(p.uid) || isSystemAccount(p.euid) { return true }
         let path = standardized(p.path)
         if path.hasPrefix("/usr/local/") { return false }
-        return systemRoots.contains { path.hasPrefix($0) }
+        return folders.contains { path.hasPrefix($0) }
     }
 
     /// Whether the backstop must leave the process alone, before any signature is checked: the daemon itself,
     /// system processes, other users' (dev) and our executables by path (dev).
     public func protects(_ p: ProcessEntry) -> Bool {
-        if p.pid == ownPID || Self.isSystem(p) { return true }
+        if p.pid == ownPID || Self.isSystem(p, folders: systemFolders) { return true }
         if let only = onlyUID, p.uid != only { return true }
         return ownPaths.contains(Self.standardized(p.path))
     }
