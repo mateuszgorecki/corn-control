@@ -53,9 +53,10 @@ import Testing
     }
 
     @Test func aChosenFileOrFolderBecomesARule() {
-        #expect(DesktopApps.rule(chosen: "/opt/games", isFolder: true, isExecutable: false).0 == .folder(path: "/opt/games"))
-        #expect(DesktopApps.rule(chosen: "/opt/games/run", isFolder: false, isExecutable: true).0 == .binary(path: "/opt/games/run"))
-        #expect(DesktopApps.rule(chosen: "/opt/games/notes.txt", isFolder: false, isExecutable: false).1 == "notes.txt is not an executable")
+        #expect(DesktopApps.rules(chosen: "/opt/games", isFolder: true, isExecutable: false).rules == [.folder(path: "/opt/games")])
+        #expect(DesktopApps.rules(chosen: "/opt/games/run", isFolder: false, isExecutable: true).rules == [.binary(path: "/opt/games/run")])
+        let notes = DesktopApps.rules(chosen: "/opt/games/notes.txt", isFolder: false, isExecutable: false)
+        #expect(notes.rules.isEmpty && notes.problem == "notes.txt is not an executable")
         // A script is followed to its program; one that can't be told, and an interpreter, are refused.
         let launched: (String) -> LinuxLaunchers.Program = { path in
             switch path {
@@ -65,12 +66,15 @@ import Testing
             default: .itself
             }
         }
-        #expect(DesktopApps.rule(chosen: "/usr/bin/game", isFolder: false, isExecutable: true, launched: launched).0 == .binary(path: "/opt/games/game-bin"))
-        #expect(DesktopApps.rule(chosen: "/usr/bin/small", isFolder: false, isExecutable: true, launched: launched).0 == .binary(path: "/usr/bin/small"))
-        let odd = DesktopApps.rule(chosen: "/usr/bin/odd", isFolder: false, isExecutable: true, launched: launched)
-        #expect(odd.0 == nil && odd.1?.contains("would close nothing") == true && odd.1?.contains("Add Running App") == true)
-        let python = DesktopApps.rule(chosen: "/usr/bin/python3.13", isFolder: false, isExecutable: true, launched: launched)
-        #expect(python.0 == nil && python.1?.contains("close all of them") == true)
+        #expect(DesktopApps.rules(chosen: "/usr/bin/game", isFolder: false, isExecutable: true, launched: launched).rules
+            == [.binary(path: "/opt/games/game-bin")])
+        // A small program that names one other program (Arch's chromium) might be the app or start it: both.
+        #expect(DesktopApps.rules(chosen: "/usr/bin/small", isFolder: false, isExecutable: true, launched: launched).rules
+            == [.binary(path: "/usr/bin/small"), .binary(path: "/opt/small/small")])
+        let odd = DesktopApps.rules(chosen: "/usr/bin/odd", isFolder: false, isExecutable: true, launched: launched)
+        #expect(odd.rules.isEmpty && odd.problem?.contains("would close nothing") == true && odd.problem?.contains("Add Running App") == true)
+        let python = DesktopApps.rules(chosen: "/usr/bin/python3.13", isFolder: false, isExecutable: true, launched: launched)
+        #expect(python.rules.isEmpty && python.problem?.contains("close all of them") == true)
     }
 
     @Test func anEntryStartedThroughALauncherNamesItsProgram() {

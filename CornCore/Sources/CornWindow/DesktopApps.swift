@@ -183,23 +183,24 @@ public enum DesktopApps {
                     launched: { LinuxLaunchers.program(of: $0, files: files) })
     }
 
-    /// The rule for a file or folder the user chose: a folder closes every program inside it, a file one program.
-    /// `nil` with the reason for a file that isn't executable.
-    /// A script is followed to its program (`launched`), and one whose program can't be told, or an interpreter, is
-    /// refused: a rule for it would close nothing, or every program that runs on it.
-    public static func rule(chosen path: String, isFolder: Bool, isExecutable: Bool,
-                            launched: (String) -> LinuxLaunchers.Program = { _ in .itself }) -> (AppRule?, String?) {
-        if isFolder { return (.folder(path: path), nil) }
+    /// The rules for a file or folder the user chose: a folder closes every program inside it, a file one program
+    /// (a launcher that might be the app itself, and the program it names, as for an entry); none, with the reason,
+    /// for a file that isn't executable. A script is followed to its program (`launched`), and one whose program can't
+    /// be told, or an interpreter, is refused: a rule for it would close nothing, or every program that runs on it.
+    public static func rules(chosen path: String, isFolder: Bool, isExecutable: Bool,
+                             launched: (String) -> LinuxLaunchers.Program = { _ in .itself }) -> (rules: [AppRule], problem: String?) {
+        if isFolder { return ([.folder(path: path)], nil) }
         let name = (path as NSString).lastPathComponent
-        guard isExecutable else { return (nil, "\(name) is not an executable") }
+        guard isExecutable else { return ([], "\(name) is not an executable") }
         if LinuxLaunchers.isInterpreter(path) {
-            return (nil, "\(name) runs other programs' scripts: a rule for it would close all of them. Choose the app's own executable.")
+            return ([], "\(name) runs other programs' scripts: a rule for it would close all of them. Choose the app's own executable.")
         }
         switch launched(path) {
-        case .itself, .launcher: return (.binary(path: path), nil)
-        case let .program(program): return (.binary(path: program), nil)
+        case .itself: return ([.binary(path: path)], nil)
+        case let .launcher(program): return ([.binary(path: path), .binary(path: program)], nil)
+        case let .program(program): return ([.binary(path: program)], nil)
         case let .unknown(why):
-            return (nil, "\(name) is a script, so a rule for it would close nothing: \(why). Start the app and use Add Running App, "
+            return ([], "\(name) is a script, so a rule for it would close nothing: \(why). Start the app and use Add Running App, "
                 + "or choose its executable.")
         }
     }
