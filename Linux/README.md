@@ -348,8 +348,9 @@ The daemon's first start with an empty store adds the built-in filters (Adult, A
 each of them off, and says so in its log. macOS switches Adult and Protection on at once; on Linux nothing changes
 until the user does: no resolver runs, systemd-resolved, NetworkManager, nftables and `/etc/resolv.conf` stay as they
 were, and `cornctl status` says `resolver: off`. Switch a filter on in the window's Filters or with
-`cornctl filters enable Adult`. A store that already holds filters is never changed, and a filter the user removed
-doesn't come back. After `cornctl uninstall --cancel` the built-in filters come back the same way, off.
+`cornctl filters enable Adult`. A store that already holds filters gets only the Protection filter if it has none
+(it can't be deleted), switched off too; a filter the user removed doesn't come back. After `cornctl uninstall
+--cancel` the built-in filters come back the same way, off.
 
 ### While a filter is on
 

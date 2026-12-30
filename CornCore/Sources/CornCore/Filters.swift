@@ -129,13 +129,17 @@ extension Filter {
 
     /// The built-in filters `configuration` lacks: all of them for a store without filters, else the
     /// Protection filter if none holds resolver settings (it can't be deleted, so it was never installed).
-    /// `freshOn` false adds those of a store without filters switched off (Linux: a first start changes no DNS).
-    public static func missingPresets(in configuration: Configuration, freshOn: Bool = true) -> [Filter] {
+    /// `switchedOn` false adds every one of them switched off (Linux: a start never changes DNS by itself).
+    public static func missingPresets(in configuration: Configuration, switchedOn: Bool = true) -> [Filter] {
+        let missing: [Filter]
         if configuration.filters.isEmpty {
-            return freshOn ? presets : presets.map { var f = $0; f.enabled = false; return f }
+            missing = presets
+        } else if !configuration.filters.contains(where: { $0.resolver != nil || $0.id == protectionID }) {
+            missing = [protection]
+        } else {
+            missing = []
         }
-        if !configuration.filters.contains(where: { $0.resolver != nil || $0.id == protectionID }) { return [protection] }
-        return []
+        return switchedOn ? missing : missing.map { var f = $0; f.enabled = false; return f }
     }
 
     /// Why this filter can't be saved, or `nil`.
