@@ -104,4 +104,5 @@ fi
 truncate -s "$([ "$mode" = dns ] && echo 6G || echo 10G)" "$work/overlay.img"
 docker run --rm --name "$name" --device /dev/kvm --cpus 4 --memory 5g \
   -v "$here:/test:ro" -v "$(dirname "$iso"):/iso:ro" -v "$work:/work" -v "$out:/out" "$image" \
-  bash -c "mkfs.ext4 -q -L CORNVM /work/overlay.img && python3 /test/vm-test.py '/iso/$(basename "$iso")' /work /out $mode"
+  bash -c "mkfs.ext4 -q -L CORNVM /work/overlay.img && python3 /test/vm-test.py '/iso/$(basename "$iso")' /work /out $mode;
+           status=\$?; chown -R $(id -u):$(id -g) /work /out; exit \$status"
