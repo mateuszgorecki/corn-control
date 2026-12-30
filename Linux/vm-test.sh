@@ -21,6 +21,10 @@ set -euo pipefail
 mode=dns
 if [ "${1:-}" = --agent ]; then mode=agent; shift; fi
 iso=$(readlink -f "${1:?usage: Linux/vm-test.sh [--agent] ISO [OUT]}")
+if [ "${CORN_VM_NO_BUILD:-}" = 1 ] && [ -n "${CORN_VM_BEFORE:-}" ]; then
+  echo "vm-test: CORN_VM_BEFORE builds the agent of that commit each time; drop CORN_VM_NO_BUILD=1 to use it" >&2
+  exit 2
+fi
 [ -f "$iso" ] || { echo "vm-test: no ISO at $iso" >&2; exit 2; }
 here=$(dirname "$(readlink -f "$0")")
 top=$(git -C "$here" rev-parse --show-toplevel)

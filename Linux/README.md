@@ -95,7 +95,7 @@ from a process that lacks a capability it has.
   up only its own reads. A read of a browser may take 2 s in all, connecting to the bus and finding the browser on it
   included, and 0.75 s per request; a browser that doesn't answer in time counts as timed out, and after the tier
   tracker's limit as unreadable. libdbus connects to a bus socket without a time limit (a bus whose listen queue is
-  full holds it), so the agent connects on a thread of its own and gives up at the deadline; while such a connect
+  full holds it), so the agent connects on a thread of its own and gives up at the deadline; while any such connect
   still hangs, the next one to the same bus fails at once instead of starting another.
 - **Pages.** For every window the agent asks for its showing web documents in one request (`Collection.GetMatches`)
   and keeps those with no web document between them and the window: the tabs' own documents. A document inside
@@ -107,8 +107,10 @@ from a process that lacks a capability it has.
   (`.socket2.sock`), a new configuration, or a block starting or ending (all within a second); otherwise every 5 s as
   a safety poll. In between, only a browser whose last read wasn't answered is read every second (so it is found
   unreadable as fast as before), and the focused browser every 2 s while a web allowance counts and the user is there
-  (the meter takes a front tab read at most 3 s ago). The processes are looked at when a window opens or closes and at
-  the safety poll. Hyprland is asked over its sockets (`$XDG_RUNTIME_DIR/hypr/<instance>/`), never through `hyprctl`;
+  (the meter takes a front tab read at most 3 s ago); a browser whose bus connection went is read again at the next
+  second, and when it went again, at the next event or safety poll. The processes are looked at when a window opens or
+  closes, with a new configuration, and every 5 s however many focus and title events come (they move the reads, not
+  that), so the `.desktop` entries' own refresh is reached too. Hyprland is asked over its sockets (`$XDG_RUNTIME_DIR/hypr/<instance>/`), never through `hyprctl`;
   after a restart under a new instance it is found again. Every window of every browser is read, not only the focused
   one. AT-SPI's own events are not used: a page that changes its address without changing its title is seen at the
   next safety poll.
@@ -161,7 +163,12 @@ program that keeps the screen on), so only the last input decides, as on macOS; 
 the one that honours them, and then an inhibitor keeps the user active (counts more, never less). From logind on the
 system bus the agent takes the user's graphical session's `LockedHint` and `Active` and the manager's
 `PrepareForSleep`: a locked screen, another session in front and suspend count as idle too (the meter never counts
-more than 2 s for one tick, so time asleep never counts). When the compositor can't say (no such protocol, no Wayland
+more than 2 s for one tick, so time asleep never counts). Anyone on the system bus may send a signal of that shape
+straight to the agent, so it takes them only from the connection that owns `org.freedesktop.login1` now (the sender
+the bus stamps on a signal is the one part a peer can't make up), and follows that name to a restarted logind
+through the bus's `NameOwnerChanged`. Every 60 s it reads the session's state and `PreparingForSleep` again, so a
+missed or wrong signal holds at most that long. A locker that doesn't set `LockedHint` is noticed only after the
+180 s without input. When the compositor can't say (no such protocol, no Wayland
 socket, a connection that ended), the user counts as active and `cornctl status` says why on its `user:` line; the
 agent connects again after 1 s, waiting up to 30 s while it keeps failing.
 
@@ -174,6 +181,8 @@ What a program of the owner can do to look idle:
   environment together with no Hyprland instance, leads it to a compositor (or a nested one) that never sees input.
 - Stop the agent's connection to the compositor or logind from working: then the user counts as active, which gains
   nothing.
+
+Another user's program can't: logind's signals count only from logind, and the compositor's socket is the owner's.
 
 The agent trusts the session it runs in, as it does for windows and the accessibility bus.
 
@@ -190,7 +199,8 @@ most 2 s, so a missing or hung server never holds up enforcement. The lead time 
 
 What the agent closes is told as well, since no browser lets it show the block page: a closed tab ("News closed a tab":
 the domain is blocked by the block), a browser closed because its blocked page wouldn't go, and a browser closed
-because it can't be read, with what to do when it was started without the accessibility settings. The same notice
+because it can't be read ("News closed chromium", naming the block that needs to see paths or exceptions), with what
+to do when it was started without the accessibility settings. The same notice
 comes at most once in 10 minutes (a page that opens itself again), and at most 5 of them in a minute. Notices name the
 block and at most the page's domain. A block's name is the user's text: the body is escaped when the server reads
 markup in it (`body-markup`), and in the title `<`, `>` and `&` become look-alikes, since some servers read markup there
@@ -390,8 +400,10 @@ session.
   agent is held stopped, a copy of the agent refused, and the other program's window untouched. With a video player
   counting an allowance it checks that the allowance stops 180 s after the last input and counts again with input
   (QEMU's mouse and keyboard, asked for by the guest with a line `input: mouse`), also while the video inhibits idle;
-  and that a real notification server (mako, or the live session's own when it holds the name; the calls recorded
-  with `dbus-monitor`) got the planned notice and each "closed" notice once. It prints the time from a page showing to
+  and that a real notification server (mako, or the live session's own when it holds the name) took the planned
+  notice and each "closed" notice once: `dbus-monitor` records each `Notify` call and the server's reply, and only a
+  call answered with a notification ID counts. It prints the time from a page showing to
   its tab gone (each must stay within 1.4 s) and the idle agent's CPU (its unit's cgroup) and wake-ups over 60 s; with
-  `CORN_VM_BEFORE=REV` also those of the agent built from `REV`, and checks that the agent uses less of both.
+  `CORN_VM_BEFORE=REV` also those of the agent built from `REV`, and checks that the agent uses less of both
+  (`CORN_VM_NO_BUILD=1`, which reuses the last build, is refused together with it: that agent is built each time).
   Checks marked "internet" need the guest's network (packages, Zen, the encrypted upstream).

@@ -159,7 +159,7 @@ pgrep -u "$owner" -f "foot --title=bystander" >/dev/null || launch "foot --title
 check "another program's window is there" within 20 has_title bystander
 bystander=$(windows | awk -F'\t' '$2 == "bystander" {print $1; exit}')
 
-# A real notification server, and a record of every notification sent to it.
+# A real notification server, and a record of every notification sent to it and of its replies.
 pkill -u "$owner" -x mako; pkill -u "$owner" -f "dbus-monitor --session"
 launch mako
 # mako, unless the live session's own server has the name already (the bus starts that one on demand).
@@ -167,19 +167,42 @@ check "a notification server answers" within 20 bash -c "runuser -u $owner -- en
   busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications GetServerInformation >/dev/null 2>&1"
 note "notification server: $(as_owner busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications GetServerInformation 2>&1)"
 notify_log=/home/$owner/notify.log
-as_owner dbus-monitor --session "type='method_call',interface='org.freedesktop.Notifications',member='Notify'" >"$notify_log" 2>&1 &
+server=$(as_owner busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s org.freedesktop.Notifications 2>/dev/null | sed -n 's/^s "\(.*\)"$/\1/p')
+note "the notification server's bus name: ${server:-none}"
+as_owner dbus-monitor --session "type='method_call',interface='org.freedesktop.Notifications',member='Notify'" \
+  "type='method_return',sender='$server'" "type='error',sender='$server'" >"$notify_log" 2>&1 &
 sleep 1
-# How many notifications had the summary $1 and a body with $2.
+# How many notifications with the summary $1 and a body with $2 the server took: a Notify call counts only when the
+# server answered it (its sender and serial in the reply's destination and reply_serial) with a notification ID.
 notified() {
   python3 - "$notify_log" "$1" "$2" <<'PY'
 import re, sys
-text = open(sys.argv[1], errors="replace").read()
-count = 0
-for call in text.split("method call")[1:]:
-    strings = re.findall(r'^\s*string "(.*)"$', call, re.M)
+messages, current = [], None
+for line in open(sys.argv[1], errors="replace"):
+    if line[:1] not in (" ", "\t", ""):
+        current = {"head": line, "body": []}
+        messages.append(current)
+    elif current is not None:
+        current["body"].append(line)
+def field(head, name):
+    m = re.search(r'\b' + name + r'=(\S+)', head)
+    return m.group(1).rstrip(";") if m else None
+taken = {}
+for m in messages:
+    if m["head"].startswith("method return"):
+        ids = [int(x) for x in re.findall(r'^\s*uint32 (\d+)$', "".join(m["body"]), re.M)]
+        taken[(field(m["head"], "destination"), field(m["head"], "reply_serial"))] = bool(ids and ids[0] > 0)
+count = attempts = 0
+for m in messages:
+    if not m["head"].startswith("method call"):
+        continue
+    strings = re.findall(r'^\s*string "(.*)"$', "".join(m["body"]), re.M)
     if len(strings) >= 4 and re.fullmatch(sys.argv[2], strings[2]) and re.search(sys.argv[3], strings[3]):
-        count += 1
+        attempts += 1
+        if taken.get((field(m["head"], "sender"), field(m["head"], "serial"))):
+            count += 1
 print(count)
+print(f"note: \"{sys.argv[2]}\": {attempts} sent, {count} taken by the server", file=sys.stderr)
 PY
 }
 
@@ -407,8 +430,8 @@ check "the planned notice reached the server once" test "$(notified 'Watching: [
 check "a closed Zen tab of News was told once" test "$(notified 'News closed a tab' 'its tab in zen-bin')" = 1
 check "a closed Chromium tab of News was told once" test "$(notified 'News closed a tab' 'its tab in chromium')" = 1
 check "a closed tab outside the exception was told" test "$(notified 'Only the site closed a tab' 'other.test is blocked by Only the site')" -ge 1
-check "the browser started without the switch was told once, with what to do" \
-  test "$(notified 'CornControl closed chromium' 'started without accessibility settings.*--force-renderer-accessibility')" = 1
+check "the browser started without the switch was told once, naming the block, with what to do" \
+  test "$(notified '(News|Only the site) closed chromium' '^(News|Only the site) has paths or exceptions.*started without accessibility settings.*--force-renderer-accessibility')" = 1
 check "no notice carries a page's path" bash -c "! grep -q 'site.test/news\|other.test/' $notify_log"
 grep -A6 'method call' "$notify_log" | grep -E '^ *string "' | grep -v '^ *string "CornControl"$\|^ *string ""$' | sed 's/^ */note: /'
 
