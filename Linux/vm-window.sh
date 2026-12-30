@@ -339,13 +339,14 @@ through_bar() {
   check "Ctrl+W closes the window the click opened" close_window
   sleep 3
 }
-# Whether waybar drew the named icon or, its image loader failing, the item's pixmaps; and whether a loader started
-# with SIGCHLD blocked, as waybar's threads have it, fails the same way outside waybar.
+# Whether waybar's image loader read the named icon (with pixmaps given, waybar falls back to them without a word, so
+# only the loader's own errors tell); and whether a loader started with SIGCHLD blocked, as waybar's threads have it,
+# fails the same way outside waybar.
 loader_note() {
-  if grep -q "Could not find an icon named 'pl.mateusz.corncontrol'" /tmp/corn-waybar.log 2>/dev/null; then
-    note "waybar couldn't load the named icon ($(grep -m1 -oE 'Loader process exited early[^C]*' /tmp/corn-waybar.log || echo 'no loader error')) and drew the pixmaps"
+  if grep -qE 'Loader process exited early|Could not load a pixbuf' /tmp/corn-waybar.log 2>/dev/null; then
+    note "waybar's image loader failed ($(grep -m1 -oE 'Loader process exited early[^C]*|Could not load a pixbuf[^.]*' /tmp/corn-waybar.log)): it drew the pixmaps"
   else
-    note "waybar drew the named icon"
+    note "waybar's image loader reported no error: it drew the named icon"
   fi
   note "a GdkPixbuf load with SIGCHLD blocked: $(as_owner python3 -c 'import signal, gi
 gi.require_version("GdkPixbuf", "2.0")
