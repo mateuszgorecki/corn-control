@@ -8,18 +8,48 @@ public struct DesktopApp: Equatable, Sendable {
     public var name: String
     /// The icon's name or path, as the entry gives it.
     public var icon: String?
-    /// The program the entry starts, symlinks resolved: what a rule for the app names.
+    /// The program the entry starts, symlinks resolved and launchers followed (`LinuxLaunchers`): what a rule for the
+    /// app names. The script itself when its program can't be told.
     public var executable: String
+    /// The script or small program the entry starts the app through, when it isn't the program itself.
+    public var launcher: String?
+    /// Why a rule for the app would close nothing (a script whose program can't be told), `nil` when it works.
+    public var closesNothing: String?
+    /// The launcher is a program that might be the app itself, so a rule names it too.
+    public var keepsLauncher: Bool
 
-    public init(id: String, name: String, icon: String?, executable: String) {
+    public init(id: String, name: String, icon: String?, executable: String, launcher: String? = nil,
+                closesNothing: String? = nil, keepsLauncher: Bool = false) {
         self.id = id
         self.name = name
         self.icon = icon
         self.executable = executable
+        self.launcher = launcher
+        self.closesNothing = closesNothing
+        self.keepsLauncher = keepsLauncher
     }
 
-    /// The rule the app adds to a block: its executable.
-    public var rule: AppRule { .binary(path: executable) }
+    /// The rules the app adds to a block: its program (and the launcher that might be it); none when they would close
+    /// nothing.
+    public var rules: [AppRule] {
+        if closesNothing != nil { return [] }
+        return (keepsLauncher ? launcher.map { [AppRule.binary(path: $0)] } ?? [] : []) + [.binary(path: executable)]
+    }
+
+    /// The line under the app's name in the chooser.
+    public var caption: String {
+        if let closesNothing { return "\(executable): a rule would close nothing, \(closesNothing)" }
+        guard let launcher else { return executable }
+        return "\(executable) (started by \(launcher))"
+    }
+
+    /// What the editor says when the app is chosen but a rule for it would close nothing.
+    public var problem: String? {
+        closesNothing.map { why in
+            "\(name) starts through a script, so a rule for it would close nothing: \(why). "
+                + "Start it and use Add Running App, or add its executable."
+        }
+    }
 }
 
 /// Reads the installed applications from the `.desktop` files in the XDG data folders.
@@ -84,8 +114,10 @@ public enum DesktopApps {
     /// The app of one desktop file, `nil` for one the chooser doesn't offer: not an application, hidden, without
     /// a name, started through a launcher, or whose program isn't found. `TryExec` only says whether the app is
     /// installed (it isn't when that file isn't found); the rule names the program of `Exec`.
+    /// `launched` tells what a program (as found, and its real path) starts (`LinuxLaunchers.program`).
     public static func app(id: String, text: String, locale: String?, path: [String], isExecutable: (String) -> Bool,
-                           resolve: (String) -> String) -> DesktopApp? {
+                           resolve: (String) -> String,
+                           launched: (String) -> LinuxLaunchers.Program = { _ in .itself }) -> DesktopApp? {
         let keys = entry(text, locale: locale)
         guard keys["Type"] == "Application", keys["NoDisplay"] != "true", keys["Hidden"] != "true",
               let name = keys["Name"], !name.isEmpty else { return nil }
@@ -99,20 +131,35 @@ public enum DesktopApps {
         let real = resolve(found)
         // A program that resolves to a launcher (a symlink to flatpak, say) isn't offered either.
         guard !launchers.contains((real as NSString).lastPathComponent) else { return nil }
-        return DesktopApp(id: id, name: name, icon: keys["Icon"].flatMap { $0.isEmpty ? nil : $0 }, executable: real)
+        var app = DesktopApp(id: id, name: name, icon: keys["Icon"].flatMap { $0.isEmpty ? nil : $0 }, executable: real)
+        switch launched(found) {
+        case .itself: break
+        case let .program(program):
+            app.launcher = real
+            app.executable = program
+        case let .launcher(program):
+            app.launcher = real
+            app.executable = program
+            app.keepsLauncher = true
+        case let .unknown(why):
+            app.closesNothing = why
+        }
+        return app
     }
 
     /// Every app the chooser offers, sorted by name; a desktop file ID found in more than one folder counts once,
     /// from the first folder (as the XDG menu does).
     public static func load(folders: [String], locale: String?, path: [String], list: (String) -> [String],
                             read: (String) -> String?, isExecutable: (String) -> Bool,
-                            resolve: (String) -> String) -> [DesktopApp] {
+                            resolve: (String) -> String,
+                            launched: (String) -> LinuxLaunchers.Program = { _ in .itself }) -> [DesktopApp] {
         var seen = Set<String>()
         var apps: [DesktopApp] = []
         for folder in folders {
             for file in list(folder).sorted() where file.hasSuffix(".desktop") && seen.insert(file).inserted {
                 guard let text = read(folder + "/" + file),
-                      let app = app(id: file, text: text, locale: locale, path: path, isExecutable: isExecutable, resolve: resolve)
+                      let app = app(id: file, text: text, locale: locale, path: path, isExecutable: isExecutable, resolve: resolve,
+                                    launched: launched)
                 else { continue }
                 apps.append(app)
             }
@@ -127,19 +174,33 @@ public enum DesktopApps {
         let locale = environment["LC_ALL"].flatMap { $0.isEmpty ? nil : $0 } ?? environment["LC_MESSAGES"].flatMap { $0.isEmpty ? nil : $0 }
             ?? environment["LANG"]
         let lang = locale.map { String($0.split(separator: ".").first ?? "") }
-        return load(folders: folders(environment, home: home), locale: lang,
-                    path: (environment["PATH"] ?? "/usr/local/bin:/usr/bin:/bin").split(separator: ":").map(String.init),
+        let path = (environment["PATH"] ?? "/usr/local/bin:/usr/bin:/bin").split(separator: ":").map(String.init)
+        let files = LinuxLaunchers.Files.system(path: path)
+        return load(folders: folders(environment, home: home), locale: lang, path: path,
                     list: { (try? fm.contentsOfDirectory(atPath: $0)) ?? [] },
                     read: { try? String(contentsOfFile: $0, encoding: .utf8) },
-                    isExecutable: { var dir: ObjCBool = false; return fm.fileExists(atPath: $0, isDirectory: &dir) && !dir.boolValue && fm.isExecutableFile(atPath: $0) },
-                    resolve: LinuxAppRules.resolvingSymlinks)
+                    isExecutable: files.isExecutable, resolve: LinuxAppRules.resolvingSymlinks,
+                    launched: { LinuxLaunchers.program(of: $0, files: files) })
     }
 
     /// The rule for a file or folder the user chose: a folder closes every program inside it, a file one program.
     /// `nil` with the reason for a file that isn't executable.
-    public static func rule(chosen path: String, isFolder: Bool, isExecutable: Bool) -> (AppRule?, String?) {
+    /// A script is followed to its program (`launched`), and one whose program can't be told, or an interpreter, is
+    /// refused: a rule for it would close nothing, or every program that runs on it.
+    public static func rule(chosen path: String, isFolder: Bool, isExecutable: Bool,
+                            launched: (String) -> LinuxLaunchers.Program = { _ in .itself }) -> (AppRule?, String?) {
         if isFolder { return (.folder(path: path), nil) }
-        guard isExecutable else { return (nil, "\((path as NSString).lastPathComponent) is not an executable") }
-        return (.binary(path: path), nil)
+        let name = (path as NSString).lastPathComponent
+        guard isExecutable else { return (nil, "\(name) is not an executable") }
+        if LinuxLaunchers.isInterpreter(path) {
+            return (nil, "\(name) runs other programs' scripts: a rule for it would close all of them. Choose the app's own executable.")
+        }
+        switch launched(path) {
+        case .itself, .launcher: return (.binary(path: path), nil)
+        case let .program(program): return (.binary(path: program), nil)
+        case let .unknown(why):
+            return (nil, "\(name) is a script, so a rule for it would close nothing: \(why). Start the app and use Add Running App, "
+                + "or choose its executable.")
+        }
     }
 }

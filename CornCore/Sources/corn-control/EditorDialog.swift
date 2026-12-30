@@ -414,21 +414,29 @@ final class EditorDialog: OpenEditor {
         let addApp = keep("apps.addApp", button("Add App…", name: "Add App") { [weak self] in self?.chooseApp() })
         let addFile = keep("apps.addBinary", button("Add Executable…", name: "Add Executable") { [weak self] in self?.chooseFile(folder: false) })
         let addFolder = keep("apps.addFolder", button("Add Folder…", name: "Add Folder") { [weak self] in self?.chooseFile(folder: true) })
+        let addRunning = keep("apps.addRunning", button("Add Running App…", name: "Add Running App") { [weak self] in self?.chooseRunning() })
         let problem = label(appProblem ?? "", ["error", "caption"])
         show(problem, appProblem != nil)
-        let below = box(true, spacing: 6, [box(false, spacing: 8, [addApp, addFile, addFolder]), problem, loosens(.apps)])
+        let buttons = box(true, spacing: 6, [box(false, spacing: 8, [addApp, addRunning]), box(false, spacing: 8, [addFile, addFolder])])
+        let below = box(true, spacing: 6, [buttons, problem, loosens(.apps)])
         return group("Apps", children + [below])
     }
 
-    private func added(_ rule: AppRule?, problem: String?) {
+    private func added(_ rules: [AppRule], problem: String?) {
         appProblem = problem
-        if let rule { session.add(rule) }
+        for rule in rules { session.add(rule) }
         rebuild()
         sync()
     }
 
+    /// An app whose entry starts it through a script that can't be read adds nothing and says why.
     private func chooseApp() {
-        AppChooser.present(over: widget) { [weak self] app in self?.added(app.rule, problem: nil) }
+        AppChooser.present(over: widget) { [weak self] app in self?.added(app.rules, problem: app.problem) }
+    }
+
+    private func chooseRunning() {
+        let running = RunningApps.current(installed: DesktopApps.installed())
+        AppChooser.present(over: widget, title: "Add Running App", apps: running) { [weak self] app in self?.added(app.rules, problem: nil) }
     }
 
     private func chooseFile(folder: Bool) {
@@ -448,8 +456,10 @@ final class EditorDialog: OpenEditor {
             guard let cPath = g_file_get_path(file) else { return }
             let path = String(cString: cPath)
             g_free(cPath)
-            let (rule, problem) = DesktopApps.rule(chosen: path, isFolder: folder, isExecutable: FileManager.default.isExecutableFile(atPath: path))
-            added(rule, problem: problem)
+            let files = LinuxLaunchers.Files.system(path: [])
+            let (rule, problem) = DesktopApps.rule(chosen: path, isFolder: folder, isExecutable: FileManager.default.isExecutableFile(atPath: path),
+                                                   launched: { LinuxLaunchers.program(of: $0, files: files) })
+            added(rule.map { [$0] } ?? [], problem: problem)
         }
         if folder {
             gtk_file_dialog_select_folder(dialog, parent, nil, callback, data)

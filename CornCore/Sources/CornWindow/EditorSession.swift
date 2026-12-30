@@ -175,8 +175,9 @@ public struct EditorSession: Sendable {
     // MARK: Apps on Linux
 
     /// What the editor says under each app rule that closes nothing on Linux (as `cornctl list` says it).
-    public static func appNote(_ rule: AppRule, resolve: (String) -> String = LinuxAppRules.resolvingSymlinks) -> String? {
-        LinuxAppRules.notEnforced(rule, resolve: resolve).map { "not enforced on Linux: \($0)" }
+    public static func appNote(_ rule: AppRule, resolve: (String) -> String = LinuxAppRules.resolvingSymlinks,
+                               isScript: (String) -> Bool = { LinuxLaunchers.isScript($0) }) -> String? {
+        LinuxAppRules.notEnforced(rule, resolve: resolve, isScript: isScript).map { "not enforced on Linux: \($0)" }
     }
 
     /// Adds `rule` unless it is there already.

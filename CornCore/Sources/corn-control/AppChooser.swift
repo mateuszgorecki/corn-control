@@ -25,7 +25,7 @@ enum AppChooser {
         gtk_scrolled_window_set_child(c(scroll), list)
         gtk_scrolled_window_set_policy(c(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC)
         gtk_widget_set_vexpand(scroll, 1)
-        let empty = label(apps.isEmpty ? "No installed apps were found; add the executable or its folder instead." : "No app matches.",
+        let empty = label(apps.isEmpty ? "No apps were found; add the executable or its folder instead." : "No app matches.",
                           ["dim-label"])
 
         var shown: [DesktopApp] = []
@@ -41,7 +41,7 @@ enum AppChooser {
                     icon = gtk_image_new_from_icon_name(app.icon ?? "application-x-executable")
                 }
                 gtk_image_set_pixel_size(c(icon), 32)
-                let text = box(true, spacing: 2, [label(app.name, wrap: false), label(app.executable, ["dim-label", "caption"], wrap: false)])
+                let text = box(true, spacing: 2, [label(app.name, wrap: false), label(app.caption, [app.closesNothing == nil ? "dim-label" : "warning", "caption"], wrap: false)])
                 let content = box(false, spacing: 12, [icon, text])
                 for side in [gtk_widget_set_margin_top, gtk_widget_set_margin_bottom, gtk_widget_set_margin_start, gtk_widget_set_margin_end] {
                     side(content, 8)

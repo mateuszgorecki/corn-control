@@ -40,9 +40,9 @@ import Testing
         let apps = load()
         #expect(apps.map(\.name) == ["Game", "Paint", "Text Editor"])
         #expect(apps[2] == DesktopApp(id: "editor.desktop", name: "Text Editor", icon: "org.example.Editor", executable: "/usr/lib/editor/editor"))
-        #expect(apps[2].rule == .binary(path: "/usr/lib/editor/editor"))
+        #expect(apps[2].rules == [.binary(path: "/usr/lib/editor/editor")])
         // `TryExec` is found, so Paint is offered; its rule names what `Exec` starts. Gone's `TryExec` isn't found.
-        #expect(apps[1].rule == .binary(path: "/opt/example/paint"))
+        #expect(apps[1].rules == [.binary(path: "/opt/example/paint")])
         #expect(apps[0].executable == "/opt/Game Folder/game" && apps[0].icon == nil)
         #expect(load(locale: "pl_PL").map(\.name).contains("Edytor tekstu"))
     }
@@ -56,6 +56,67 @@ import Testing
         #expect(DesktopApps.rule(chosen: "/opt/games", isFolder: true, isExecutable: false).0 == .folder(path: "/opt/games"))
         #expect(DesktopApps.rule(chosen: "/opt/games/run", isFolder: false, isExecutable: true).0 == .binary(path: "/opt/games/run"))
         #expect(DesktopApps.rule(chosen: "/opt/games/notes.txt", isFolder: false, isExecutable: false).1 == "notes.txt is not an executable")
+        // A script is followed to its program; one that can't be told, and an interpreter, are refused.
+        let launched: (String) -> LinuxLaunchers.Program = { path in
+            switch path {
+            case "/usr/bin/game": .program("/opt/games/game-bin")
+            case "/usr/bin/odd": .unknown("its program can't be told without running it")
+            case "/usr/bin/small": .launcher("/opt/small/small")
+            default: .itself
+            }
+        }
+        #expect(DesktopApps.rule(chosen: "/usr/bin/game", isFolder: false, isExecutable: true, launched: launched).0 == .binary(path: "/opt/games/game-bin"))
+        #expect(DesktopApps.rule(chosen: "/usr/bin/small", isFolder: false, isExecutable: true, launched: launched).0 == .binary(path: "/usr/bin/small"))
+        let odd = DesktopApps.rule(chosen: "/usr/bin/odd", isFolder: false, isExecutable: true, launched: launched)
+        #expect(odd.0 == nil && odd.1?.contains("would close nothing") == true && odd.1?.contains("Add Running App") == true)
+        let python = DesktopApps.rule(chosen: "/usr/bin/python3.13", isFolder: false, isExecutable: true, launched: launched)
+        #expect(python.0 == nil && python.1?.contains("close all of them") == true)
+    }
+
+    @Test func anEntryStartedThroughALauncherNamesItsProgram() {
+        let entries: [String: String] = [
+            "/usr/share/applications/ardia.desktop": "[Desktop Entry]\nType=Application\nName=Ardia\nExec=/usr/bin/ardia %U\n",
+            "/usr/share/applications/chromium.desktop": "[Desktop Entry]\nType=Application\nName=Chromium\nExec=chromium %U\n",
+            "/usr/share/applications/odd.desktop": "[Desktop Entry]\nType=Application\nName=Odd\nExec=odd\n",
+        ]
+        let launched: (String) -> LinuxLaunchers.Program = { path in
+            switch path {
+            case "/usr/bin/ardia": .program("/usr/lib/ardia/ardia")
+            case "/usr/bin/chromium": .launcher("/usr/lib/chromium/chromium")
+            default: .unknown("its program can't be told without running it")
+            }
+        }
+        let apps = DesktopApps.load(folders: ["/usr/share/applications"], locale: nil, path: ["/usr/bin"],
+                                    list: { folder in entries.keys.filter { ($0 as NSString).deletingLastPathComponent == folder }.map { ($0 as NSString).lastPathComponent } },
+                                    read: { entries[$0] }, isExecutable: { ["/usr/bin/ardia", "/usr/bin/chromium", "/usr/bin/odd"].contains($0) },
+                                    resolve: { $0 }, launched: launched)
+        #expect(apps.map(\.name) == ["Ardia", "Chromium", "Odd"])
+        #expect(apps[0].rules == [.binary(path: "/usr/lib/ardia/ardia")])
+        #expect(apps[0].caption == "/usr/lib/ardia/ardia (started by /usr/bin/ardia)" && apps[0].problem == nil)
+        // A small program that names another of its name might be the app itself: both are named.
+        #expect(apps[1].rules == [.binary(path: "/usr/bin/chromium"), .binary(path: "/usr/lib/chromium/chromium")])
+        // A script that can't be told adds no rule and says so.
+        #expect(apps[2].rules.isEmpty && apps[2].executable == "/usr/bin/odd")
+        #expect(apps[2].problem?.contains("would close nothing") == true)
+        #expect(apps[2].caption.contains("a rule would close nothing"))
+    }
+
+    @Test func runningAppsAreOfferedWithoutInterpretersAndHelpers() {
+        let installed = [DesktopApp(id: "ardia.desktop", name: "Ardia", icon: "ardia", executable: "/usr/lib/ardia/ardia",
+                                    launcher: "/usr/bin/ardia")]
+        let processes: [(executable: String, arguments: [String])] = [
+            ("/usr/lib/ardia/ardia", ["/usr/lib/ardia/ardia --ozone-platform=wayland"]),
+            ("/usr/lib/ardia/ardia", ["/usr/lib/ardia/ardia --type=renderer"]),
+            ("/usr/lib/ardia/chrome_crashpad_handler", ["/usr/lib/ardia/chrome_crashpad_handler"]),
+            ("/usr/bin/python3.13", ["python3", "/usr/bin/tool"]),
+            ("/usr/bin/bash", ["/usr/bin/bash", "/usr/bin/ardia"]),
+            ("/opt/tool/tool", ["/opt/tool/tool"]),
+            ("/opt/gone/gone (deleted)", ["/opt/gone/gone"]),
+        ]
+        let apps = RunningApps.list(processes, installed: installed, isHelperProgram: { $0.hasSuffix("crashpad_handler") })
+        #expect(apps.map(\.name) == ["Ardia", "tool"])
+        #expect(apps.map(\.rules) == [[.binary(path: "/usr/lib/ardia/ardia")], [.binary(path: "/opt/tool/tool")]])
+        #expect(apps[0].icon == "ardia")
     }
 }
 
