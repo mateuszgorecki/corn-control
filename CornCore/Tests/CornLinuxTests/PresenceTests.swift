@@ -219,27 +219,41 @@ func socketPair() -> (Int32, Int32) {
 
     @Test func logindSignalsLockTheSessionAndPutItToSleep() {
         let session = "/org/freedesktop/login1/session/_32"
+        let logind = ":1.5"
         var state = LoginState(known: true)
-        let lock = DBusSignal(path: session, interface: "org.freedesktop.DBus.Properties", member: "PropertiesChanged", arguments: [
+        let lock = DBusSignal(sender: logind, path: session, interface: "org.freedesktop.DBus.Properties", member: "PropertiesChanged", arguments: [
             .string("org.freedesktop.login1.Session"),
             .array([.structure([.string("LockedHint"), .variant(.bool(true))])]),
             .array([.string("Active")]),
         ])
-        #expect(state.apply(lock, session: session) == ["Active"])
+        #expect(state.apply(lock, session: session, owner: logind) == ["Active"])
         #expect(state.locked)
         // Another session's change is not ours.
         var other = lock
         other.path = "/org/freedesktop/login1/session/_33"
         var unlocked = LoginState(known: true)
-        #expect(unlocked.apply(other, session: session).isEmpty)
+        #expect(unlocked.apply(other, session: session, owner: logind).isEmpty)
         #expect(!unlocked.locked)
-        let sleep = DBusSignal(path: "/org/freedesktop/login1", interface: "org.freedesktop.login1.Manager", member: "PrepareForSleep",
-                               arguments: [.bool(true)])
-        _ = state.apply(sleep, session: session)
+        let sleep = LoginWatchTests.sleep(true, from: logind)
+        _ = state.apply(sleep, session: session, owner: logind)
         #expect(state.asleep)
-        var wake = sleep
-        wake.arguments = [.bool(false)]
-        _ = state.apply(wake, session: session)
+        _ = state.apply(LoginWatchTests.sleep(false, from: logind), session: session, owner: logind)
+        #expect(!state.asleep)
+    }
+
+    @Test func logindsSignalsCountOnlyFromTheConnectionThatOwnsItsName() {
+        let session = "/org/freedesktop/login1/session/_32"
+        var state = LoginState(known: true)
+        // The same signals from another program on the bus, sent straight to the agent: nothing changes.
+        let lock = DBusSignal(sender: ":1.66", path: session, interface: "org.freedesktop.DBus.Properties", member: "PropertiesChanged", arguments: [
+            .string("org.freedesktop.login1.Session"), .array([.structure([.string("LockedHint"), .variant(.bool(true))])]), .array([.string("Active")]),
+        ])
+        #expect(state.apply(lock, session: session, owner: ":1.5").isEmpty)
+        #expect(state.apply(LoginWatchTests.sleep(true, from: ":1.66"), session: session, owner: ":1.5").isEmpty)
+        #expect(state == LoginState(known: true))
+        // Nor while no logind runs.
+        #expect(state.apply(LoginWatchTests.sleep(true, from: ":1.66"), session: session, owner: nil).isEmpty)
+        #expect(state.apply(LoginWatchTests.sleep(true, from: ""), session: session, owner: "").isEmpty)
         #expect(!state.asleep)
     }
 
@@ -251,5 +265,101 @@ func socketPair() -> (Int32, Int32) {
         var report = UsageReport(seconds: [:], at: Date(timeIntervalSince1970: 1))
         report.presence = "active"
         #expect(try JSONDecoder().decode(UsageReport.self, from: JSONEncoder().encode(report)).presence == "active")
+    }
+}
+
+/// logind and the bus on a system bus: answers the calls `LoginWatch` makes from its fields, and hands out
+/// `script` as signals (`nil`: none came in time); ends the connection when the script runs out.
+final class FakeLoginBus: DBusSignalSource, @unchecked Sendable {
+    var owner: String? = ":1.5"
+    var locked = false
+    var active = true
+    var preparing = false
+    var script: [DBusSignal?] = []
+    private(set) var rules: [String] = []
+
+    func call(_ destination: String, _ path: String, _ interface: String, _ method: String, _ arguments: [DBusArgument],
+              timeout: TimeInterval) throws -> [DBusValue] {
+        func argument(_ i: Int) -> String? {
+            guard arguments.count > i, case let .string(s) = arguments[i] else { return nil }
+            return s
+        }
+        switch (method, argument(0), argument(1)) {
+        case ("AddMatch", let rule?, _):
+            rules.append(rule)
+            return []
+        case ("GetNameOwner", "org.freedesktop.login1", _):
+            guard let owner else { throw DBusFailure.gone("org.freedesktop.DBus.Error.NameHasNoOwner") }
+            return [.string(owner)]
+        case ("GetUser", _, _): return [.objectPath("/org/freedesktop/login1/user/_1000")]
+        case ("Get", "org.freedesktop.login1.User", "Display"):
+            return [.variant(.structure([.string("2"), .objectPath(LoginWatchTests.session)]))]
+        case ("Get", "org.freedesktop.login1.Session", "LockedHint"): return [.variant(.bool(locked))]
+        case ("Get", "org.freedesktop.login1.Session", "Active"): return [.variant(.bool(active))]
+        case ("Get", "org.freedesktop.login1.Manager", "PreparingForSleep"): return [.variant(.bool(preparing))]
+        default: throw DBusFailure.rejected("no \(method)")
+        }
+    }
+
+    func nextSignal(timeout: TimeInterval) throws -> DBusSignal? {
+        guard !script.isEmpty else { throw DBusFailure.gone("the end of the script") }
+        return script.removeFirst()
+    }
+}
+
+@Suite struct LoginWatchTests {
+    static let session = "/org/freedesktop/login1/session/_32"
+
+    static func sleep(_ sleeping: Bool, from sender: String) -> DBusSignal {
+        DBusSignal(sender: sender, path: "/org/freedesktop/login1", interface: "org.freedesktop.login1.Manager", member: "PrepareForSleep",
+                   arguments: [.bool(sleeping)])
+    }
+
+    static func ownerChanged(to new: String, from sender: String = "org.freedesktop.DBus") -> DBusSignal {
+        DBusSignal(sender: sender, path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus", member: "NameOwnerChanged",
+                   arguments: [.string("org.freedesktop.login1"), .string(":1.5"), .string(new)])
+    }
+
+    /// Runs the watch over `bus` until its script ends; the states it handed out.
+    func states(_ bus: FakeLoginBus, recheck: TimeInterval = 3600) -> [LoginState] {
+        let got = Locked<[LoginState]>([])
+        let watch = LoginWatch()
+        watch.recheck = recheck
+        #expect(watch.watch(bus) { state in got.withLock { $0.append(state) } } == "gone: the end of the script")
+        return got.withLock { $0 }
+    }
+
+    @Test func signalsFromAnyoneButLogindsOwnerChangeNothingAndARestartedLogindIsFollowed() {
+        let bus = FakeLoginBus()
+        bus.script = [
+            // Another program sends logind's sleep straight to the agent, and claims to be logind's new owner.
+            Self.sleep(true, from: ":1.66"),
+            Self.ownerChanged(to: ":1.66", from: ":1.66"),
+            nil,
+            // logind itself is still heard, and the other program still isn't.
+            Self.sleep(true, from: ":1.5"),
+            Self.sleep(false, from: ":1.66"),
+            Self.sleep(false, from: ":1.5"),
+            // logind restarts under a new name: the old one no longer counts, the new one does.
+            Self.ownerChanged(to: ":1.7"),
+            Self.sleep(true, from: ":1.5"),
+            Self.sleep(true, from: ":1.7"),
+        ]
+        let got = states(bus)
+        #expect(got.map(\.asleep) == [false, true, false, true])
+        #expect(got.allSatisfy { $0.known })
+        #expect(bus.rules.contains { $0.contains("member='NameOwnerChanged',arg0='org.freedesktop.login1'") })
+    }
+
+    @Test func aMissedWakeHoldsOnlyUntilTheNextLookAtLogind() {
+        // The system went to sleep, and the signal that it woke never came: the next look reads logind's state.
+        let bus = FakeLoginBus()
+        bus.script = [Self.sleep(true, from: ":1.5"), nil]
+        let got = states(bus, recheck: 0)
+        #expect(got.map(\.asleep) == [false, true, false])
+        // And a logind that left can't keep the user asleep.
+        let gone = FakeLoginBus()
+        gone.script = [Self.sleep(true, from: ":1.5"), Self.ownerChanged(to: "")]
+        #expect(states(gone).map(\.asleep) == [false, true, false])
     }
 }

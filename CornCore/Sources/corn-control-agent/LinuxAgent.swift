@@ -22,6 +22,8 @@ final class LinuxAgent {
         /// The last read was answered (`ReadPlan` reads the others every tick).
         var answered = false
         var lastRead = Date.distantPast
+        /// Reads in a row that ended because the browser's bus connection went (`ReadPlan.Browser.gone`).
+        var gone = 0
     }
 
     private let feed: PolicyFeed
@@ -147,9 +149,9 @@ final class LinuxAgent {
         let now = feed.now()
         guard let policy = feed.policy(at: now) else { return }
         let due = plan.due(at: wall, policy: policy,
-                           browsers: browsers.mapValues { ReadPlan.Browser(answered: $0.answered, lastRead: $0.lastRead) },
+                           browsers: browsers.mapValues { ReadPlan.Browser(answered: $0.answered, lastRead: $0.lastRead, gone: $0.gone) },
                            front: active?.pid, away: presence.away)
-        if due.all {
+        if due.processes {
             // The safety poll, or the policy changed: look at the focus and the processes again too.
             refreshActive()
             refreshBrowsers(policy)
@@ -193,6 +195,9 @@ final class LinuxAgent {
         guard var b = browsers[pid], b.process.started == started else { return }
         b.scanning = false
         b.answered = result.outcome == .answered
+        // No outcome: the connection to the browser's bus went (`BrowserSession.scanNow`). Read again at the next
+        // tick, which connects anew; when that goes too, at the next event or safety poll.
+        b.gone = result.outcome == nil ? b.gone + 1 : 0
         if let outcome = result.outcome {
             if outcome == .unreadable, let missing = b.process.missingSettings {
                 // Started without the settings AT-SPI needs: no later read will show more.
@@ -252,8 +257,10 @@ final class LinuxAgent {
         for order in ClosePlanner.orders(for: processes, policy: policy) {
             guard case let .unreadableBrowser(why) = order.reason, terminator.close(pid: order.pid) else { continue }
             say("closing browser \(order.name) (pid \(order.pid)): can't read its pages (\(why)) while a block with paths or exceptions is active")
-            notices.close(CloseNotice.unreadable(browser: order.name, message: order.message, missing: browsers[order.pid]?.process.missingSettings,
-                                               engine: browsers[order.pid]?.process.engine), now: feed.now())
+            if let block = policy.urlVisibilityBlock {
+                notices.close(CloseNotice.unreadable(browser: order.name, block: block.name, missing: browsers[order.pid]?.process.missingSettings,
+                                                   engine: browsers[order.pid]?.process.engine), now: feed.now())
+            }
             if let b = browsers[order.pid],
                let stop = order.stop(identity: AppIdentity(bundleID: nil, path: b.process.executable, executablePath: b.process.executable),
                                      policy: policy, at: feed.now()) {
@@ -395,4 +402,3 @@ enum OwnExecutable {
         ((try? FileManager.default.destinationOfSymbolicLink(atPath: "/proc/self/exe")) ?? "").hasSuffix(" (deleted)")
     }
 }
-

@@ -149,17 +149,24 @@ final class FakePoster: NotificationPoster, @unchecked Sendable {
         #expect(notices.posted.count == 1)
     }
 
-    @Test func closeNoticesNameTheBlockAndTheDomainOnlyAndDontFlood() {
+    @Test func closeNoticesNameTheBlockAndTheDomainOnlyAndDontFlood() throws {
         let tab = CloseNotice.tab(browser: "zen-bin", page: "https://site.test/news/today?id=7", block: "News")
         #expect(tab.title == "News closed a tab")
         #expect(tab.body == "site.test is blocked by News: its tab in zen-bin was closed.")
         #expect(!tab.body.contains("news/today") && !tab.body.contains("id=7"))
         let closed = CloseNotice.browserClosed(browser: "chromium", page: "other.test/a", block: "Only")
         #expect(closed.body == "other.test is blocked by Only, and its tab couldn't be closed, so chromium was.")
-        let unreadable = CloseNotice.unreadable(browser: "chromium", message: "chromium is closed while a block with paths or exceptions is active",
-                                                missing: "started without --force-renderer-accessibility", engine: .chromium)
-        #expect(unreadable.body == "chromium is closed while a block with paths or exceptions is active. This browser was started without "
-            + "accessibility settings (started without --force-renderer-accessibility). Start it with --force-renderer-accessibility (see Linux/README.md).")
+        let unreadable = CloseNotice.unreadable(browser: "chromium", block: "Deep <work>", missing: "started without --force-renderer-accessibility",
+                                                engine: .chromium)
+        #expect(unreadable.title == "Deep <work> closed chromium")
+        #expect(unreadable.body == "Deep <work> has paths or exceptions, and the pages chromium shows can't be read, so it was closed. This browser "
+            + "was started without accessibility settings (started without --force-renderer-accessibility). Start it with --force-renderer-accessibility "
+            + "(see Linux/README.md).")
+        // At the server, with the block's name escaped.
+        let bus = FakeNotificationBus()
+        #expect(try DesktopNotifications(open: { _ in bus }).postNow(title: unreadable.title, body: unreadable.body) == 1)
+        #expect(bus.posted.first?.0 == "Deep ‹work› closed chromium")
+        #expect(bus.posted.first?.1.hasPrefix("Deep &lt;work&gt; has paths or exceptions, and the pages chromium shows") == true)
 
         let poster = FakePoster()
         let notices = AgentNotices(file: tempFile(), leadMinutes: 5, poster: poster, log: { _ in }, hop: { $0() })

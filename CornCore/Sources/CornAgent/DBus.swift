@@ -118,14 +118,24 @@ public protocol DBusLink: DBusCaller {
     var connected: Bool { get }
 }
 
+/// A connection that also receives signals (`DBusConnection`; tests answer from a fake).
+public protocol DBusSignalSource: DBusCaller {
+    func nextSignal(timeout: TimeInterval) throws -> DBusSignal?
+}
+
 /// A signal received on a connection.
 public struct DBusSignal: Hashable, Sendable {
+    /// The unique name of the connection that sent it, as the bus stamped it (`org.freedesktop.DBus` for the bus
+    /// itself): the only part of a signal a peer can't make up. Any peer may send a signal of any path, interface
+    /// and member straight to a connection, match rules or not.
+    public var sender: String
     public var path: String
     public var interface: String
     public var member: String
     public var arguments: [DBusValue]
 
-    public init(path: String, interface: String, member: String, arguments: [DBusValue]) {
+    public init(sender: String, path: String, interface: String, member: String, arguments: [DBusValue]) {
+        self.sender = sender
         self.path = path
         self.interface = interface
         self.member = member
@@ -135,7 +145,7 @@ public struct DBusSignal: Hashable, Sendable {
 
 /// One private connection to a D-Bus bus (libdbus, safe to use from any thread, but each connection here is used
 /// from one queue). Every call blocks for at most its time limit.
-public final class DBusConnection: DBusLink, @unchecked Sendable {
+public final class DBusConnection: DBusLink, DBusSignalSource, @unchecked Sendable {
     private let raw: OpaquePointer
     private static let threads: Void = { _ = dbus_threads_init_default() }()
 
@@ -173,16 +183,27 @@ public final class DBusConnection: DBusLink, @unchecked Sendable {
         return connection
     }
 
-    /// Addresses whose socket connection was given up at its deadline and still hangs on its thread (`connect`).
-    private static let stuck = Locked<Set<String>>([])
+    /// Per address, the socket connections given up at their deadline that still hang on their threads (`connect`).
+    private static let stuck = Locked<[String: Int]>([:])
+
+    /// libdbus's own connection to an address and why it failed (`dbus_connection_open_private`).
+    typealias Opener = @Sendable (String) -> (OpaquePointer?, String?)
+
+    static let libdbusOpen: Opener = { address in
+        var error = DBusError()
+        dbus_error_init(&error)
+        defer { dbus_error_free(&error) }
+        let raw = dbus_connection_open_private(address, &error)
+        return (raw, raw == nil ? DBusConnection.text(error, "can't connect") : nil)
+    }
 
     /// libdbus's own connection to `address` (`dbus_connection_open_private`), by `deadline`. libdbus connects a Unix
     /// socket blocking, without a time limit: a bus whose listen queue is full holds the caller as long as it likes.
     /// So the connection is made on a thread of its own, and given up at the deadline; that thread ends with the
-    /// connect (the connection it gets then is closed). While one given up still hangs on an address, no other is
+    /// connect (the connection it gets then is closed). While any given up still hangs on an address, no other is
     /// started there; connections under way side by side (browsers read at once) are fine.
-    static func connect(_ address: String, until deadline: Date) throws -> OpaquePointer {
-        guard !stuck.withLock({ $0.contains(address) }) else {
+    static func connect(_ address: String, until deadline: Date, opening: @escaping Opener = libdbusOpen) throws -> OpaquePointer {
+        guard stuck.withLock({ $0[address, default: 0] }) == 0 else {
             throw DBusFailure.timedOut("an earlier connection to the bus at \(address) still hangs")
         }
         final class Attempt: @unchecked Sendable {
@@ -194,18 +215,17 @@ public final class DBusConnection: DBusLink, @unchecked Sendable {
         }
         let attempt = Attempt()
         Thread.detachNewThread {
-            var error = DBusError()
-            dbus_error_init(&error)
-            let raw = dbus_connection_open_private(address, &error)
-            let failure = raw == nil ? text(error, "can't connect") : nil
-            dbus_error_free(&error)
+            let (raw, failure) = opening(address)
             let late = attempt.lock.withLock {
                 attempt.raw = raw
-                attempt.failure = failure
+                attempt.failure = failure ?? (raw == nil ? "can't connect" : nil)
                 return attempt.abandoned
             }
             if late {
-                stuck.withLock { _ = $0.remove(address) }
+                stuck.withLock { counts in
+                    let left = counts[address, default: 1] - 1
+                    counts[address] = left > 0 ? left : nil
+                }
                 if let raw {
                     dbus_connection_close(raw)
                     dbus_connection_unref(raw)
@@ -218,7 +238,7 @@ public final class DBusConnection: DBusLink, @unchecked Sendable {
             let finished = attempt.lock.withLock {
                 if attempt.raw == nil, attempt.failure == nil {
                     attempt.abandoned = true
-                    stuck.withLock { _ = $0.insert(address) }
+                    stuck.withLock { $0[address, default: 0] += 1 }
                     return false
                 }
                 return true
@@ -289,7 +309,8 @@ public final class DBusConnection: DBusLink, @unchecked Sendable {
                 if dbus_message_iter_init(message, &r) != 0 {
                     repeat { args.append(Self.read(&r)) } while dbus_message_iter_next(&r) != 0
                 }
-                return DBusSignal(path: string(dbus_message_get_path(message)), interface: string(dbus_message_get_interface(message)),
+                return DBusSignal(sender: string(dbus_message_get_sender(message)), path: string(dbus_message_get_path(message)),
+                                  interface: string(dbus_message_get_interface(message)),
                                   member: string(dbus_message_get_member(message)), arguments: args)
             }
             guard connected else { throw DBusFailure.gone("connection closed") }

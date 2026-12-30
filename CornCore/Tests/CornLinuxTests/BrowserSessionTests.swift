@@ -242,6 +242,45 @@ final class FakeBus: DBusLink, @unchecked Sendable {
         close(listener)
     }
 
+    @Test func anAddressStaysRefusedUntilTheLastOfItsHungConnectsEnds() throws {
+        // Two connects under way side by side both hang past their deadline; one ends, the other still hangs.
+        let address = "unix:path=/nonexistent/corn-\(UUID().uuidString)"
+        let release = [DispatchSemaphore(value: 0), DispatchSemaphore(value: 0)]
+        let ended = DispatchSemaphore(value: 0)
+        let which = Locked(0)
+        let opening: DBusConnection.Opener = { _ in
+            let i = which.withLock { n in defer { n += 1 }; return n }
+            release[i].wait()
+            defer { ended.signal() }
+            return (nil, "refused")
+        }
+        let errors = Locked<[String]>([])
+        let group = DispatchGroup()
+        let deadline = Date().addingTimeInterval(0.3)
+        for _ in 0 ..< 2 {
+            DispatchQueue.global().async(group: group) {
+                do { _ = try DBusConnection.connect(address, until: deadline, opening: opening) } catch {
+                    errors.withLock { $0.append("\(error)") }
+                }
+            }
+        }
+        group.wait()
+        #expect(errors.withLock { $0 } == Array(repeating: "no answer: no connection to the bus at \(address) in time", count: 2))
+        release[0].signal()
+        #expect(ended.wait(timeout: .now() + 5) == .success)
+        Thread.sleep(forTimeInterval: 0.1)
+        #expect(throws: DBusFailure.timedOut("an earlier connection to the bus at \(address) still hangs")) {
+            try DBusConnection.connect(address, until: Date().addingTimeInterval(5), opening: { _ in (nil, "refused") })
+        }
+        // The last one ends: the address is tried again.
+        release[1].signal()
+        #expect(ended.wait(timeout: .now() + 5) == .success)
+        Thread.sleep(forTimeInterval: 0.1)
+        #expect(throws: DBusFailure.gone("refused")) {
+            try DBusConnection.connect(address, until: Date().addingTimeInterval(5), opening: { _ in (nil, "refused") })
+        }
+    }
+
     @Test func theSessionBusAddressComesFromTheEnvironmentOrTheUserSession() {
         #expect(DBusConnection.sessionAddress(["DBUS_SESSION_BUS_ADDRESS": "unix:path=/x/bus", "XDG_RUNTIME_DIR": "/run/user/5"]) == "unix:path=/x/bus")
         #expect(DBusConnection.sessionAddress(["XDG_RUNTIME_DIR": "/run/user/5"]) == "unix:path=/run/user/5/bus")

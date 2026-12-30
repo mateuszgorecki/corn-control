@@ -111,16 +111,16 @@ public enum CloseNotice {
                       body: "\(domain) is blocked by \(block), and its tab couldn't be closed, so \(browser) was.")
     }
 
-    /// A browser closed because no read can see its pages while a block needs to (`CloseOrder.message`, as on
-    /// macOS), with what to do when it was started without the accessibility settings (`missing`).
-    public static func unreadable(browser: String, message: String, missing: String?, engine: LinuxBrowserEngine?) -> Notice {
-        var body = message + "."
+    /// A browser closed because no read can see its pages while `block` needs to (`EffectivePolicy.urlVisibilityBlock`),
+    /// with what to do when it was started without the accessibility settings (`missing`).
+    public static func unreadable(browser: String, block: String, missing: String?, engine: LinuxBrowserEngine?) -> Notice {
+        var body = "\(block) has paths or exceptions, and the pages \(browser) shows can't be read, so it was closed."
         if let missing {
             let how = engine == .chromium ? "Start it with --force-renderer-accessibility (see Linux/README.md)."
                 : "Start it again from the desktop: programs started there get the settings now."
             body += " This browser was started without accessibility settings (\(missing)). " + how
         }
-        return Notice(key: "unreadable/\(browser)/\(missing ?? "")", title: "CornControl closed \(browser)", body: body)
+        return Notice(key: "unreadable/\(browser)/\(block)/\(missing ?? "")", title: "\(block) closed \(browser)", body: body)
     }
 }
 

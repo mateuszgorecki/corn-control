@@ -31,6 +31,34 @@ import Testing
         #expect(!plan.due(at: t0 + 12, policy: policy([news, reading], at: t0 + 12), browsers: answered, front: nil, away: false).all)
     }
 
+    @Test func titleEventsEverySecondNeverPostponeTheLookAtTheProcesses() {
+        // A page whose title changes every second (a clock, a counter): every event reads the browsers, and the
+        // processes, and with them the desktop entries, are still looked at every safety interval.
+        var plan = ReadPlan()
+        let answered = [Int32(10): ReadPlan.Browser(answered: true, lastRead: t0)]
+        var looked: [Int] = []
+        for s in 0 ... 70 {
+            let now = t0 + Double(s)
+            let due = plan.due(at: now, policy: policy([news], at: now), browsers: answered, front: 10, away: false)
+            if due.processes { looked.append(s) }
+            if s > 0 { #expect(!due.all) }
+            plan.readAll(at: now + 0.05)
+        }
+        #expect(looked == Array(stride(from: 0, through: 70, by: Int(ReadPlan.safetyInterval))))
+        // So the desktop entries' own refresh (every 60 s, `BrowserScanner`) is reached within the 70 s.
+        #expect(looked.contains { $0 >= 60 })
+    }
+
+    @Test func aBrowserWhoseBusWentIsReadAgainOnceThenAtTheNextPoll() {
+        var plan = ReadPlan()
+        _ = plan.due(at: t0, policy: policy([news], at: t0), browsers: [:], front: nil, away: false)
+        let once = [Int32(10): ReadPlan.Browser(answered: false, lastRead: t0, gone: 1)]
+        #expect(plan.due(at: t0 + 1, policy: policy([news], at: t0 + 1), browsers: once, front: nil, away: false).some == [10])
+        let twice = [Int32(10): ReadPlan.Browser(answered: false, lastRead: t0 + 1, gone: 2)]
+        #expect(plan.due(at: t0 + 2, policy: policy([news], at: t0 + 2), browsers: twice, front: nil, away: false).some.isEmpty)
+        #expect(plan.due(at: t0 + 5, policy: policy([news], at: t0 + 5), browsers: twice, front: nil, away: false).all)
+    }
+
     @Test func anUnansweredBrowserIsReadEveryTickAndTheFocusedOneWhileAWebAllowanceCounts() {
         var plan = ReadPlan()
         _ = plan.due(at: t0, policy: policy([news], at: t0), browsers: [:], front: nil, away: false)

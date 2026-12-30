@@ -58,8 +58,11 @@ public struct LoginState: Equatable, Sendable {
     }
 
     /// Takes a signal of logind: `PropertiesChanged` of the session (its `LockedHint` and `Active`), or the
-    /// manager's `PrepareForSleep`. Returns the properties the signal invalidated without their value (to read).
-    public mutating func apply(_ signal: DBusSignal, session: String) -> [String] {
+    /// manager's `PrepareForSleep`. Only a signal sent by `owner`, the unique name that owns `org.freedesktop.login1`
+    /// now, counts: anyone on the system bus may send a signal of that shape to the agent. Returns the properties
+    /// the signal invalidated without their value (to read).
+    public mutating func apply(_ signal: DBusSignal, session: String, owner: String?) -> [String] {
+        guard let owner, !owner.isEmpty, signal.sender == owner else { return [] }
         switch (signal.interface, signal.member) {
         case ("org.freedesktop.login1.Manager", "PrepareForSleep"):
             if let sleeping = signal.arguments.first?.bool { asleep = sleeping }
@@ -145,8 +148,10 @@ public final class IdleWatch: @unchecked Sendable {
 }
 
 /// Watches logind for the user's graphical session on a thread of its own (the system bus): its `LockedHint` and
-/// `Active`, and `PrepareForSleep`. Signals only; the session is looked up again every `recheck` seconds (a new
-/// login) and after a failure.
+/// `Active`, and `PrepareForSleep`, taken only from the connection that owns `org.freedesktop.login1` now (followed
+/// through `NameOwnerChanged`, so a restarted logind is heard and nobody else is). Every `recheck` seconds the
+/// session is looked up again (a new login) and its state read again, so a missed or wrong signal holds at most
+/// that long; again after a failure.
 public final class LoginWatch: @unchecked Sendable {
     public var recheck: TimeInterval = 60
 
@@ -155,7 +160,12 @@ public final class LoginWatch: @unchecked Sendable {
     public func start(_ handler: @escaping @Sendable (LoginState) -> Void) {
         let thread = Thread { [self] in
             while true {
-                let why = run(handler)
+                let why: String
+                do {
+                    why = watch(try DBusConnection.open(address: Self.systemAddress(), until: Date().addingTimeInterval(5)), handler)
+                } catch {
+                    why = "\(error)"
+                }
                 handler(LoginState(known: false, unknownWhy: why))
                 Thread.sleep(forTimeInterval: 30)
             }
@@ -170,39 +180,72 @@ public final class LoginWatch: @unchecked Sendable {
     }
 
     private static let login = "org.freedesktop.login1"
+    private static let busName = "org.freedesktop.DBus"
 
     /// One connection's life; returns why it ended.
-    private func run(_ handler: @Sendable (LoginState) -> Void) -> String {
+    func watch(_ bus: DBusSignalSource, _ handler: @Sendable (LoginState) -> Void) -> String {
         do {
-            let bus = try DBusConnection.open(address: Self.systemAddress(), until: Date().addingTimeInterval(5))
             guard let session = try Self.displaySession(bus) else { return "no graphical session of the user in logind" }
             for rule in ["type='signal',sender='\(Self.login)',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='\(session)'",
-                         "type='signal',sender='\(Self.login)',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"] {
-                _ = try bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", [.string(rule)], timeout: 5)
+                         "type='signal',sender='\(Self.login)',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+                         "type='signal',sender='\(Self.busName)',interface='\(Self.busName)',member='NameOwnerChanged',arg0='\(Self.login)'"] {
+                _ = try bus.call(Self.busName, "/org/freedesktop/DBus", Self.busName, "AddMatch", [.string(rule)], timeout: 5)
             }
-            var state = LoginState(known: true)
-            state.locked = try Self.property(bus, session, "LockedHint") ?? false
-            state.active = try Self.property(bus, session, "Active") ?? true
+            // Asked after the match rules: a later change of owner comes as a signal.
+            var owner = try Self.owner(bus)
+            var state = try Self.read(bus, session, owner: owner)
             handler(state)
             var checked = Date()
             while true {
                 if let signal = try bus.nextSignal(timeout: recheck) {
                     let before = state
-                    for name in state.apply(signal, session: session) {
-                        let value = try Self.property(bus, session, name)
-                        if name == "LockedHint" { state.locked = value ?? false }
-                        if name == "Active" { state.active = value ?? true }
+                    if signal.sender == Self.busName, signal.interface == Self.busName, signal.member == "NameOwnerChanged",
+                       signal.arguments.count == 3, signal.arguments[0].string == Self.login {
+                        // logind restarted (or left): what it says now counts, from its new name only.
+                        owner = signal.arguments[2].string.flatMap { $0.isEmpty ? nil : $0 }
+                        state = try Self.read(bus, session, owner: owner)
+                    } else {
+                        for name in state.apply(signal, session: session, owner: owner) {
+                            let value = try Self.property(bus, session, name)
+                            if name == "LockedHint" { state.locked = value ?? false }
+                            if name == "Active" { state.active = value ?? true }
+                        }
                     }
                     if state != before { handler(state) }
                 }
-                if Date().timeIntervalSince(checked) >= recheck {
+                if abs(Date().timeIntervalSince(checked)) >= recheck {
                     checked = Date()
                     guard try Self.displaySession(bus) == session else { return "the user's graphical session changed" }
+                    let before = state
+                    state = try Self.read(bus, session, owner: owner)
+                    if state != before { handler(state) }
                 }
             }
         } catch {
             return "\(error)"
         }
+    }
+
+    /// The unique name that owns `org.freedesktop.login1`, `nil` while none does.
+    static func owner(_ bus: DBusCaller) throws -> String? {
+        do {
+            return try bus.call(busName, "/org/freedesktop/DBus", busName, "GetNameOwner", [.string(login)], timeout: 5).first?.string
+        } catch DBusFailure.gone {
+            return nil
+        }
+    }
+
+    /// The session's state as logind has it now (calls go to the name's owner, whoever sent signals). Not asleep
+    /// while no logind runs: nothing then can say when the system wakes.
+    static func read(_ bus: DBusCaller, _ session: String, owner: String?) throws -> LoginState {
+        var state = LoginState(known: true)
+        state.locked = try property(bus, session, "LockedHint") ?? false
+        state.active = try property(bus, session, "Active") ?? true
+        if owner != nil {
+            state.asleep = try bus.call(login, "/org/freedesktop/login1", "org.freedesktop.DBus.Properties", "Get",
+                                        [.string("org.freedesktop.login1.Manager"), .string("PreparingForSleep")], timeout: 5).first?.bool ?? false
+        }
+        return state
     }
 
     /// The object path of the user's graphical session (logind's `Display` of the user), `nil` without one.
