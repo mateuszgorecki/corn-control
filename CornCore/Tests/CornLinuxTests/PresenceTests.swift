@@ -277,6 +277,12 @@ final class FakeLoginBus: DBusSignalSource, @unchecked Sendable {
     var preparing = false
     var script: [DBusSignal?] = []
     private(set) var rules: [String] = []
+    /// The timeout of every wait for a signal, and what each wait takes on `clock` before its signal comes.
+    private(set) var waits: [TimeInterval] = []
+    var took: TimeInterval = 0
+    /// When logind's whole state was read, on `clock`.
+    private(set) var reads: [Date] = []
+    let clock = Locked<Date>(Date(timeIntervalSince1970: 1_000_000))
 
     func call(_ destination: String, _ path: String, _ interface: String, _ method: String, _ arguments: [DBusArgument],
               timeout: TimeInterval) throws -> [DBusValue] {
@@ -296,14 +302,19 @@ final class FakeLoginBus: DBusSignalSource, @unchecked Sendable {
             return [.variant(.structure([.string("2"), .objectPath(LoginWatchTests.session)]))]
         case ("Get", "org.freedesktop.login1.Session", "LockedHint"): return [.variant(.bool(locked))]
         case ("Get", "org.freedesktop.login1.Session", "Active"): return [.variant(.bool(active))]
-        case ("Get", "org.freedesktop.login1.Manager", "PreparingForSleep"): return [.variant(.bool(preparing))]
+        case ("Get", "org.freedesktop.login1.Manager", "PreparingForSleep"):
+            reads.append(clock.withLock { $0 })
+            return [.variant(.bool(preparing))]
         default: throw DBusFailure.rejected("no \(method)")
         }
     }
 
     func nextSignal(timeout: TimeInterval) throws -> DBusSignal? {
         guard !script.isEmpty else { throw DBusFailure.gone("the end of the script") }
-        return script.removeFirst()
+        waits.append(timeout)
+        let signal = script.removeFirst()
+        clock.withLock { $0 += signal == nil ? timeout : took }
+        return signal
     }
 }
 
@@ -325,6 +336,7 @@ final class FakeLoginBus: DBusSignalSource, @unchecked Sendable {
         let got = Locked<[LoginState]>([])
         let watch = LoginWatch()
         watch.recheck = recheck
+        watch.now = { bus.clock.withLock { $0 } }
         #expect(watch.watch(bus) { state in got.withLock { $0.append(state) } } == "gone: the end of the script")
         return got.withLock { $0 }
     }
@@ -361,5 +373,18 @@ final class FakeLoginBus: DBusSignalSource, @unchecked Sendable {
         let gone = FakeLoginBus()
         gone.script = [Self.sleep(true, from: ":1.5"), Self.ownerChanged(to: "")]
         #expect(states(gone).map(\.asleep) == [false, true, false])
+    }
+
+    @Test func signalsDontPushTheNextLookAtLogindBack() {
+        // A signal every 20 s: the waits shrink to the deadline, logind is read again at 60 s, then the count restarts.
+        let bus = FakeLoginBus()
+        bus.took = 20
+        let noise = DBusSignal(sender: ":1.66", path: Self.session, interface: "org.freedesktop.DBus.Properties", member: "PropertiesChanged",
+                               arguments: [])
+        bus.script = [noise, noise, noise, noise]
+        let start = bus.clock.withLock { $0 }
+        _ = states(bus, recheck: 60)
+        #expect(bus.waits == [60, 40, 20, 60])
+        #expect(bus.reads.map { $0.timeIntervalSince(start) } == [0, 60])
     }
 }
