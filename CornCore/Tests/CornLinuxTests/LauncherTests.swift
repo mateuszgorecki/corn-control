@@ -178,13 +178,21 @@ exit 1
         fs.script("/usr/bin/tool-env-py", "#!/bin/sh\nexec /usr/bin/env PYTHONPATH=/opt/tool python3 -m tool \"$@\"\n")
         fs.script("/usr/bin/tool-sh", "#!/bin/sh\nexec sh /opt/tool/run.sh\n")
         fs.script("/usr/bin/tool-deep", "#!/bin/sh\nexec /usr/bin/tool-deep \"$@\"\n")
+        // Another language's script is not read as a shell's, whatever it holds.
+        fs.script("/usr/bin/tool-python", "#!/usr/bin/env python3\nimport os\nexec /opt/tool/tool \"$@\"\n")
+        fs.script("/usr/bin/tool-perl", "#!/usr/bin/perl -w\nexec /opt/tool/tool \"$@\"\n")
         for p in ["/usr/bin/tool-cd", "/usr/bin/tool-noexec", "/usr/bin/tool-home", "/usr/bin/tool-twice", "/usr/bin/tool-py",
-                  "/usr/bin/tool-env-py", "/usr/bin/tool-sh", "/usr/bin/tool-deep"] {
+                  "/usr/bin/tool-env-py", "/usr/bin/tool-sh", "/usr/bin/tool-deep", "/usr/bin/tool-python", "/usr/bin/tool-perl"] {
             guard case let .unknown(why) = program(p, fs) else { Issue.record("\(p) was told: \(program(p, fs))"); continue }
             #expect(!why.isEmpty)
         }
         guard case let .unknown(why) = program("/usr/bin/tool-py", fs) else { return }
         #expect(why.contains("interpreter"))
+        // The shells a `#!` line names, also through `env`.
+        #expect(LinuxLaunchers.shell(of: "#!/usr/bin/env -S bash -e\n") == "bash")
+        #expect(LinuxLaunchers.shell(of: "#! /bin/sh\n") == "sh")
+        #expect(LinuxLaunchers.shell(of: "#!/usr/bin/python3\n") == "python3")
+        #expect(LinuxLaunchers.shell(of: "echo\n") == nil)
     }
 
     @Test func aScriptInTheUsersFolderIsReadTheSameWay() {

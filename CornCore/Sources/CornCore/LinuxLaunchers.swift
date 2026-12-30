@@ -130,9 +130,27 @@ public enum LinuxLaunchers {
         case passed
     }
 
+    /// The shells whose scripts are read.
+    static let shells: Set<String> = ["sh", "bash", "dash", "zsh", "ksh", "mksh", "busybox"]
+
+    /// The program a script's `#!` line names, by file name (`#!/usr/bin/env bash` names `bash`).
+    public static func shell(of text: String) -> String? {
+        guard text.hasPrefix("#!"), let line = text.dropFirst(2).split(separator: "\n", omittingEmptySubsequences: false).first
+        else { return nil }
+        var words = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map { ($0 as NSString).lastPathComponent }[...]
+        if words.first == "env" {
+            words = words.dropFirst()
+            while let w = words.first, w.hasPrefix("-") || w.contains("=") { words = words.dropFirst() }
+        }
+        return words.first
+    }
+
     static func script(invoked: String, real: String, files: Files, depth: Int) -> Program {
         guard let data = files.read(real, scriptLimit + 1), data.count <= scriptLimit,
               let text = String(data: data, encoding: .utf8) else { return .unknown("its script can't be read") }
+        guard let shell = shell(of: text), shells.contains(shell) else {
+            return .unknown("it is a script for another language, which isn't read")
+        }
         let commands = ShellText.commands(text)
         let invokedFolder = (invoked as NSString).deletingLastPathComponent
         let realFolder = (real as NSString).deletingLastPathComponent
