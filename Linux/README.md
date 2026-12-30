@@ -5,7 +5,8 @@ and trusted time, answers `cornctl` over a Unix socket and closes the applicatio
 rules are the macOS daemon's (`CornCore`); the Linux parts live in `CornCore/Sources/corn-controld` and
 `CornCore/Sources/CornSocket`, which the package declares on Linux only.
 
-It also runs the DNS filters with the macOS presets, through the distribution's `dnscrypt-proxy`, and keeps the
+It also runs the DNS filters with the macOS presets (on Linux they start off: see "First start"), through the
+distribution's `dnscrypt-proxy`, and keeps the
 browsers' policies while DNS protection is on (see below). The agent `corn-control-agent` reads the browsers' tabs in
 a Hyprland session, makes blocked pages go away, counts allowances while the user is there and shows notifications
 (see "The agent"). A package comes later. Until then:
@@ -65,9 +66,13 @@ corn-control --dev DIR          # talks to a dev daemon (`corn-controld --dev DI
 ```
 
 The window uses the system's light or dark style. Apps added from the launcher's list become rules for the
-program the entry starts (`Exec`, followed through links); entries started through a sandbox or a helper (Flatpak,
-Snap, `env`, a shell, `gtk-launch`, `xdg-open`, …) aren't listed, since closing the helper closes nothing. Rules
-that don't close anything on Linux (a folder the whole system shares, a macOS app) say so in the editor.
+program the entry starts (`Exec`, followed through links and launchers, see "App rules"); entries started through a
+sandbox or a helper (Flatpak, Snap, `env`, a shell, `gtk-launch`, `xdg-open`, …) aren't listed, since closing the
+helper closes nothing. An entry whose program can't be told without running its script is listed with "a rule would
+close nothing" and adds no rule. "Add Running App…" lists the user's running programs (by their real executable,
+without interpreters and browsers' helper programs), and "Add Executable…" follows a chosen script the same way.
+Rules that don't close anything on Linux (a folder the whole system shares, a macOS app, an interpreter, a script)
+say so in the editor.
 
 ## Files
 
@@ -129,9 +134,14 @@ from a process that lacks a capability it has.
 - **Browsers.** A process of the owner is a browser when its executable has a browser engine beside it (Gecko's
   `libxul.so`; Chromium's resource packs without Electron's or CEF's files) or a `.desktop` file registers it for both
   `http` and `https`; mail clients on Gecko, entries in the categories of terminals, editors, IDEs and mail clients,
-  and the user's not-a-browser list (by path, file name or desktop ID) are left out. Helper processes (content
-  processes, renderers, the crash reporter) are not browsers. The daemon's backstop uses the same test and reads the
-  `.desktop` files itself (below).
+  and the user's not-a-browser list (by path, file name or desktop ID) are left out. A browser's helper processes
+  (content processes, renderers) are not browsers, nor are the programs it ships beside its engine: crash helpers and
+  reporters, sandbox helpers, graphics tests and updaters, by the names the current Arch packages of Firefox, Chromium
+  and Vivaldi and the archives of Zen and Ardia give them. They are told by the executable's real path, never by the
+  command line: Chromium's crash handler by its name (`…crashpad_handler`), the others only while the file and its
+  folder belong to root and nobody else may write them, so a copy of a browser renamed to such a name in the user's
+  folders still counts as a browser. The daemon's backstop uses the same test and reads the `.desktop` files itself
+  (below).
 - **Windows.** Each browser gets its own connection to the accessibility bus and its own queue, so a hung browser holds
   up only its own reads. A read of a browser may take 2 s in all, connecting to the bus and finding the browser on it
   included, and 0.75 s per request; a browser that doesn't answer in time counts as timed out, and after the tier
@@ -332,6 +342,17 @@ Limitations:
 
 ## DNS filters and the firewall
 
+### First start
+
+The daemon's first start with an empty store adds the built-in filters (Adult, Ads & trackers, Malware, Protection),
+each of them off, and says so in its log. macOS switches Adult and Protection on at once; on Linux nothing changes
+until the user does: no resolver runs, systemd-resolved, NetworkManager, nftables and `/etc/resolv.conf` stay as they
+were, and `cornctl status` says `resolver: off`. Switch a filter on in the window's Filters or with
+`cornctl filters enable Adult`. A store that already holds filters is never changed, and a filter the user removed
+doesn't come back. After `cornctl uninstall --cancel` the built-in filters come back the same way, off.
+
+### While a filter is on
+
 While a filter is on, the daemon keeps four things in place, in this order, and takes them down in reverse:
 
 1. the resolver: `corn-control-dns.service` (shipped, not enabled; the daemon starts it) runs `/usr/bin/dnscrypt-proxy`
@@ -436,10 +457,31 @@ Limitations:
 - Paths are compared without regard to case, as on macOS, so a rule can catch more on Linux's case-sensitive file
   systems than its exact spelling, never less.
 
+### Apps started by a script
+
+Many apps start through a script (`/usr/bin/<app>` that ends in `exec /usr/lib/<app>/<app> "$@"`) or a small
+launcher program. The process that runs is the program the launcher ends in, so that is what a rule must name. The
+window's chooser (the launcher's list and "Add Executable…") reads the launcher, never runs it, and:
+
+- stores the program a script `exec`s when that can be told safely: a shell script (`sh`, `bash`, `dash`, `zsh`, …)
+  up to 256 KiB, followed through up to 4 scripts, whose `exec` lines name exactly one program, by a path, a
+  variable set once to a path, the script's own folder (`$(dirname "$0")`, `readlink -f`, `${BASH_SOURCE[0]}`) or a
+  name in `PATH`, with only `"$@"` and options after it; scripts in a folder the user can write are followed too, since
+  the rule is the user's own choice either way;
+- stores both rules for a small program (up to 64 KiB) that names one executable of its own name elsewhere (Arch's
+  `/usr/bin/chromium` and `/usr/lib/chromium/chromium`): the launcher might be the app itself;
+- otherwise adds no rule and says that a rule would close nothing, offering "Add Running App…" (start the app, then
+  choose it while it runs) or choosing its executable.
+
+An interpreter (`sh`, `bash`, `python3`, `perl`, `node`, …) is never stored, nor offered among the running apps: a
+rule for it would close every program that runs on it. A rule for a script or an interpreter that is already in a
+block (imported, or added before) closes nothing: `cornctl list` and the editor mark a script as closing nothing and
+an interpreter as one that would close every program on it, and the daemon skips both.
+
 Limitations:
 
 - Scripts run by an interpreter (`/usr/bin/python3 game.py`) are the interpreter's process: a rule for the script
-  doesn't match, and a rule for the interpreter closes every script it runs.
+  doesn't match, and a rule for the interpreter is not enforced. Add such an app's own executable, if it has one.
 - Flatpak and other sandboxed apps run through their runtime's executables and are not matched.
 
 ## Never closed
@@ -475,7 +517,9 @@ session.
   installing them, and the environment file's lines.
 - `Linux/vm-test.sh ISO [OUT]` is the live test of DNS filters and the firewall on a real systemd system: it boots
   an Arch-based live ISO (CachyOS) in QEMU/KVM inside a Docker container, installs the daemon and both units in the
-  guest and checks blocking, refusals, repairs, ufw, NetworkManager, a WireGuard VPN with its own DNS server,
+  guest and checks that the first start changes nothing (with `dnscrypt-proxy` installed: systemd-resolved,
+  NetworkManager, nftables and `/etc/resolv.conf` stay as they were until a filter is switched on), then blocking,
+  refusals, repairs, ufw, NetworkManager, a WireGuard VPN with its own DNS server,
   uninstalling, a forced reboot and a `kill -9` in the middle of a setup, and the browser policies, read back from a
   real Firefox and Zen started headless (`Linux/vm-policies.py`, through Marionette) (`Linux/vm-guest.sh` lists every
   check).
@@ -490,7 +534,11 @@ session.
   (QEMU's mouse and keyboard, asked for by the guest with a line `input: mouse`), also while the video inhibits idle;
   and that a real notification server (mako, or the live session's own when it holds the name) took the planned
   notice and each "closed" notice once: `dbus-monitor` records each `Notify` call and the server's reply, and only a
-  call answered with a notification ID counts. It prints the time from a page showing to
+  call answered with a notification ID counts. Firefox from Arch's `extra` counts as one browser, its helper programs
+  (`crashhelper`, …) as none, for the agent's status and for the daemon closing browsers while the agent is held. A
+  synthetic app started by a script in `/usr/bin` is closed by the rule for its program, while a rule for the script
+  and for the shell closes nothing: another script on the same shell keeps running, and `cornctl list` says why. It
+  prints the time from a page showing to
   its tab gone (each must stay within 1.4 s) and the idle agent's CPU (its unit's cgroup) and wake-ups over 60 s; with
   `CORN_VM_BEFORE=REV` also those of the agent built from `REV`, and checks that the agent uses less of both
   (`CORN_VM_NO_BUILD=1`, which reuses the last build, is refused together with it: that agent is built each time).
@@ -501,6 +549,7 @@ session.
   `Linux/vm-tray.py` if it can't run): registered with the watcher, its menu listing the active blocks, another
   connection refused, Waybar asking for the menu on a right click, "Open corn-control" chosen in that menu opening one
   window, a click on the icon opening it too, the window in a scope of its own, the icon coming back after the agent
-  and Waybar restart, going grey while the daemon is stopped, and the agent's CPU and wake-ups with the bar;
+  and Waybar restart, going grey while the daemon is stopped, and the agent's CPU and wake-ups with the bar (a run
+  that had to use the stand-in watcher fails: Waybar's checks were skipped);
   screenshots of Waybar's menu, dark and light, go to `OUT`. Then a shorter run under Noctalia when it can be
   installed: the icon registered with it and Noctalia reading the menu.
