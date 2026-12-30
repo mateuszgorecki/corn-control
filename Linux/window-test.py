@@ -3,8 +3,10 @@ and checks each change with `cornctl`. Run by `Linux/window-test.sh` inside its 
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 import gi
@@ -295,6 +297,25 @@ def answer(dialog):
     return text(node) if node else ""
 
 
+def control(name, root=None, timeout=10.0):
+    """A showing control named `name` that isn't a label (a switch's label carries the switch's name too)."""
+    return until(lambda: find_now(lambda n: n.get_name() == name and n.get_role_name() != "label" and showing(n), root),
+                 f"a control named {name!r}", timeout)
+
+
+def says(prefix):
+    return [line for line in labels() if line.startswith(prefix)]
+
+
+def editor_answer(editor):
+    node = find_now(lambda n: n.get_description() == "The daemon's answer" and showing(n) and text(n), editor)
+    return text(node) if node else None
+
+
+def no_dialog():
+    return not find_now(lambda n: n.get_role_name() in ("dialog", "alert") and showing(n))
+
+
 def paste_route(name, route):
     """Opens the unlock dialog, tries `route`, and checks nothing went in and the paste was refused."""
     dialog, entry, challenge = unlock_dialog("Focus")
@@ -332,7 +353,7 @@ def main():
     # Create a block.
     press(find("New Block", role="button"))
     editor = find("New Block", role="dialog")
-    focus(find("Name", root=editor))
+    focus(control("Name", root=editor))
     type_text("Focus")
     focus(find("Sites to add", root=editor))
     type_text("example.test")
@@ -349,7 +370,7 @@ def main():
     # A Polish name typed key by key.
     press(find("New Block", role="button"))
     editor = find("New Block", role="dialog")
-    focus(find("Name", root=editor))
+    focus(control("Name", root=editor))
     type_text("Gęś żółć")
     press(find("Create", root=editor))
     until(lambda: "Gęś żółć" in cornctl("list").stdout, "cornctl to list the Polish name")
@@ -452,12 +473,45 @@ def main():
     find("Unlock Focus")
     ok("Lock again locks it, as cornctl shows")
 
+    # A save on its way: the form takes no input; a failed answer gives it back with the draft. The daemon is
+    # stopped, so the save waits until the window's request times out.
+    press(find("New Block", role="button"))
+    editor = find("New Block", role="dialog")
+    focus(control("Name", root=editor))
+    type_text("Pending")
+    daemon.send_signal(signal.SIGSTOP)
+    time.sleep(0.5)
+    press(find("Create", root=editor))
+    time.sleep(0.3)
+    if enabled(find("Create", root=editor)):
+        fail("Create stayed on while the save was on its way")
+    focus(control("Name", root=editor))
+    type_text("X")
+    if text(control("Name", root=editor)) != "Pending":
+        fail(f"the form took input while the save was on its way: {text(control('Name', root=editor))!r}")
+    said = until(lambda: editor_answer(editor), "the failed save's answer", 30)
+    key("End")
+    type_text("!")
+    if text(control("Name", root=editor)) != "Pending!":
+        fail(f"after the failed save the name reads {text(control('Name', root=editor))!r}, not 'Pending!' (the draft, typed on)")
+    ok(f"the form takes no input while a save is on its way; a failed answer ({said[:50]}) gives the draft back")
+
+    # Escape on a changed draft asks; Discard throws it away.
+    key("Escape")
+    press(find("Discard", role="button", root=find("Discard changes?", role="alert")))
+    until(no_dialog, "the editor to close")
+
     # The daemon goes away and comes back: the window says so and recovers by itself.
-    stop_daemon()
+    daemon.kill()
+    daemon.wait(10)
     until(lambda: [line for line in labels() if "can't be reached" in line], "the window to say the daemon is gone")
     start_daemon()
     until(lambda: not [line for line in labels() if "can't be reached" in line], "the window to recover")
+    if "Pending" in cornctl("list").stdout:
+        fail("the save that timed out was taken")
     ok("the window says when the daemon is gone and recovers by itself")
+
+    editor_draft()
 
     # Unlock again and delete it, confirmed.
     dialog, entry, challenge = unlock_dialog("Focus")
@@ -498,6 +552,90 @@ def main():
     ok("closing the window ends the process")
     stop_daemon()
     print(f"window test: {passed} checks passed", flush=True)
+
+
+def editor_draft():
+    """An open editor keeps its draft: typed for longer than two refreshes while cornctl locks the block, through
+    the banner's "Unlock…" and "Lock again", with the focus and the text cursor where they were after each lock flip
+    rebuilds the form; Cancel and Escape ask before throwing it away."""
+    dialog, entry, challenge = unlock_dialog("Focus")
+    focus(entry)
+    type_text(challenge)
+    key("Return")
+    until(lambda: "unlocked" in cornctl("status").stdout, "the unlock before the editor's draft")
+    close_dialog(dialog)
+
+    press(find("Edit Focus"))
+    editor = find("Edit Block", role="dialog")
+    until(lambda: says("Unlocked — you can loosen"), "the editor to say the block is unlocked")
+    focus(control("Name", root=editor))
+    key("End")
+    locked_at = []
+    locker = threading.Timer(1.5, lambda: locked_at.append((cornctl("lock", "Focus"), time.time())))
+    locker.start()
+    started = time.time()
+    run("xdotool", "type", "--delay", "1000", " deep work")
+    typed_for = time.time() - started
+    locker.join()
+    if typed_for < 4.5:
+        fail(f"the typing took {typed_for:.1f} s, not longer than two refreshes")
+    if locked_at[0][0].returncode != 0:
+        fail(f"cornctl lock: {locked_at[0][0].stdout}{locked_at[0][0].stderr}")
+    if locked_at[0][1] > started + typed_for:
+        fail("cornctl locked the block only after the typing")
+    until(lambda: says("Locked — you can only make this block stricter"), "the editor to follow the lock")
+    time.sleep(0.5)
+    # Typed on without a click: the rebuilt form gave the focus and the cursor back, the text not selected.
+    type_text(" block")
+    name = text(control("Name", root=editor))
+    if name != "Focus deep work block":
+        fail(f"the name reads {name!r} after typing through the lock, not 'Focus deep work block'")
+    ok(f"typed for {typed_for:.1f} s while cornctl locked the block: the draft, focus and cursor stay")
+
+    # The banner's "Unlock…" opens the unlock dialog over the editor; the draft stays.
+    press(find("Unlock…", role="button", root=editor))
+    dialog = find("Unlock Focus", role="dialog")
+    challenge = until(lambda: text(described("Text to type", root=dialog)).strip(), "the challenge text")
+    focus(find("Typed text", root=dialog))
+    type_text(challenge)
+    key("Return")
+    until(lambda: "unlocked" in cornctl("status").stdout, "cornctl to show the block unlocked from the editor")
+    close_dialog(dialog)
+    until(lambda: says("Unlocked — you can loosen"), "the editor to follow the unlock")
+    if text(control("Name", root=editor)) != "Focus deep work block":
+        fail(f"the banner's unlock lost the draft: {text(control('Name', root=editor))!r}")
+    ok("the banner's Unlock… unlocks the block from the editor, as cornctl shows, and the draft stays")
+
+    # The banner's "Lock again", with the focus in a lock window field: the flip gives it back there.
+    click(control("Lock window", root=editor))
+    field = find("Lock window from", root=editor)
+    focus(field)
+    key("ctrl+a")
+    type_text("21:0")
+    press(find("Lock again", role="button", root=editor))
+    until(lambda: "unlocked" not in cornctl("status").stdout, "cornctl to show the block locked from the editor")
+    until(lambda: says("Locked — you can only make this block stricter"), "the editor to follow the lock")
+    time.sleep(0.5)
+    type_text("0")
+    got = text(find("Lock window from", root=editor))
+    if got != "21:00":
+        fail(f"the lock window field reads {got!r} after the flip, not '21:00'")
+    if text(control("Name", root=editor)) != "Focus deep work block":
+        fail(f"Lock again lost the draft: {text(control('Name', root=editor))!r}")
+    ok("the banner's Lock again locks the block, as cornctl shows; the draft and the lock window field's focus stay")
+
+    # Escape asks: Keep Editing keeps the draft; Cancel asks again and Discard throws it away.
+    key("Escape")
+    press(find("Keep Editing", role="button", root=find("Discard changes?", role="alert")))
+    until(lambda: not find_now(lambda n: n.get_role_name() == "alert" and showing(n)), "the question to go")
+    if not showing(editor) or text(control("Name", root=editor)) != "Focus deep work block":
+        fail("Keep Editing didn't keep the editor and its draft")
+    press(find("Cancel", role="button", root=editor))
+    press(find("Discard", role="button", root=find("Discard changes?", role="alert")))
+    until(no_dialog, "the editor to close")
+    if "deep work" in cornctl("list").stdout:
+        fail("a discarded draft was saved")
+    ok("Escape and Cancel ask before a changed draft is thrown away")
 
 
 def screenshots():

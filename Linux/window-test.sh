@@ -7,6 +7,9 @@
 #     each step checked with `cornctl`, not only in the window
 #   - every paste route into the challenge field is refused (Ctrl+V, Shift+Insert, middle click, the context menu,
 #     drag and drop) while key presses, Polish letters included, are typed
+#   - an open editor keeps its draft: typed for longer than two refreshes while `cornctl` locks the block, through
+#     the banner's "Unlock…" and "Lock again", with the focus and the text cursor back where they were after each
+#     lock flip; while a save is on its way the form takes no input; Cancel and Escape ask before discarding
 #   - the window says when the daemon is gone and recovers by itself when it is back; it says the agent isn't
 #     reporting; a second launch raises the first; Ctrl+N and Escape work; closing the window ends the process
 #   - screenshots at 1366×768, light and dark, of the list, the editor and the unlock dialog (synthetic blocks)
