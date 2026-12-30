@@ -67,7 +67,9 @@ import Testing
     @Test func onlyAFileAndFolderNobodyButRootMayWriteCountAsInstalledByRoot() throws {
         // Executables are read through /proc/PID/exe, with every symlink resolved.
         #expect(LinuxBrowsers.installedByRoot(URL(fileURLWithPath: "/usr/bin/env").resolvingSymlinksInPath().path))
-        #expect(!LinuxBrowsers.installedByRoot("/tmp"), "a folder everyone may write")
+        // `/tmp` by its real path: on macOS a symlink to `/private/tmp`, which Foundation's own resolving drops.
+        let tmp = realpath("/tmp", nil).map { path in defer { free(path) }; return String(cString: path) } ?? "/tmp"
+        #expect(!LinuxBrowsers.installedByRoot(tmp), "a folder everyone may write")
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
