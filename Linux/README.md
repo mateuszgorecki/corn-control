@@ -256,15 +256,24 @@ the least allowance left; while corn-controld can't be reached the icon is grey 
 allowance left") and the daemon's problems, then "Open corn-control", which starts the window or raises the open one;
 a click on the icon does the same. There is no Quit: the agent enforces the blocks.
 
-The icon needs both icons installed (see the window above) and a bar with a tray. In Noctalia that is the `tray`
-widget in a bar section of `~/.config/noctalia/config.toml`, for example:
+The icon needs both icons installed (see the window above) and a bar with a tray. In Waybar that is the `tray`
+module in `~/.config/waybar/config.jsonc`, for example:
+
+```json
+{ "modules-right": ["tray", "clock"], "tray": { "icon-size": 21, "spacing": 8 } }
+```
+
+In Noctalia it is the `tray` widget in a bar section of `~/.config/noctalia/config.toml`:
 
 ```toml
 [bar.default]
 end = [ "tray", "clock" ]
 ```
 
-In Waybar it is the `tray` module; most other bars have one too. The agent registers the icon with whoever owns
+Most other bars have one too. Tested in `Linux/vm-test.sh --window`: Waybar 0.16.0 (menu, clicks, restarts) and
+Noctalia 5.8.0 (registration and menu), both from Arch's repositories. The icon also comes as pixmaps (rendered from
+the SVGs by `Linux/tray-pixmaps.sh`), which a bar draws when its image loader can't load the named icon. The agent
+registers the icon with whoever owns
 `org.kde.StatusNotifierWatcher` on the session bus, again each time that owner changes, so the icon appears when the
 bar starts after the agent and comes back after the bar restarts; without a bar the agent goes on as before. Only the
 bar may call the icon (the owner of the watcher's name or of an `org.kde.StatusNotifierHost-…` name); any other
@@ -488,8 +497,10 @@ session.
   Checks marked "internet" need the guest's network (packages, Zen, the encrypted upstream).
 - `Linux/vm-test.sh --window ISO [OUT]` opens the window once in the same ISO (`Linux/vm-window.sh`, a 1366×768
   screen): its start time and memory, a second start raising it, Ctrl+W ending it. Then the agent's tray icon on
-  Noctalia's bar (installed from the repositories when the image has none; a stand-in watcher from `Linux/vm-tray.py`
-  if it can't run): registered with the watcher, its menu listing the active blocks, another connection refused, a
-  click on the icon and "Open corn-control" opening the window in a scope of its own, the icon coming back after the
-  agent and the bar restart, going grey while the daemon is stopped, and the agent's CPU and wake-ups with the bar;
-  screenshots of the menu, dark and light, go to `OUT`.
+  Waybar (from the repositories, a synthetic configuration with its `tray` module; a stand-in watcher from
+  `Linux/vm-tray.py` if it can't run): registered with the watcher, its menu listing the active blocks, another
+  connection refused, Waybar asking for the menu on a right click, "Open corn-control" chosen in that menu opening one
+  window, a click on the icon opening it too, the window in a scope of its own, the icon coming back after the agent
+  and Waybar restart, going grey while the daemon is stopped, and the agent's CPU and wake-ups with the bar;
+  screenshots of Waybar's menu, dark and light, go to `OUT`. Then a shorter run under Noctalia when it can be
+  installed: the icon registered with it and Noctalia reading the menu.

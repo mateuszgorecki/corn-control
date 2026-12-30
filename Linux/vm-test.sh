@@ -14,8 +14,8 @@
 #                                       rendering, GTK 4 and libadwaita from the guest's packages; builds corn-control
 #                                       (Release, in CORN_GTK_IMAGE, default corn-control-swift:6.4-gtk from
 #                                       Linux/gtk.Dockerfile), opens it once with synthetic blocks and prints its
-#                                       start time and memory use; then the agent's tray icon on Noctalia's bar
-#                                       (Linux/vm-tray.py), with screenshots of its menu in OUT
+#                                       start time and memory use; then the agent's tray icon on waybar, and
+#                                       shorter on Noctalia (Linux/vm-tray.py), with screenshots of the menu in OUT
 #
 # Needs Docker, /dev/kvm and a container image with QEMU, named in CORN_QEMU_IMAGE: Arch-based, with qemu-system-x86,
 # edk2-ovmf (OVMF in /usr/share/edk2/x64), e2fsprogs and python. The VM gets 4 GB and 4 CPUs, user-mode networking
