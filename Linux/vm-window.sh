@@ -3,12 +3,12 @@
 # Installs Hyprland, GTK 4 and libadwaita, the daemon and the window `corn-control`, starts a Hyprland session on tty1
 # (software rendering), opens the window once with a few synthetic blocks and prints how long it took to show and
 # how much memory it uses; a second start must raise the first, and Ctrl+W must end the process. Then the agent's
-# tray icon on waybar (a synthetic configuration with its `tray` module; a stand-in watcher from Linux/vm-tray.py if
-# waybar can't run): registered with the watcher, its menu lists an active block, it refuses another connection,
-# waybar asks for the menu on a right click, "Open corn-control" chosen in it opens one window, a click on the icon
-# opens it too, and the icon comes back after the agent restarts and after waybar restarts; screenshots of waybar's
-# menu, dark and light, go to OUT. Then a shorter run under Noctalia, when it can be installed: the icon registers
-# with it and it reads the menu. Ends with `PHASEW passed=N failed=M`.
+# tray icon on waybar (a synthetic configuration with its `tray` module; if waybar can't run, a stand-in watcher from
+# Linux/vm-tray.py takes its place and the run fails, as waybar's checks are skipped): registered with the watcher,
+# its menu lists an active block, it refuses another connection, waybar asks for the menu on a right click, "Open
+# corn-control" chosen in it opens one window, a click on the icon opens it too, and the icon comes back after the
+# agent restarts and after waybar restarts; screenshots of waybar's menu, dark and light, go to OUT. Then a shorter
+# run under Noctalia, when it can be installed: the icon registers with it and it reads the menu. Ends with `PHASEW passed=N failed=M`.
 #
 # The packages need the internet. GTK pulls a newer GStreamer than the ISO has, so its plugins are upgraded with it.
 set -uo pipefail
@@ -96,7 +96,9 @@ if runuser -u "$owner" -- cornctl import --from "/home/$owner/window-blocks.json
   ok "synthetic blocks imported"
 else
   fail "synthetic blocks imported"; sed 's/^/note: /' /root/import.log
-  note "corn-controld: $(journalctl -b --no-pager -o cat -u corn-controld -n 8 | tr '\n' '|')"
+  note "corn-controld: $(systemctl show corn-controld -p ActiveState,MainPID,NRestarts,ExecMainStatus,ActiveEnterTimestamp | tr '\n' ' ')"
+  journalctl -b --no-pager -o short-monotonic -u corn-controld -n 60 | sed 's/^/note: corn-controld: /'
+  journalctl -b --no-pager -o short-monotonic -k -n 10 --grep 'corn|segfault|oom' 2>/dev/null | sed 's/^/note: kernel: /' || true
 fi
 
 step "Hyprland session on tty1"
@@ -169,7 +171,12 @@ fi
 # The bar of the X220 is waybar; without it a stand-in watcher (Linux/vm-tray.py) takes its place. Noctalia gets a
 # shorter run of its own afterwards, when it can be installed.
 bar=waybar
-if pacman -Q waybar >/dev/null 2>&1; then note "waybar from the repositories: $(pacman -Q waybar)"; else bar=stand-in; note "no waybar: a stand-in watcher takes its place"; fi
+# Waybar's checks skipped for the stand-in fail the run: a green run proves them on waybar.
+if pacman -Q waybar >/dev/null 2>&1; then
+  note "waybar from the repositories: $(pacman -Q waybar)"
+else
+  bar=stand-in; fail "waybar runs the tray (not installed: its checks are skipped, a stand-in watcher takes its place)"
+fi
 # A bar with the tray, in the theme asked for ($1: dark or light).
 start_bar() {
   case "$bar" in
@@ -263,7 +270,9 @@ watch_tray
 
 start_bar dark
 if [ "$bar" = waybar ] && ! within 60 watcher_up; then
-  note "waybar didn't start a StatusNotifierWatcher: $(journalctl -b --no-pager -o cat -n 5 _COMM=waybar | tr '\n' ' ')"
+  fail "waybar runs the tray (it started no StatusNotifierWatcher: its checks are skipped, a stand-in watcher takes its place)"
+  note "waybar: $(journalctl -b --no-pager -o cat -n 5 _COMM=waybar | tr '\n' ' ')"
+  tail -15 /tmp/corn-waybar.log 2>/dev/null | sed 's/^/note: waybar: /'
   stop_bar; bar=stand-in; start_bar dark
 fi
 check "a watcher runs ($bar: $(watcher_comm))" within 30 watcher_up
