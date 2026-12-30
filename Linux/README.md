@@ -472,8 +472,8 @@ window's chooser (the launcher's list and "Add Executable…") reads the launche
   are followed too, since the rule is the user's own choice either way;
 - treats as "can't be told" any script with something the reading doesn't fully follow: a here-document or
   here-string, backquotes, `eval`, `source` or `.`, `trap`, `alias`, a function named like a command the reading
-  relies on (`dirname`, `cd`, …), a script that sets its own `PATH`, and any `exec` whose program it can't work
-  out. Two kinds of `exec` are passed over, since they can only start a program a rule misses, never name another:
+  relies on (`dirname`, `cd`, …), a script that sets its own `PATH`, an `exec` in a function or a `case` arm, and any
+  `exec` whose program it can't work out. Two kinds of `exec` are passed over, since they can only start a program a rule misses, never name another:
   a program named in the script's own words that isn't installed, and one run only inside an `if` that checked it
   with `-x` (an optional tool, as Ardia's command-line tool);
 - never stores a program read from a script that lies in `/usr/bin`, `/usr/sbin`, `/usr/local/bin`, `/bin` or

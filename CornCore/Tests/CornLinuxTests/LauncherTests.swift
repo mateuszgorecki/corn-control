@@ -241,6 +241,8 @@ exit 1
             "trap": "#!/bin/bash\ntrap 'exec /opt/other/other' EXIT\nexec /opt/app/app \"$@\"\n",
             "alias": "#!/bin/sh\nalias exec='exec /opt/other/other'\nexec /opt/app/app \"$@\"\n",
             "function": "#!/bin/sh\nrun() {\n  exec /opt/app/app \"$@\"\n}\nrun \"$@\"\n",
+            "function-line": "#!/bin/sh\nrun() { exec /usr/bin/sleep \"$@\"; }\n[ -n \"$X\" ] && run\nexec /opt/app/app \"$@\"\n",
+            "case": "#!/bin/sh\ncase \"$1\" in\n  --cli) exec /opt/other/other ;;\nesac\nexec /opt/app/app \"$@\"\n",
             "dirname": "#!/bin/bash\ndirname() { echo /opt/other; }\nhere=$(dirname \"$0\")\nexec \"$here/other\" \"$@\"\n",
             "path": "#!/bin/sh\nPATH=/opt/other:$PATH\nexec other \"$@\"\n",
             // Something else runs after the last `exec`.

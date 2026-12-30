@@ -321,14 +321,28 @@ enum ShellText {
         }
 
         /// The command's words after leading keywords.
+        var leading: ArraySlice<Word> { Self.withoutKeywords(words[...]) }
+
+        /// The command's words after leading keywords and a function's header (`f() { exec …; }`).
         var body: ArraySlice<Word> {
-            var rest = words[...]
-            while let first = rest.first, first.count == 1, case let .text(t) = first[0], Self.keywords.contains(t) { rest = rest.dropFirst() }
+            var rest = leading
+            if functionName != nil {
+                rest = rest.first == [.text("function")] ? rest.dropFirst(2) : rest.dropFirst()
+                rest = Self.withoutKeywords(rest)
+            }
+            return rest
+        }
+
+        static func withoutKeywords(_ words: ArraySlice<Word>) -> ArraySlice<Word> {
+            var rest = words
+            while let first = rest.first, first.count == 1, case let .text(t) = first[0], keywords.contains(t) { rest = rest.dropFirst() }
             return rest
         }
 
         /// Why the reading can't follow this command, `nil` when it can.
         var unsupported: String? {
+            // An `exec` anywhere but where a command starts (a `case` arm's `pattern) exec …`) isn't read.
+            if execWords == nil, words.contains([.text("exec")]) { return "it starts a program with exec in a way that isn't read" }
             var rest = body.drop { Self.assignment($0) != nil }
             while let first = rest.first, first == [.text("command")] || first == [.text("builtin")] { rest = rest.dropFirst() }
             guard let first = rest.first, first.count == 1, case let .text(t) = first[0] else { return nil }
@@ -337,8 +351,8 @@ enum ShellText {
 
         /// The function this command starts to define (`name()`, `function name`), `nil` for any other command.
         var functionName: String? {
-            guard let first = body.first, case let .text(t)? = first.first, first.count == 1 else { return nil }
-            if t == "function", let next = body.dropFirst().first, case let .text(name)? = next.first {
+            guard let first = leading.first, case let .text(t)? = first.first, first.count == 1 else { return nil }
+            if t == "function", let next = leading.dropFirst().first, case let .text(name)? = next.first {
                 return name.hasSuffix("()") ? String(name.dropLast(2)) : name
             }
             return t.hasSuffix("()") && t.count > 2 ? String(t.dropLast(2)) : nil
@@ -438,8 +452,7 @@ enum ShellText {
             if let name = command.functionName {
                 if reservedNames.contains(name) { return "it defines a function named \(name)" }
                 pendingFunction = true
-                words = words.drop { word in word.count == 1 && word != [.text("{")] && word != [.text("(")] }
-                    .drop { $0 == [.text("function")] }
+                words = command.leading.first == [.text("function")] ? command.leading.dropFirst(2) : command.leading.dropFirst()
             }
             // Leading keywords: groups and functions open and close, `if` conditions start and end.
             leading: while let first = words.first, first.count == 1, case let .text(t) = first[0] {
