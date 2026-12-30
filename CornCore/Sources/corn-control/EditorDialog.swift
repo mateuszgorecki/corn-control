@@ -251,13 +251,15 @@ final class EditorDialog: OpenEditor {
             note("focus: \(focus.key) is put back ahead of input")
             if !restore(focus) { note("focus: \(focus.key) didn't take the focus ahead of input either") }
         }
-        onMain { if let adjustment { gtk_adjustment_set_value(adjustment, position) } }
+        cc_scroll_back(scroll, position)
     }
 
     /// The control holding the focus, by its key that survives a rebuild, and where the text cursor was in it.
     private struct Focus {
         let key: String
         let cursor: Int32
+        /// The button of a choice row that had it (`cc_focused_child`), -1 for any other control.
+        let child: Int32
     }
 
     /// Where the focus is, if in one of the form's controls.
@@ -265,7 +267,7 @@ final class EditorDialog: OpenEditor {
         guard let root = gtk_widget_get_root(widget), let focus = gtk_root_get_focus(root),
               let key = keyed.first(where: { $0.value == focus || gtk_widget_is_ancestor(focus, $0.value) != 0 })?.key
         else { return nil }
-        return Focus(key: key, cursor: cc_cursor(focus))
+        return Focus(key: key, cursor: cc_cursor(focus), child: keyed[key].map { cc_focused_child($0, focus) } ?? -1)
     }
 
     /// Puts the focus back into the control `focus` names, unless it is there already; returns whether it is there
@@ -273,7 +275,7 @@ final class EditorDialog: OpenEditor {
     @discardableResult
     private func restore(_ focus: Focus?) -> Bool {
         guard let focus, let target = keyed[focus.key] else { return true }
-        if !holds(focus) { cc_focus(target, focus.cursor) }
+        if !holds(focus) { cc_focus_child(target, focus.child, focus.cursor) }
         return holds(focus)
     }
 
@@ -457,9 +459,9 @@ final class EditorDialog: OpenEditor {
             let path = String(cString: cPath)
             g_free(cPath)
             let files = LinuxLaunchers.Files.system(path: [])
-            let (rule, problem) = DesktopApps.rule(chosen: path, isFolder: folder, isExecutable: FileManager.default.isExecutableFile(atPath: path),
-                                                   launched: { LinuxLaunchers.program(of: $0, files: files) })
-            added(rule.map { [$0] } ?? [], problem: problem)
+            let chosen = DesktopApps.rules(chosen: path, isFolder: folder, isExecutable: FileManager.default.isExecutableFile(atPath: path),
+                                           launched: { LinuxLaunchers.program(of: $0, files: files) })
+            added(chosen.rules, problem: chosen.problem)
         }
         if folder {
             gtk_file_dialog_select_folder(dialog, parent, nil, callback, data)

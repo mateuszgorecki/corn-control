@@ -105,6 +105,78 @@ static inline void cc_focus(GtkWidget *widget, int cursor) {
     }
 }
 
+/// Which of the buttons of a box of them (a choice row, which can't take the focus itself) holds `focus`: its index
+/// among the box's children, -1 when `target` is no box or `focus` is not inside it.
+static inline int cc_focused_child(GtkWidget *target, GtkWidget *focus) {
+    if (!GTK_IS_BOX(target)) return -1;
+    GtkWidget *w = focus;
+    while (w != NULL && gtk_widget_get_parent(w) != target) w = gtk_widget_get_parent(w);
+    if (w == NULL) return -1;
+    int index = 0;
+    for (GtkWidget *c = gtk_widget_get_first_child(target); c != NULL && c != w; c = gtk_widget_get_next_sibling(c)) index++;
+    return index;
+}
+
+/// Puts the focus into `target` as `cc_focus` does, or into its child at `child` when that is 0 or more (a box's
+/// button, `cc_focused_child`): grabbing a box itself does nothing.
+static inline void cc_focus_child(GtkWidget *target, int child, int cursor) {
+    if (child >= 0) {
+        GtkWidget *c = gtk_widget_get_first_child(target);
+        for (int i = 0; c != NULL && i < child; i++) c = gtk_widget_get_next_sibling(c);
+        if (c != NULL) target = c;
+    }
+    cc_focus(target, cursor);
+}
+
+typedef struct {
+    GtkWidget *scroll;
+    double position;
+    gulong handler;
+} CcScrollBack;
+
+static void cc_scroll_back_free(gpointer data, GClosure *closure) {
+    CcScrollBack *back = data;
+    g_object_unref(back->scroll);
+    g_free(back);
+}
+
+static void cc_scroll_back_run(GdkFrameClock *clock, gpointer data) {
+    CcScrollBack *back = data;
+    GtkAdjustment *adjustment = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(back->scroll));
+    double value = back->position;
+    GtkWidget *content = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(back->scroll));
+    if (GTK_IS_VIEWPORT(content)) content = gtk_viewport_get_child(GTK_VIEWPORT(content));
+    GtkRoot *root = gtk_widget_get_root(back->scroll);
+    GtkWidget *focus = root ? gtk_root_get_focus(root) : NULL;
+    graphene_rect_t bounds;
+    if (content != NULL && focus != NULL && gtk_widget_is_ancestor(focus, content)
+        && gtk_widget_compute_bounds(focus, content, &bounds)) {
+        double page = gtk_adjustment_get_page_size(adjustment);
+        double top = bounds.origin.y, bottom = bounds.origin.y + bounds.size.height;
+        if (bottom > value + page) value = bottom - page;
+        if (top < value) value = top;
+    }
+    gtk_adjustment_set_value(adjustment, value);
+    g_signal_handler_disconnect(clock, back->handler);
+}
+
+/// Scrolls `scroll` back to `position` once the content built anew has its size (after the next layout, so the
+/// position isn't cut to the old content's length), and then as little further as brings the window's focus into
+/// view when it is inside: a control that got the focus back stays visible.
+static inline void cc_scroll_back(GtkWidget *scroll, double position) {
+    GdkFrameClock *clock = gtk_widget_get_frame_clock(scroll);
+    if (clock == NULL) {
+        gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll)), position);
+        return;
+    }
+    CcScrollBack *back = g_new0(CcScrollBack, 1);
+    back->scroll = g_object_ref(scroll);
+    back->position = position;
+    back->handler = g_signal_connect_data(clock, "layout", G_CALLBACK(cc_scroll_back_run), back, cc_scroll_back_free,
+                                          G_CONNECT_AFTER);
+    gtk_widget_queue_allocate(scroll);
+}
+
 /// Whether the focus of `widget`'s window is `target` or inside it.
 static inline gboolean cc_focus_within(GtkWidget *widget, GtkWidget *target) {
     GtkRoot *root = gtk_widget_get_root(widget);
