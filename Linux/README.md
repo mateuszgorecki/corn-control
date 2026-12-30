@@ -464,18 +464,27 @@ Many apps start through a script (`/usr/bin/<app>` that ends in `exec /usr/lib/<
 launcher program. The process that runs is the program the launcher ends in, so that is what a rule must name. The
 window's chooser (the launcher's list and "Add Executable…") reads the launcher, never runs it, and:
 
-- stores the program a script `exec`s only when that is certain: a shell script (`sh`, `bash`, `dash`, `zsh`, …)
-  up to 256 KiB, followed through up to 4 scripts, whose `exec` lines name exactly one program, by a path, a
-  variable set once to a path, the script's own folder (`$(dirname "$0")`, `readlink -f`, `${BASH_SOURCE[0]}`) or a
-  name in `PATH`, with only `"$@"`, options and redirections after it. Its last `exec` must be on the main path (not
-  after `||`, not in a function) and followed only by error output and `exit`. Scripts in a folder the user can write
-  are followed too, since the rule is the user's own choice either way;
-- treats as "can't be told" any script with something the reading doesn't fully follow: a here-document or
-  here-string, backquotes, `eval`, `source` or `.`, `trap`, `alias`, a function named like a command the reading
-  relies on (`dirname`, `cd`, …), a script that sets its own `PATH`, an `exec` in a function or a `case` arm, and any
-  `exec` whose program it can't work out. Two kinds of `exec` are passed over, since they can only start a program a rule misses, never name another:
-  a program named in the script's own words that isn't installed, and one run only inside an `if` that checked it
-  with `-x` (an optional tool, as Ardia's command-line tool);
+- stores the program a script `exec`s only for a few shapes of shell script (`sh`, `bash`, `dash`, `zsh`, …, up to
+  256 KiB, followed through up to 4 scripts), and asks for every other script:
+  - the script's last `exec` names the program by a path, a variable set once to a path, the script's own folder
+    (`$(dirname "$0")`, `readlink -f`, `${BASH_SOURCE[0]}`) or a name in `PATH`, with only `"$@"`, options and
+    redirections after it;
+  - that `exec` stands alone at the top level (`exec /usr/lib/<app>/<app> "$@"`), or directly in the `then` branch
+    of a top-level `if … then … fi` without `elif` or `else`, when the script ends in `exit` with a failing status
+    (as Ardia's launcher does); never after `&&` or `||`, in a pipeline, in the background, in a `case` arm, a loop,
+    a `{ }` or `( )` group, or a function;
+  - every other `exec` names the same program, outside a function or a command substitution. Two kinds are passed over, directly in such a
+    plain `if`'s `then`, since they can only start a program a rule misses, never name another: a program named in
+    the script's own words that isn't installed, and one the `if` checked with `-x` (Ardia's command-line tool);
+  - every other command is a shell builtin, one of the script's own functions, or one of a few programs of the
+    shared program folders that only read or print (`dirname`, `readlink`, `grep`, `stat`, …), including in command
+    substitutions. A script that starts anything else, with or without `exec`, can't be told.
+
+  Anything the reading doesn't parse makes the script "can't be told": a here-document or here-string, backquotes,
+  a process substitution, `eval`, `source` or `.`, `trap`, `alias`, arithmetic that might be commands, a function
+  named like a builtin or one of those programs, a `PATH` the script sets itself when it names a program without a
+  folder, and any `exec` whose program it can't work out. Scripts in a folder the user can write are read too, since
+  the rule is the user's own choice either way;
 - never stores a program read from a script that lies in `/usr/bin`, `/usr/sbin`, `/usr/local/bin`, `/bin` or
   `/sbin` (by its real path), or is an interpreter, so a mistake in the reading can't give a rule for `sleep`,
   `zenity` or `flatpak`;
