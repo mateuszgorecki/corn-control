@@ -203,6 +203,11 @@ public final class DBusConnection: DBusLink, DBusSignalSource, @unchecked Sendab
     /// connect (the connection it gets then is closed). While any given up still hangs on an address, no other is
     /// started there; connections under way side by side (browsers read at once) are fine.
     static func connect(_ address: String, until deadline: Date, opening: @escaping Opener = libdbusOpen) throws -> OpaquePointer {
+        try connect(address, deadline: { deadline }, opening: opening)
+    }
+
+    /// `connect(_:until:opening:)` with the deadline asked once the connecting thread has started (tests hold it).
+    static func connect(_ address: String, deadline: () -> Date, opening: @escaping Opener) throws -> OpaquePointer {
         guard stuck.withLock({ $0[address, default: 0] }) == 0 else {
             throw DBusFailure.timedOut("an earlier connection to the bus at \(address) still hangs")
         }
@@ -233,7 +238,7 @@ public final class DBusConnection: DBusLink, DBusSignalSource, @unchecked Sendab
             }
             attempt.done.signal()
         }
-        let left = max(0, deadline.timeIntervalSinceNow)
+        let left = max(0, deadline().timeIntervalSinceNow)
         if attempt.done.wait(timeout: .now() + left) == .timedOut {
             let finished = attempt.lock.withLock {
                 if attempt.raw == nil, attempt.failure == nil {
