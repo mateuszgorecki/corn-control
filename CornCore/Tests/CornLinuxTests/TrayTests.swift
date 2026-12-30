@@ -194,6 +194,32 @@ final class FakeTrayBus: DBusServing, @unchecked Sendable {
         }
     }
 
+    /// A bar whose image loader fails draws the pixmaps instead of the named icon: both sizes, in the state's colour.
+    @Test(arguments: [(true, [0x2e, 0x7d, 0x32]), (false, [0x61, 0x61, 0x61])] as [(Bool, [Int])])
+    func eachIconComesWithPixmapsABarCanDrawWithoutLoadingIt(reachable: Bool, background: [Int]) {
+        let service = TrayService(state: TrayState(policy: nil, reachable: reachable, status: nil))
+        for property in ["IconPixmap", "AttentionIconPixmap"] {
+            let answer = service.handle(call(TrayService.itemPath, TrayService.properties, "Get", [.string(TrayService.itemInterface), .string(property)]))
+            guard case let .values(v) = answer.answer, case let .variant(.array(element: "(iiay)", pixmaps)) = v.first else {
+                Issue.record("no \(property)"); continue
+            }
+            var sizes: [Int32] = []
+            for case let .structure(fields) in pixmaps {
+                guard fields.count == 3, case let .int32(width) = fields[0], case let .int32(height) = fields[1],
+                      case let .array(element: "y", bytes) = fields[2] else { Issue.record("\(property): \(fields.count) fields"); continue }
+                sizes.append(width)
+                let side = Int(width)
+                #expect(width == height && bytes.count == side * side * 4)
+                // ARGB in network byte order, left of the cob halfway down: opaque, the background's colour.
+                let at = (side / 2 * side + side * 3 / 22) * 4
+                let pixel: [Int] = bytes[at..<at + 4].compactMap { if case let .byte(b) = $0 { Int(b) } else { nil } }
+                let near = zip(pixel.dropFirst(), background).allSatisfy { abs($0 - $1) <= 2 }
+                #expect(pixel.first == 255 && near, "\(property) \(width): \(pixel)")
+            }
+            #expect(sizes == [22, 44], "\(property)")
+        }
+    }
+
     @Test func aNewStateSignalsOnlyWhatChanged() {
         var service = TrayService(state: TrayState(policy: nil, reachable: true, status: nil))
         #expect(service.update(service.state).isEmpty)

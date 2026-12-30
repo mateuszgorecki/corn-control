@@ -308,9 +308,11 @@ public struct TrayService: Sendable {
                 "Status": .string(state.status),
                 "WindowId": .int32(0),
                 "IconName": .string(state.iconName),
-                "IconPixmap": .array(element: "(iiay)", []),
+                // Pixmaps too, so a bar that can't load the named icon (its image loader failing) still draws it.
+                "IconPixmap": TrayPixmaps.value(state.iconName),
                 "OverlayIconName": .string(""),
                 "AttentionIconName": .string(state.iconName),
+                "AttentionIconPixmap": TrayPixmaps.value(state.iconName),
                 "ToolTip": .structure([.string(state.iconName), .array(element: "(iiay)", []), .string("corn-control"), .string(state.tooltip)]),
                 "ItemIsMenu": .bool(false),
                 "Menu": .objectPath(Self.menuPath),
@@ -376,7 +378,8 @@ public struct TrayService: Sendable {
         <property name="Title" type="s" access="read"/><property name="Status" type="s" access="read"/>
         <property name="WindowId" type="i" access="read"/><property name="IconName" type="s" access="read"/>
         <property name="IconPixmap" type="a(iiay)" access="read"/><property name="OverlayIconName" type="s" access="read"/>
-        <property name="AttentionIconName" type="s" access="read"/><property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+        <property name="AttentionIconName" type="s" access="read"/><property name="AttentionIconPixmap" type="a(iiay)" access="read"/>
+        <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
         <property name="ItemIsMenu" type="b" access="read"/><property name="Menu" type="o" access="read"/>
         <method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
         <method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
@@ -406,4 +409,18 @@ public struct TrayService: Sendable {
         <signal name="ItemActivationRequested"><arg type="i"/><arg type="u"/></signal>
         </interface></node>
         """
+}
+
+extension TrayPixmaps {
+    /// Each icon's pixmaps as an `a(iiay)` value, decoded once.
+    static let values: [String: DBusOut] = encoded.mapValues { pixmaps in
+        .array(element: "(iiay)", pixmaps.compactMap { pixmap in
+            Data(base64Encoded: pixmap.argb, options: .ignoreUnknownCharacters).map {
+                .structure([.int32(pixmap.size), .int32(pixmap.size), .array(element: "y", $0.map(DBusOut.byte))])
+            }
+        })
+    }
+
+    /// The pixmaps of the icon named `name`; none for another name.
+    static func value(_ name: String) -> DBusOut { values[name] ?? .array(element: "(iiay)", []) }
 }
