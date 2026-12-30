@@ -88,3 +88,24 @@ static inline gboolean cc_focus_within(GtkWidget *widget, GtkWidget *target) {
 static inline GtkEventController *cc_text_drop_target(void) {
     return GTK_EVENT_CONTROLLER(gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_COPY | GDK_ACTION_MOVE));
 }
+
+/// A drawing area that assistive technology reads as an image: its accessible name and description carry what it
+/// shows.
+static inline GtkWidget *cc_chart_area(void) {
+    return g_object_new(GTK_TYPE_DRAWING_AREA, "accessible-role", GTK_ACCESSIBLE_ROLE_IMG, NULL);
+}
+
+/// A drawing area that assistive technology skips (a legend's colour swatch next to its label).
+static inline GtkWidget *cc_swatch_area(void) {
+    return g_object_new(GTK_TYPE_DRAWING_AREA, "accessible-role", GTK_ACCESSIBLE_ROLE_PRESENTATION, NULL);
+}
+
+/// A Pango layout of `text` for `widget`, at `scale` of its font (1 for the normal size).
+static inline PangoLayout *cc_layout(GtkWidget *widget, const char *text, double scale) {
+    PangoLayout *layout = gtk_widget_create_pango_layout(widget, text);
+    PangoAttrList *attrs = pango_attr_list_new();
+    pango_attr_list_insert(attrs, pango_attr_scale_new(scale));
+    pango_layout_set_attributes(layout, attrs);
+    pango_attr_list_unref(attrs);
+    return layout;
+}

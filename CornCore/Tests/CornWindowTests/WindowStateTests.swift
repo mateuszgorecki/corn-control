@@ -72,16 +72,17 @@ enum Fixture {
     @Test func refusalsAreShownWithAnUnlockOfferWhileTheBlockExists() {
         let block = Fixture.block("Focus", lock: .delay(minutes: 15))
         var state = Fixture.state([(block, .locked)])
-        state.answered(.reply(.refused("Focus is locked")), block: block.id)
-        #expect(state.notice == Notice(text: "Refused: Focus is locked", isError: true, refused: block.id))
-        #expect(state.unlockOffer == block.id)
-        state.answered(.reply(.done("Focus is on")), block: block.id)
+        state.answered(.reply(.refused("Focus is locked")), target: .block(block.id))
+        #expect(state.notice == Notice(text: "Refused: Focus is locked", isError: true, refused: .block(block.id)))
+        #expect(state.unlockOffer == .block(block.id))
+        #expect(state.filterNotice == nil)
+        state.answered(.reply(.done("Focus is on")), target: .block(block.id))
         #expect(state.notice == Notice(text: "Focus is on", isError: false))
         #expect(state.unlockOffer == nil)
         // A refused block that is gone offers nothing.
-        state.answered(.reply(.refused("locked")), block: UUID())
+        state.answered(.reply(.refused("locked")), target: .block(UUID()))
         #expect(state.unlockOffer == nil)
-        state.answered(.reply(.failed("the store can't be written")), block: block.id)
+        state.answered(.reply(.failed("the store can't be written")), target: .block(block.id))
         #expect(state.notice == Notice(text: "the store can't be written", isError: true))
     }
 

@@ -3,14 +3,14 @@ import CornCore
 import CornWindow
 import Foundation
 
-/// Asks the daemon to unlock one block and walks through what it wants: type a random text (pasting refused every
+/// Asks the daemon to unlock one block or filter and walks through what it wants: type a random text (pasting refused every
 /// way GTK offers), or wait out a delay with a countdown. Draws `UnlockSession`; the daemon decides. Signal handlers
 /// hold the dialog weakly: GTK may emit a signal after `closed`, when the window has let it go.
 final class UnlockDialog {
     let widget: Widget
     private unowned let window: MainWindow
     private var session: UnlockSession
-    private let id: UUID
+    private let target: LockTarget
 
     private let lockLine: Widget
     private let starting: Widget
@@ -23,11 +23,11 @@ final class UnlockDialog {
     private let answer: Widget
     private var quiet = false
 
-    init(block id: UUID, window: MainWindow) {
-        self.id = id
+    init(target: LockTarget, window: MainWindow) {
+        self.target = target
         self.window = window
-        session = UnlockSession(block: id)
-        let name = window.state.block(id)?.name ?? "block"
+        session = UnlockSession(target: target)
+        let name = window.state.subject(target)?.name ?? "block"
 
         widget = w(adw_dialog_new()!)
         adw_dialog_set_title(c(widget), "Unlock \(name)")
@@ -142,16 +142,16 @@ final class UnlockDialog {
         render()
         window.send(request) { [weak self] outcome in
             guard let self else { return }
-            session.submitAnswered(outcome, lock: window.state.block(id)?.lock)
+            session.submitAnswered(outcome, lock: window.state.subject(target)?.lock)
             render()
         }
     }
 
     func render() {
-        let state = window.state
-        let lock = state.block(id)?.lock
-        setText(lockLine, UnlockSession.lockLine(state.block(id)) ?? "")
-        show(lockLine, state.block(id) != nil)
+        let subject = window.state.subject(target)
+        let lock = subject?.lock
+        setText(lockLine, UnlockSession.lockLine(subject) ?? "")
+        show(lockLine, subject != nil)
         show(starting, session.startingLine != nil)
 
         show(challengeBox, session.challenge != nil)
@@ -167,7 +167,7 @@ final class UnlockDialog {
         show(typedCount, count != nil)
         sensitive(submit, session.canSubmit)
 
-        let line = session.stateLine(name: state.block(id)?.name ?? "the block", status: state.status(of: id)?.lock, now: window.now)
+        let line = session.stateLine(name: subject?.name ?? "it", status: subject?.status, now: window.now)
         setText(stateLine, line ?? "")
         show(stateLine, line != nil)
 

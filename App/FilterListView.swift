@@ -93,7 +93,7 @@ struct FilterRow: View {
                 Text(summary).font(.caption).foregroundStyle(.secondary)
                     .accessibilityIdentifier("filter.summary.\(filter.name)")
                 if filter.alwaysLocked {
-                    Text("Always locked: it keeps the resolver's encrypted upstream and SafeSearch in place, so it can't be switched off, loosened or unlocked.")
+                    Text(FilterText.alwaysLocked)
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("filter.why.\(filter.name)")
@@ -132,20 +132,8 @@ struct FilterRow: View {
         .padding(.vertical, 4)
     }
 
-    private var summary: String {
-        var parts = ["\(filter.sources.count) list\(filter.sources.count == 1 ? "" : "s")"]
-        if !filter.allowlist.isEmpty { parts.append("\(filter.allowlist.count) allowed") }
-        if !filter.extraDomains.isEmpty {
-            parts.append("\(filter.extraDomains.count) extra domain\(filter.extraDomains.count == 1 ? "" : "s")")
-        }
-        if let r = filter.resolver { parts.append("upstream \(r.upstream), SafeSearch \(r.safeSearch ? "on" : "off")") }
-        if !filter.alwaysLocked { parts.append("lock: \(Describe.lock(filter.lock))") }
-        return parts.joined(separator: " · ")
-    }
+    private var summary: String { FilterText.summary(filter) }
 
     /// A list's host and file name, e.g. `lists.example/ads.txt`.
-    static func label(_ source: ListSource) -> String {
-        guard let u = URL(string: source.url), let host = u.host else { return source.url }
-        return u.lastPathComponent.isEmpty || u.lastPathComponent == "/" ? host : "\(host)/\(u.lastPathComponent)"
-    }
+    static func label(_ source: ListSource) -> String { FilterText.label(source) }
 }

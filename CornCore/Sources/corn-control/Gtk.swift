@@ -97,6 +97,28 @@ func onDrop(_ target: some GPointer, _ f: @escaping () -> Bool) -> UInt {
     return connect(target, "drop", f, unsafeBitCast(cb, to: GCallback.self))
 }
 
+/// A widget's `query-tooltip`: where the pointer is (or whether the keyboard asks), and the tooltip to fill; return
+/// whether to show it.
+@discardableResult
+func onQueryTooltip(_ widget: some GPointer, _ f: @escaping (Int32, Int32, Bool, OpaquePointer) -> Bool) -> UInt {
+    let cb: @convention(c) (Ptr?, Int32, Int32, gboolean, OpaquePointer?, Ptr?) -> gboolean = { _, x, y, keyboard, tooltip, data in
+        guard let tooltip else { return 0 }
+        return (box(data) as (Int32, Int32, Bool, OpaquePointer) -> Bool)(x, y, keyboard != 0, tooltip) ? 1 : 0
+    }
+    return connect(widget, "query-tooltip", f, unsafeBitCast(cb, to: GCallback.self))
+}
+
+/// A drawing area's draw function: the cairo context, the width and the height.
+func drawWith(_ area: Widget, _ f: @escaping (OpaquePointer, Int32, Int32) -> Void) {
+    let data = Unmanaged.passRetained(Box(f) as AnyObject).toOpaque()
+    let cb: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePointer?, Int32, Int32, Ptr?) -> Void = { _, cr, width, height, data in
+        guard let cr else { return }
+        (box(data) as (OpaquePointer, Int32, Int32) -> Void)(cr, width, height)
+    }
+    let destroy: @convention(c) (Ptr?) -> Void = { data in Unmanaged<AnyObject>.fromOpaque(data!).release() }
+    gtk_drawing_area_set_draw_func(c(area), cb, data, destroy)
+}
+
 /// Stops the emission of `signal` on `object` from inside its handler (the default handler doesn't run).
 func stopEmission(_ object: some GPointer, _ signal: String) { g_signal_stop_emission_by_name(c(object), signal) }
 

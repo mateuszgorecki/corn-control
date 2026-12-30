@@ -8,7 +8,7 @@ import Testing
     let text = Lock.randomText(length: 8, kind: .characters, hidden: false, clearOnError: true)
 
     @Test func randomTextIsTypedAndAWrongEntryClearsTheField() {
-        var s = UnlockSession(block: id)
+        var s = UnlockSession(target: .block(id))
         #expect(s.startRequest == .unlock(block: id.uuidString, text: nil))
         #expect(s.startingLine != nil)
         s.startAnswered(.reply(.challenge(block: id.uuidString, text: "zażółć12")))
@@ -25,7 +25,7 @@ import Testing
     }
 
     @Test func aWrongEntryKeepsTheFieldWhenTheLockSaysSo() {
-        var s = UnlockSession(block: id)
+        var s = UnlockSession(target: .block(id))
         s.startAnswered(.reply(.challenge(block: id.uuidString, text: "abcd")))
         s.input = "abce"
         let keep = Lock.randomText(length: 4, kind: .characters, hidden: true, clearOnError: false)
@@ -37,13 +37,13 @@ import Testing
     }
 
     @Test func aPasteIsRefusedWithAWord() {
-        var s = UnlockSession(block: id)
+        var s = UnlockSession(target: .block(id))
         s.pasteRefused()
         #expect(s.answer == Notice(text: "Pasting is disabled; type the text.", isError: true))
     }
 
     @Test func aDelayCountsDownAndAnUnlockSaysSo() {
-        var s = UnlockSession(block: id)
+        var s = UnlockSession(target: .block(id))
         #expect(s.stateLine(name: "Focus", status: .waiting(until: Fixture.t0), now: Fixture.t0) == nil)
         s.startAnswered(.reply(.done("Focus unlocks at 08:15")))
         #expect(s.answer == Notice(text: "Focus unlocks at 08:15", isError: false))
@@ -56,13 +56,24 @@ import Testing
     }
 
     @Test func aLockWindowRefusalIsShown() {
-        var s = UnlockSession(block: id)
+        var s = UnlockSession(target: .block(id))
         s.startAnswered(.reply(.refused("unlocking is impossible during the lock window")))
         #expect(s.answer?.isError == true && s.challenge == nil)
-        s = UnlockSession(block: id)
+        s = UnlockSession(target: .block(id))
         s.startAnswered(.unreachable("gone"))
         #expect(s.answer == Notice(text: "gone", isError: true))
         let block = Block(name: "W", lock: .delay(minutes: 90), lockWindow: LockWindow(kind: .lockedDuring, startMinute: 22 * 60, endMinute: 6 * 60))
-        #expect(UnlockSession.lockLine(block)?.hasPrefix("Lock: delay 90 min · lock window: ") == true)
+        let subject = LockSubject(name: block.name, lock: block.lock, lockWindow: block.lockWindow, status: nil)
+        #expect(UnlockSession.lockLine(subject)?.hasPrefix("Lock: delay 90 min · lock window: ") == true)
+    }
+
+    @Test func aFilterIsUnlockedWithItsOwnRequests() {
+        var s = UnlockSession(target: .filter(id))
+        #expect(s.startRequest == .unlockFilter(filter: id.uuidString, text: nil))
+        s.startAnswered(.reply(.challenge(block: id.uuidString, text: "abcd")))
+        s.input = "abcd"
+        #expect(s.submitRequest == .unlockFilter(filter: id.uuidString, text: "abcd"))
+        #expect(LockTarget.filter(id).lockAgainRequest == .lockFilter(filter: id.uuidString))
+        #expect(LockTarget.block(id).lockAgainRequest == .lock(block: id.uuidString))
     }
 }

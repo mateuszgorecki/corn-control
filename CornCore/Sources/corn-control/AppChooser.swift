@@ -3,15 +3,17 @@ import CornCore
 import CornWindow
 import Foundation
 
-/// Lists the installed applications (their `.desktop` entries, with icon and name) and hands back the one chosen.
+/// Lists the installed applications (their `.desktop` entries, with icon and name) and hands back the one chosen;
+/// `apps` narrows the list (the not-a-browser list offers only apps it doesn't hold yet).
 enum AppChooser {
-    static func present(over parent: Widget, chosen: @escaping (DesktopApp) -> Void) {
-        let apps = DesktopApps.installed()
+    static func present(over parent: Widget, title: String = "Add App", apps offered: [DesktopApp]? = nil,
+                        chosen: @escaping (DesktopApp) -> Void) {
+        let apps = offered ?? DesktopApps.installed()
         let dialog = w(adw_dialog_new()!)
-        adw_dialog_set_title(c(dialog), "Add App")
+        adw_dialog_set_title(c(dialog), title)
         adw_dialog_set_content_width(c(dialog), 480)
         adw_dialog_set_content_height(c(dialog), 560)
-        cc_accessible_label(dialog, "Add App")
+        cc_accessible_label(dialog, title)
 
         let search = gtk_search_entry_new()!
         cc_accessible_label(search, "Search apps")
