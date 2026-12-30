@@ -82,16 +82,16 @@ public final class TrayEndpoint {
         }
     }
 
-    /// The unique names of the watcher and the hosts on the bus now.
-    private func lookupCallers() -> Set<String> {
+    /// The owners of the watcher's and the hosts' names on the bus now.
+    private func lookupCallers() -> [String: String] {
         guard let names = try? bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", [],
                                         timeout: Self.timeout).first?.items?.compactMap(\.string)
-        else { return [] }
-        var owners = Set<String>()
+        else { return [:] }
+        var owners: [String: String] = [:]
         for name in TrayCallers.names(names) {
             if let owner = try? bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner",
                                          [.string(name)], timeout: Self.timeout).first?.string {
-                owners.insert(owner)
+                owners[name] = owner
             }
         }
         return owners

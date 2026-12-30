@@ -138,25 +138,30 @@ public struct WatcherTracker: Hashable, Sendable {
 /// `org.kde.StatusNotifierHost-…` name. Any other caller is refused, whatever it asks.
 public struct TrayCallers: Hashable, Sendable {
     public static let hostPrefix = "org.kde.StatusNotifierHost"
-    /// The match rule for the bus's signals of new owners of `org.kde.…` names: a host that comes or goes makes the
-    /// next call look the owners up again, so a new bar is never refused.
+    /// The match rule for the bus's signals of new owners of `org.kde.…` names: a host that comes or goes is followed
+    /// from the signal itself, so a new bar is answered at once and no lookup is needed.
     public static let match = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.kde'"
 
-    /// The unique names allowed, as last looked up.
-    public private(set) var allowed: Set<String> = []
-    /// When they were looked up; an unknown caller makes a new lookup at most once a second.
+    /// The owners of the watcher's and the hosts' names (well-known name → unique name): from the last lookup, then
+    /// kept up to date by the bus's signals.
+    public private(set) var owners: [String: String] = [:]
+    /// When they were last looked up; an unknown caller makes a new lookup at most once a second, whatever names came
+    /// and went meanwhile.
     public private(set) var lookedUp: TimeInterval?
 
     public init() {}
 
-    /// Whether `sender` may call; `lookup` gives the unique names of the watcher and the hosts now, and runs only
+    /// The unique names allowed now.
+    public var allowed: Set<String> { Set(owners.values) }
+
+    /// Whether `sender` may call; `lookup` gives the owners of the watcher's and the hosts' names now, and runs only
     /// for a caller not allowed yet, at most once a second.
-    public mutating func allows(_ sender: String, at now: TimeInterval, lookup: () -> Set<String>) -> Bool {
-        if allowed.contains(sender) { return true }
+    public mutating func allows(_ sender: String, at now: TimeInterval, lookup: () -> [String: String]) -> Bool {
+        if owners.values.contains(sender) { return true }
         if let lookedUp, now - lookedUp < 1, now >= lookedUp { return false }
         lookedUp = now
-        allowed = lookup()
-        return allowed.contains(sender)
+        owners = lookup()
+        return owners.values.contains(sender)
     }
 
     /// The names whose owners may call, from all names on the bus.
@@ -164,19 +169,14 @@ public struct TrayCallers: Hashable, Sendable {
         all.filter { $0 == WatcherTracker.name || $0.hasPrefix(hostPrefix + "-") || $0 == hostPrefix }
     }
 
-    /// Forgets the owners (one left the bus); the next call looks them up again.
-    public mutating func forget() {
-        allowed = []
-        lookedUp = nil
-    }
-
-    /// A signal on the connection: the bus telling of a new owner of the watcher's or a host's name makes the owners
-    /// be looked up again. Returns whether it did.
+    /// A signal on the connection: the bus telling of a new owner of the watcher's or a host's name (or of none) is
+    /// taken as it says. Returns whether it was one. A program that keeps taking and dropping a host name so costs
+    /// no lookup.
     public mutating func signal(_ s: DBusSignal) -> Bool {
         guard s.sender == "org.freedesktop.DBus", s.interface == "org.freedesktop.DBus", s.member == "NameOwnerChanged",
-              let name = s.arguments.first?.string, !Self.names([name]).isEmpty
+              s.arguments.count == 3, let name = s.arguments[0].string, !Self.names([name]).isEmpty, let new = s.arguments[2].string
         else { return false }
-        forget()
+        owners[name] = new.isEmpty ? nil : new
         return true
     }
 }
@@ -342,10 +342,13 @@ public struct TrayService: Sendable {
         }
     }
 
+    /// Item `id` with its children down to `depth` levels; any negative depth (the caller's, e.g. `Int32.min`) is "no
+    /// limit". Only the root has children, so this goes one level down at most.
     func layout(_ id: Int32, depth: Int32) -> DBusOut? {
         guard let props = itemProperties(id) else { return nil }
+        let below: Int32 = depth < 0 ? -1 : depth > 0 ? depth - 1 : 0
         let children: [DBusOut] = id == 0 && depth != 0
-            ? entries.compactMap { e in layout(e.id, depth: depth - 1).map { DBusOut.variant($0) } }
+            ? entries.compactMap { e in layout(e.id, depth: below).map { DBusOut.variant($0) } }
             : []
         return .structure([.int32(id), .properties(props), .array(element: "v", children)])
     }

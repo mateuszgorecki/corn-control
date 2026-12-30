@@ -136,6 +136,26 @@ final class FakeTrayBus: DBusServing, @unchecked Sendable {
         #expect(Set(items.map(\.0)).count == items.count)
     }
 
+    /// A bar's `GetLayout` depth is any `Int32`: none may end the agent (in a child process, so a trap fails the test
+    /// instead of ending the run). Negative is "no limit", 0 the item alone.
+    @Test func anyMenuDepthIsAnsweredWithoutEndingTheAgent() async {
+        await #expect(processExitsWith: .success) {
+            let service = TrayService(state: TrayState(reachable: true, active: [.init(name: "Social", state: "blocking")]))
+            for depth: Int32 in [.min, -2, -1, 0, 1, 2, .max] {
+                let outcome = service.handle(DBusCall(sender: ":1.9", path: TrayService.menuPath, interface: TrayService.menuInterface,
+                                                      member: "GetLayout", arguments: [.int32(0), .int32(depth), .array([])]))
+                guard case let .values(values) = outcome.answer, values.count == 2, case let .structure(root) = values[1],
+                      case let .array(_, children) = root[2]
+                else { exit(2) }
+                if children.count != (depth == 0 ? 0 : service.state.menu.count) { exit(3) }
+                // A child item asked for directly never has children of its own.
+                let open = service.handle(DBusCall(sender: ":1.9", path: TrayService.menuPath, interface: TrayService.menuInterface,
+                                                   member: "GetLayout", arguments: [.int32(TrayService.openID), .int32(depth), .array([])]))
+                guard case let .values(v) = open.answer, case let .structure(item) = v[1], item[2] == .array(element: "v", []) else { exit(4) }
+            }
+        }
+    }
+
     @Test func onlyTheOpenItemOrAClickOnTheIconOpensTheWindow() {
         let service = TrayService(state: TrayState(policy: policy(), reachable: true, status: nil))
         let menu = TrayService.menuPath, iface = TrayService.menuInterface
@@ -219,7 +239,10 @@ final class FakeTrayBus: DBusServing, @unchecked Sendable {
     @Test func strangersAreRefusedAndLookedUpAtMostOnceASecond() {
         var callers = TrayCallers()
         var lookups = 0
-        let lookup = { () -> Set<String> in lookups += 1; return [":1.40", ":1.41"] }
+        let lookup = { () -> [String: String] in
+            lookups += 1
+            return [WatcherTracker.name: ":1.40", "org.kde.StatusNotifierHost-40": ":1.40", "org.kde.StatusNotifierHost-41": ":1.41"]
+        }
         let r8 = callers.allows(":1.40", at: 100, lookup: lookup)
         #expect(r8)
         let r9 = callers.allows(":1.41", at: 100.1, lookup: lookup)
@@ -232,32 +255,63 @@ final class FakeTrayBus: DBusServing, @unchecked Sendable {
         let r12 = callers.allows(":1.66", at: 101.3, lookup: lookup)
         #expect(!r12)
         #expect(lookups == 2)
+        #expect(callers.allowed == [":1.40", ":1.41"])
         #expect(TrayCallers.names(["org.kde.StatusNotifierWatcher", "org.kde.StatusNotifierHost-1234", "org.kde.StatusNotifierItem-9-1",
                                    "org.example.StatusNotifierHostile", ":1.3"])
             == ["org.kde.StatusNotifierWatcher", "org.kde.StatusNotifierHost-1234"])
     }
 
-    @Test func aHostThatComesIsLookedUpAtItsFirstCall() {
+    @Test func aHostThatComesIsAnsweredAtItsFirstCallFromTheBussSignal() {
         var callers = TrayCallers()
         var lookups = 0
-        var owners: Set<String> = [":1.40"]
-        let lookup = { () -> Set<String> in lookups += 1; return owners }
+        let lookup = { () -> [String: String] in lookups += 1; return [WatcherTracker.name: ":1.40"] }
         let stranger = callers.allows(":1.66", at: 100, lookup: lookup)
         #expect(!stranger)
-        // A bar's host takes its name right after: the bus's signal makes its first call look again.
-        owners.insert(":1.70")
-        func change(_ name: String, sender: String = "org.freedesktop.DBus") -> DBusSignal {
+        // A bar's host takes its name right after: the bus's signal names its owner, so its first call is answered
+        // within the second the stranger's lookup started, without another lookup.
+        func change(_ name: String, from old: String = "", to new: String, sender: String = "org.freedesktop.DBus") -> DBusSignal {
             DBusSignal(sender: sender, path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus", member: "NameOwnerChanged",
-                       arguments: [.string(name), .string(""), .string(":1.70")])
+                       arguments: [.string(name), .string(old), .string(new)])
         }
-        let other = callers.signal(change("org.kde.StatusNotifierItem-5-1"))
-        let spoofed = callers.signal(change("org.kde.StatusNotifierHost-70", sender: ":1.66"))
+        let other = callers.signal(change("org.kde.StatusNotifierItem-5-1", to: ":1.70"))
+        let spoofed = callers.signal(change("org.kde.StatusNotifierHost-70", to: ":1.70", sender: ":1.66"))
         #expect(!other && !spoofed)
-        let host = callers.signal(change("org.kde.StatusNotifierHost-70"))
+        let early = callers.allows(":1.70", at: 100.05, lookup: lookup)
+        #expect(!early)
+        let host = callers.signal(change("org.kde.StatusNotifierHost-70", to: ":1.70"))
         #expect(host)
         let first = callers.allows(":1.70", at: 100.1, lookup: lookup)
         #expect(first)
-        #expect(lookups == 2)
+        #expect(lookups == 1)
+        // It goes: its calls are refused again; the watcher's owner still calls.
+        _ = callers.signal(change("org.kde.StatusNotifierHost-70", from: ":1.70", to: ""))
+        let gone = callers.allows(":1.70", at: 100.2, lookup: lookup)
+        let watcher = callers.allows(":1.40", at: 100.3, lookup: lookup)
+        #expect(!gone && watcher)
+        #expect(lookups == 1)
+    }
+
+    @Test func aProgramTakingAndDroppingAHostNameCausesNoExtraLookups() {
+        let bus = FakeTrayBus()
+        bus.names = [WatcherTracker.name: ":1.40"]
+        var opened = 0
+        let endpoint = TrayEndpoint(bus: bus, serviceName: "item", state: TrayState(reachable: true), open: { _ in opened += 1 }, log: { _ in })
+        endpoint.start()
+        let activate = call(TrayService.itemPath, TrayService.itemInterface, "Activate", [.int32(0), .int32(0)], from: ":1.66")
+        for i in 0 ..< 50 {
+            let now = 100 + Double(i) * 0.01
+            endpoint.handle([bus.ownerChanged("org.kde.StatusNotifierHost-66", from: "", to: ":1.66"),
+                             bus.ownerChanged("org.kde.StatusNotifierHost-66", from: ":1.66", to: ""), .call(activate)], now: now)
+        }
+        #expect(bus.lookups <= 1)
+        #expect(opened == 0)
+        #expect(bus.answers.allSatisfy { if case .error(DBusAnswer.accessDenied, _) = $0.answer { true } else { false } })
+        // A bar that restarts meanwhile gets its answers at once.
+        var fromBar = activate
+        fromBar.sender = ":1.80"
+        endpoint.handle([bus.ownerChanged("org.kde.StatusNotifierHost-80", from: "", to: ":1.80"), .call(fromBar)], now: 100.6)
+        #expect(opened == 1)
+        #expect(bus.lookups <= 1)
     }
 
     @Test func theItemRegistersWhenTheBarComesLateAndAgainAfterItRestarts() {
