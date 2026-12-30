@@ -82,6 +82,7 @@ import Testing
             "/usr/share/applications/ardia.desktop": "[Desktop Entry]\nType=Application\nName=Ardia\nExec=/usr/bin/ardia %U\n",
             "/usr/share/applications/chromium.desktop": "[Desktop Entry]\nType=Application\nName=Chromium\nExec=chromium %U\n",
             "/usr/share/applications/odd.desktop": "[Desktop Entry]\nType=Application\nName=Odd\nExec=odd\n",
+            "/usr/share/applications/py.desktop": "[Desktop Entry]\nType=Application\nName=Py Tool\nExec=python3 /usr/lib/x/app.py\n",
         ]
         let launched: (String) -> LinuxLaunchers.Program = { path in
             switch path {
@@ -92,9 +93,10 @@ import Testing
         }
         let apps = DesktopApps.load(folders: ["/usr/share/applications"], locale: nil, path: ["/usr/bin"],
                                     list: { folder in entries.keys.filter { ($0 as NSString).deletingLastPathComponent == folder }.map { ($0 as NSString).lastPathComponent } },
-                                    read: { entries[$0] }, isExecutable: { ["/usr/bin/ardia", "/usr/bin/chromium", "/usr/bin/odd"].contains($0) },
-                                    resolve: { $0 }, launched: launched)
-        #expect(apps.map(\.name) == ["Ardia", "Chromium", "Odd"])
+                                    read: { entries[$0] }, isExecutable: { ["/usr/bin/ardia", "/usr/bin/chromium", "/usr/bin/odd", "/usr/bin/python3"].contains($0) },
+                                    resolve: { $0 == "/usr/bin/python3" ? "/usr/bin/python3.13" : $0 },
+                                    launched: { $0 == "/usr/bin/python3" ? .itself : launched($0) })
+        #expect(apps.map(\.name) == ["Ardia", "Chromium", "Odd", "Py Tool"])
         #expect(apps[0].rules == [.binary(path: "/usr/lib/ardia/ardia")])
         #expect(apps[0].caption == "/usr/lib/ardia/ardia (started by /usr/bin/ardia)" && apps[0].problem == nil)
         // A small program that names another of its name might be the app itself: both are named.
@@ -103,6 +105,11 @@ import Testing
         #expect(apps[2].rules.isEmpty && apps[2].executable == "/usr/bin/odd")
         #expect(apps[2].problem?.contains("would close nothing") == true)
         #expect(apps[2].caption.contains("a rule would close nothing"))
+        // An entry that runs a script on an interpreter is warned about up front, with the same words and offer.
+        #expect(apps[3].rules.isEmpty && apps[3].executable == "/usr/bin/python3.13")
+        #expect(apps[3].problem == "Py Tool starts through a script, so a rule for it would close nothing: "
+            + "\(LinuxLaunchers.onAnInterpreter). Start it and use Add Running App, or add its executable.")
+        #expect(apps[3].caption.contains("a rule would close nothing"))
     }
 
     @Test func runningAppsAreOfferedWithoutInterpretersAndHelpers() {

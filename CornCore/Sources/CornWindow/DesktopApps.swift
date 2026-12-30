@@ -132,6 +132,12 @@ public enum DesktopApps {
         // A program that resolves to a launcher (a symlink to flatpak, say) isn't offered either.
         guard !launchers.contains((real as NSString).lastPathComponent) else { return nil }
         var app = DesktopApp(id: id, name: name, icon: keys["Icon"].flatMap { $0.isEmpty ? nil : $0 }, executable: real)
+        // An entry that runs a script on an interpreter (`Exec=python3 /usr/lib/x/app.py`) is one whose program
+        // can't be told, as a script's: a rule for the interpreter would close nothing (the daemon drops it).
+        if LinuxLaunchers.isInterpreter(real) {
+            app.closesNothing = LinuxLaunchers.onAnInterpreter
+            return app
+        }
         switch launched(found) {
         case .itself: break
         case let .program(program):

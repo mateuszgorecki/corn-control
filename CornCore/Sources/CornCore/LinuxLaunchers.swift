@@ -73,6 +73,9 @@ public enum LinuxLaunchers {
         "wish", "electron", "gjs", "cjs", "mono", "dotnet", "wine", "wine64", "qemu-system-x86_64",
     ]
 
+    /// Why a program that runs on an interpreter can't be told.
+    public static let onAnInterpreter = "its program runs on an interpreter, which a rule can't name without closing every program on it"
+
     /// Whether the program at `path` is an interpreter or shell (`interpreters`), by its file name.
     public static func isInterpreter(_ path: String) -> Bool {
         let name = (path as NSString).lastPathComponent.lowercased()
@@ -224,9 +227,7 @@ public enum LinuxLaunchers {
             case let .unknown(why): outcomes.insert(.unknown(why))
             }
         }
-        if outcomes.contains(.interpreter) {
-            return .unknown("its program runs on an interpreter, which a rule can't name without closing every program on it")
-        }
+        if outcomes.contains(.interpreter) { return .unknown(onAnInterpreter) }
         let programs = outcomes.compactMap { if case let .program(p) = $0 { p } else { nil } }
         if programs.count > 1 { return .unknown("it can start more than one program") }
         if let only = programs.first { return .program(only) }
