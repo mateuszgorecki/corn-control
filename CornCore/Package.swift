@@ -1,4 +1,5 @@
 // swift-tools-version: 6.0
+import Foundation
 import PackageDescription
 
 let package = Package(
@@ -48,4 +49,24 @@ package.targets += [
     .executableTarget(name: "corn-control-agent", dependencies: ["CornCore", "CornSocket", "CornAgent"]),
     .testTarget(name: "CornLinuxTests", dependencies: ["CornCore", "CornSocket", "corn-controld", "CornAgent"]),
 ]
+// The window's logic (what its rows, editor and unlock dialog show and send) is plain Swift without GTK, so it builds
+// and is tested everywhere on Linux.
+package.targets += [
+    .target(name: "CornWindow", dependencies: ["CornCore", "CornSocket"]),
+    .testTarget(name: "CornWindowTests", dependencies: ["CornCore", "CornWindow"]),
+]
+// The window `corn-control` draws with GTK 4 and libadwaita (`libgtk-4-dev` and `libadwaita-1-dev`, Arch's `gtk4`
+// and `libadwaita`). It is part of the package only where they are installed, so a build without them still works:
+// `CORN_GTK=1` adds it, `CORN_GTK=0` leaves it out, else libadwaita's header decides.
+let gtkSetting = ProcessInfo.processInfo.environment["CORN_GTK"]
+if gtkSetting == "1" || (gtkSetting != "0" && FileManager.default.fileExists(atPath: "/usr/include/libadwaita-1/adwaita.h")) {
+    package.products.append(.executable(name: "corn-control", targets: ["corn-control"]))
+    package.targets += [
+        .systemLibrary(name: "CGtk", pkgConfig: "libadwaita-1", providers: [.apt(["libadwaita-1-dev"])]),
+        // The GTK layer only draws what `CornWindow` decides and forwards input; GTK's C callbacks run on its main
+        // thread, outside Swift's actors, so this target keeps the Swift 5 language mode.
+        .executableTarget(name: "corn-control", dependencies: ["CornCore", "CornSocket", "CornWindow", "CGtk"],
+                          swiftSettings: [.swiftLanguageMode(.v5)]),
+    ]
+}
 #endif
