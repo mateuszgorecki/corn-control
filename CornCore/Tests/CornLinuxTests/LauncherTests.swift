@@ -1,4 +1,5 @@
 import CornCore
+import CornWindow
 import Foundation
 import Testing
 
@@ -193,6 +194,95 @@ exit 1
         #expect(LinuxLaunchers.shell(of: "#! /bin/sh\n") == "sh")
         #expect(LinuxLaunchers.shell(of: "#!/usr/bin/python3\n") == "python3")
         #expect(LinuxLaunchers.shell(of: "echo\n") == nil)
+    }
+
+    /// What the chooser stores for `path`, through the real reading: chosen as a file, and as an entry's `Exec`.
+    func stored(_ path: String, _ fs: FakeFiles) -> (chosen: [AppRule], entry: [AppRule], problem: String?) {
+        let files = fs.files()
+        let launched: (String) -> LinuxLaunchers.Program = { LinuxLaunchers.program(of: $0, files: files) }
+        let chosen = DesktopApps.rules(chosen: path, isFolder: false, isExecutable: true, launched: launched)
+        let entry = DesktopApps.app(id: "x.desktop", text: "[Desktop Entry]\nType=Application\nName=X\nExec=\(path) %U\n",
+                                    locale: nil, path: files.path, isExecutable: files.isExecutable, resolve: files.resolve,
+                                    launched: launched)
+        return (chosen.rules, entry?.rules ?? [.binary(path: "not offered")], chosen.problem)
+    }
+
+    @Test func aScriptWhoseProgramIsNotCertainGivesNoRule() {
+        var fs = fs
+        for p in ["/usr/bin/sleep", "/usr/bin/zenity", "/usr/bin/flatpak", "/opt/app/app", "/opt/other/other", "/opt/runtime/runtime",
+                  "/opt/app/dialog", "/home/u/apps/game"] {
+            fs.program(p)
+        }
+        let scripts: [String: String] = [
+            // A here-document's text is data, not commands.
+            "heredoc": "#!/bin/sh\n: <<'DOC'\nexec /usr/bin/sleep \"$@\"\nDOC\nexec \"$HOME/apps/game\" \"$@\"\n",
+            "heredoc-own": "#!/bin/sh\ncat <<EOF >&2\nexec /opt/other/other\nEOF\nexec \"$HOME/apps/game\" \"$@\"\n",
+            "herestring": "#!/bin/bash\nread -r X <<< /opt/other/other\nexec /opt/app/app \"$@\"\n",
+            // An `exec` whose program can't be worked out is never passed over for another one.
+            "unresolved": "#!/bin/sh\nif [ -n \"$GAME_HOME\" ]; then exec \"$GAME_HOME/game\" \"$@\"; fi\nexec /opt/app/app \"$@\"\n",
+            "arguments": "#!/bin/sh\n[ $# -gt 0 ] && exec \"$@\"\nexec /opt/app/app\n",
+            "substitution": "#!/bin/sh\nexec \"$(cat /etc/app-path)\" \"$@\"\n",
+            "backquotes": "#!/bin/sh\nAPP=`cat /etc/app-path`\nexec /opt/app/app \"$@\"\n",
+            // A program that runs a file it is given, or runs everything else: `flatpak run` closes every flatpak app.
+            "flatpak": "#!/bin/sh\nexec /usr/bin/flatpak run org.x \"$@\"\n",
+            "runtime": "#!/bin/sh\nexec /opt/runtime/runtime /opt/game/game.pck \"$@\"\n",
+            // A program the whole system shares is never stored from a script, whatever the reading says.
+            "shared": "#!/bin/sh\nexec /usr/bin/sleep \"$@\"\n",
+            // An `exec` only where something failed, while the app itself runs without `exec`.
+            "zenity": "#!/bin/sh\n[ -x /opt/app/app ] || exec /usr/bin/zenity --error --text=\"The app is missing\"\n/opt/app/app \"$@\"\n",
+            "dialog": "#!/bin/sh\n[ -x /opt/app/app ] || exec /opt/app/dialog --error\n",
+            "dialog-group": "#!/bin/sh\n[ -x /opt/app/app ] || {\n  exec /opt/app/dialog --error\n}\n",
+            "dialog-if": "#!/bin/sh\nif [ ! -x /opt/app/app ]; then\n  exec /opt/app/dialog --error\nfi\n/opt/app/app \"$@\"\n",
+            // Text run as commands, another script read, a trap, an alias, an `exec` in a function, a function
+            // that takes the place of a command the reading relies on.
+            "eval": "#!/bin/sh\nAPP=/opt/app/app\neval \"APP=/opt/other/other\"\nexec \"$APP\" \"$@\"\n",
+            "source": "#!/bin/sh\nAPP=/opt/app/app\n. /etc/app.conf\nexec \"$APP\" \"$@\"\n",
+            "trap": "#!/bin/bash\ntrap 'exec /opt/other/other' EXIT\nexec /opt/app/app \"$@\"\n",
+            "alias": "#!/bin/sh\nalias exec='exec /opt/other/other'\nexec /opt/app/app \"$@\"\n",
+            "function": "#!/bin/sh\nrun() {\n  exec /opt/app/app \"$@\"\n}\nrun \"$@\"\n",
+            "dirname": "#!/bin/bash\ndirname() { echo /opt/other; }\nhere=$(dirname \"$0\")\nexec \"$here/other\" \"$@\"\n",
+            "path": "#!/bin/sh\nPATH=/opt/other:$PATH\nexec other \"$@\"\n",
+            // Something else runs after the last `exec`.
+            "after": "#!/bin/sh\nif [ -n \"$X\" ]; then exec /opt/app/app \"$@\"; fi\n/opt/other/other \"$@\"\n",
+        ]
+        for (name, text) in scripts { fs.script("/usr/bin/s-" + name, text) }
+        for name in scripts.keys.sorted() {
+            let path = "/usr/bin/s-" + name
+            guard case .unknown = program(path, fs) else { Issue.record("\(name) was told: \(program(path, fs))"); continue }
+            let rules = stored(path, fs)
+            #expect(rules.chosen.isEmpty && rules.entry.isEmpty, "\(name) gave rules: \(rules)")
+            #expect(rules.problem?.contains("would close nothing") == true, "\(name)")
+        }
+    }
+
+    @Test func aScriptThatChecksForAnOptionalProgramIsToldByItsOwn() {
+        var fs = fs
+        fs.program("/opt/app/app")
+        // An `exec` of a program the script runs only after checking it is executable, and of one by name that isn't
+        // installed: neither can run instead of the app here, so they are passed over (Ardia's command-line tool).
+        fs.script("/usr/bin/optional", """
+            #!/bin/sh
+            exec >/dev/null 2>&1
+            if [ -n "$TOOL" ] && [ -x "$TOOL" ]; then
+              exec "$TOOL" "$@"
+            fi
+            if [ -f /.flatpak-info ]; then exec cobalt "$@"; fi
+            exec /opt/app/app "$@" 2>/dev/null
+            echo "can't start the app" >&2
+            exit 1
+            """)
+        #expect(program("/usr/bin/optional", fs) == .program("/opt/app/app"))
+        #expect(stored("/usr/bin/optional", fs).chosen == [.binary(path: "/opt/app/app")])
+        #expect(stored("/usr/bin/optional", fs).entry == [.binary(path: "/opt/app/app")])
+        // Checked under another name, or in an `else`, it is not optional.
+        fs.script("/usr/bin/other-check", "#!/bin/sh\nif [ -x \"$A\" ]; then exec \"$B\"; fi\nexec /opt/app/app\n")
+        fs.script("/usr/bin/else", "#!/bin/sh\nif [ -x \"$A\" ]; then :; else exec \"$A\"; fi\nexec /opt/app/app\n")
+        for p in ["/usr/bin/other-check", "/usr/bin/else"] {
+            guard case .unknown = program(p, fs) else { Issue.record("\(p) was told"); continue }
+        }
+        // Ardia, the real way: through the chooser too.
+        #expect(stored("/usr/bin/ardia", fs).entry == [.binary(path: "/usr/lib/ardia/ardia")])
+        #expect(stored("/usr/bin/chromium", fs).entry == [.binary(path: "/usr/bin/chromium"), .binary(path: "/usr/lib/chromium/chromium")])
     }
 
     @Test func aScriptInTheUsersFolderIsReadTheSameWay() {
