@@ -97,7 +97,7 @@ final class EditorDialog: OpenEditor {
         on(save, "clicked") { [weak self] in self?.send(.save) }
         // Closes, or asks first through `close-attempt` when the draft was changed (as Escape does).
         on(cancel, "clicked") { [weak self] in if let self { adw_dialog_close(c(widget)) } }
-        on(widget, "close-attempt") { [weak self] in self?.confirmDiscard(then: nil) }
+        on(widget, "close-attempt") { [weak self] in self.map { $0.confirmDiscard(then: $0.window.afterDiscard) } }
         on(delete, "clicked") { [weak self] in self?.confirmDelete() }
         on(errorUnlock, "clicked") { [weak self] in self.map { $0.window.openUnlock(.block($0.session.draft.id)) } }
         on(banner, "button-clicked") { [weak self] in
@@ -175,8 +175,8 @@ final class EditorDialog: OpenEditor {
         adw_alert_dialog_set_close_response(c(alert), "keep")
         onPointer(alert, "response") { [weak self] response in
             guard let self, let response, String(cString: response.assumingMemoryBound(to: CChar.self)) == "discard" else { return }
-            adw_dialog_force_close(c(widget))
             discarded?()
+            adw_dialog_force_close(c(widget))
         }
         adw_dialog_present(c(alert), widget)
     }

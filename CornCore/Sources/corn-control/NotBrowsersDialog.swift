@@ -129,7 +129,9 @@ final class NotBrowsersDialog {
             guard let self else { return }
             session.answered(outcome, typedEntry: typed)
             render()
-            if typed, !session.busy { gtk_widget_grab_focus(field) }
+            // After an "Add" the field takes the next entry; a removed row took the focus with it, so it comes back
+            // to the field (Escape and Tab keep working in the dialog).
+            if typed || cc_focus_within(widget, widget) == 0 { gtk_widget_grab_focus(field) }
         }
     }
 }

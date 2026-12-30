@@ -33,6 +33,10 @@ final class MainWindow {
     private let statistics: StatsPage
 
     private var editor: OpenEditor?
+    private var closeAfterEditor = false
+    /// The window's `close-request` is being emitted (Ctrl+W, the title bar's close button, the window manager).
+    private var closing = false
+    private var dialogOpen: Bool { editor != nil || unlock != nil || notBrowsers != nil }
     private var unlock: UnlockDialog?
     private var notBrowsers: NotBrowsersDialog?
 
@@ -94,15 +98,16 @@ final class MainWindow {
         on(notBrowsersButton, "clicked") { [unowned self] in openNotBrowsers() }
         onPointer(sections, "notify::visible-child-name") { [unowned self] _ in sectionChanged() }
         for section in WindowSection.allCases {
-            shortcut(section.shortcut) { [unowned self] in showSection(section) }
+            shortcut(section.shortcut) { [unowned self] in if !dialogOpen { showSection(section) } }
         }
-        shortcut("<Control>n") { [unowned self] in newInSection() }
+        shortcut("<Control>n") { [unowned self] in if !dialogOpen { newInSection() } }
         shortcut("<Control>w") { [unowned self] in gtk_window_close(c(window)) }
         shortcut("<Control>r") { [unowned self] in refresh() }
         onBool(window, "close-request") { [unowned self] in
-            // An editor with unsaved changes asks first, as its Cancel does; the window closes once they are thrown away.
+            // libadwaita answers first while a dialog is open (an editor then asks through `close-attempt`, see
+            // `afterDiscard`); this is the fallback should the window's handler run with an editor still open.
             if let editor, editor.hasChanges {
-                editor.confirmDiscard { [weak self] in if let self { gtk_window_close(c(window)) } }
+                editor.confirmDiscard(then: afterDiscard)
                 return true
             }
             // Closing the window ends the process; nothing polls once it is gone.
@@ -111,6 +116,7 @@ final class MainWindow {
             statistics.stop()
             return false
         }
+        watchClosing()
         sectionChanged()
         render()
     }
@@ -129,16 +135,22 @@ final class MainWindow {
         sectionChanged()
     }
 
-    private func shortcut(_ trigger: String, _ f: @escaping () -> Void) {
+    private func shortcut(_ trigger: String, on target: Widget? = nil, _ f: @escaping () -> Void) {
         let controller = gtk_shortcut_controller_new()!
-        gtk_shortcut_controller_set_scope(c(controller), GTK_SHORTCUT_SCOPE_GLOBAL)
+        if target == nil {
+            gtk_shortcut_controller_set_scope(c(controller), GTK_SHORTCUT_SCOPE_GLOBAL)
+        } else {
+            // On a dialog: taken before its text fields see the key.
+            gtk_shortcut_controller_set_scope(c(controller), GTK_SHORTCUT_SCOPE_LOCAL)
+            gtk_event_controller_set_propagation_phase(c(controller), GTK_PHASE_CAPTURE)
+        }
         let data = Unmanaged.passRetained(ShortcutBox(f)).toOpaque()
         let action = gtk_callback_action_new({ _, _, data in
             Unmanaged<ShortcutBox>.fromOpaque(data!).takeUnretainedValue().f()
             return 1
         }, data, { data in Unmanaged<ShortcutBox>.fromOpaque(data!).release() })
         gtk_shortcut_controller_add_shortcut(c(controller), gtk_shortcut_new(gtk_shortcut_trigger_parse_string(trigger), action))
-        gtk_widget_add_controller(window, c(controller))
+        gtk_widget_add_controller(target ?? window, c(controller))
     }
 
     // MARK: Sections
@@ -259,7 +271,8 @@ final class MainWindow {
         }
         let dialog = EditorDialog(session: session, window: self)
         editor = dialog
-        dialog.present(over: window) { [unowned self] in editor = nil }
+        closesWindow(dialog.widget)
+        dialog.present(over: window) { [unowned self] in editorClosed() }
     }
 
     /// Opens the editor for filter `id`, or for a new filter.
@@ -274,7 +287,44 @@ final class MainWindow {
         }
         let dialog = FilterEditorDialog(session: session, window: self)
         editor = dialog
-        dialog.present(over: window) { [unowned self] in editor = nil }
+        closesWindow(dialog.widget)
+        dialog.present(over: window) { [unowned self] in editorClosed() }
+    }
+
+    /// What an editor's Discard does past closing itself: when the window's close asked (libadwaita turns a window
+    /// close into the open dialog's `close-attempt`), the window closes once the editor has gone, at the next turn
+    /// of the main loop, since libadwaita keeps a window open while a dialog in it is still closing.
+    var afterDiscard: (() -> Void)? {
+        closing ? { [weak self] in self?.closeAfterEditor = true } : nil
+    }
+
+    /// Notes each emission of the window's `close-request` before any handler runs: libadwaita's handler, connected
+    /// before ours, stops the emission while a dialog is open, so ours never sees it.
+    private func watchClosing() {
+        let hook: GSignalEmissionHook = { _, count, values, data in
+            guard count > 0, let values, let data else { return 1 }
+            let me = Unmanaged<MainWindow>.fromOpaque(data).takeUnretainedValue()
+            if g_value_get_object(values) == UnsafeMutableRawPointer(me.window) {
+                me.closing = true
+                onMain { me.closing = false }
+            }
+            return 1
+        }
+        // The window lives as long as the process.
+        g_signal_add_emission_hook(g_signal_lookup("close-request", gtk_window_get_type()), 0, hook,
+                                   Unmanaged.passUnretained(self).toOpaque(), nil)
+    }
+
+    private func editorClosed() {
+        editor = nil
+        // At the next turn of the main loop: `closed` comes while the dialog still sits in the window.
+        if closeAfterEditor { onMain { [weak self] in if let self { gtk_window_close(c(window)) } } }
+    }
+
+    /// Ctrl+W in an editor closes the window as it does elsewhere (asking about the editor's changes first): a
+    /// dialog takes the keys before the window's own shortcuts see them.
+    private func closesWindow(_ dialog: Widget) {
+        shortcut("<Control>w", on: dialog) { [unowned self] in gtk_window_close(c(window)) }
     }
 
     /// Opens the unlock dialog for a block or filter (over the editor when one is open).

@@ -11,8 +11,14 @@
 #     the banner's "Unlock…" and "Lock again", with the focus and the text cursor back where they were after each
 #     lock flip; while a save is on its way the form takes no input; Cancel and Escape ask before discarding
 #   - the window says when the daemon is gone and recovers by itself when it is back; it says the agent isn't
-#     reporting; a second launch raises the first; Ctrl+N and Escape work; closing the window ends the process
-#   - screenshots at 1366×768, light and dark, of the list, the editor and the unlock dialog (synthetic blocks)
+#     reporting; a second launch raises the first; Ctrl+N and Escape work; closing the window (Ctrl+W) with an
+#     editor's changes unsaved asks as Cancel does, and closing it ends the process
+#   - Filters: create, edit, lock, be refused, unlock, switch off and delete a filter, each step checked with `cornctl`
+#   - the not-a-browser list: add a typed entry and an installed app (stored as its executable), remove both
+#   - a segment time field keeps the focus through a lock flip; Ctrl+1, Ctrl+2 and Ctrl+3 switch the sections
+#   - Statistics of synthetic numbers (a seeded `stats.json`) show the expected values, as text to AT-SPI too
+#   - screenshots at 1366×768, light and dark, each from a window opened anew: the lists, the editors, the unlock
+#     dialog and the statistics (synthetic blocks, filters and numbers)
 #
 #   Linux/window-test.sh [--no-build] [--shots DIR]
 #
