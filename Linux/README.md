@@ -30,10 +30,24 @@ Configurations exported on macOS import here (`cornctl import --from FILE`).
 
 ## The window
 
-`corn-control` is a GTK 4 and libadwaita window for the blocks and locks: the list with each block's switch, summary,
-activity and lock, the editor (sites, exceptions, apps, schedule, breaks and allowances, the lock), and the unlock
-dialog. It is one more client of the daemon, like `cornctl`: the daemon decides what is allowed, the window shows its
-answers. While it is open it asks the daemon for the state every 2 s; closed, it doesn't run at all.
+`corn-control` is a GTK 4 and libadwaita window with three sections, switched in the header or with Ctrl+1, Ctrl+2
+and Ctrl+3 (Ctrl+N makes a new block or filter in the one shown):
+
+- **Blocks**: the list with each block's switch, summary, activity and lock, the editor (sites, exceptions, apps,
+  schedule, breaks and allowances, the lock), and the unlock dialog.
+- **Filters**: the DNS filters with their state, lists and lock, and an editor for a filter's categories, own domains
+  and lock. A locked filter opens through the same unlock dialog; while it is locked the daemon takes only stricter
+  changes, and a loosening change it takes applies after its wait (the editor says when).
+- **Statistics**: stops per day or per hour (Today, 7 days, 30 days), drawn by the window itself, with a legend and
+  a pattern per block so it reads without colour; every value is also text (the chart's description, a tooltip per
+  bar and the "Values" list) for screen readers. Below are the blocks' totals, the sites and apps stopped most, and
+  the last stops. The section asks the daemon for new numbers every 5 s only while it is shown.
+
+"Not Browsers…" in the header lists the apps that are never treated as browsers, and adds one typed or chosen from
+the installed apps; what is stored is the program's real path, which is what the agent and the daemon match. Every
+editor keeps a draft until "Save"; closing an editor, or the window (Ctrl+W), with unsaved changes asks first. It is
+one more client of the daemon, like `cornctl`: the daemon decides what is allowed, the window shows its answers.
+While it is open it asks the daemon for the state every 2 s; closed, it doesn't run at all.
 
 It needs GTK 4 and libadwaita with their headers to build: `sudo pacman -S --needed gtk4 libadwaita` on Arch-based
 systems, `sudo apt install libgtk-4-dev libadwaita-1-dev` on Debian or Ubuntu. The package builds the window only
@@ -45,6 +59,7 @@ cd CornCore && swift build -c release --product corn-control
 sudo install -m 755 .build/release/corn-control /usr/local/bin/
 sudo install -Dm 644 ../Linux/pl.mateusz.corncontrol.desktop /usr/local/share/applications/pl.mateusz.corncontrol.desktop
 sudo install -Dm 644 ../Linux/pl.mateusz.corncontrol.svg /usr/local/share/icons/hicolor/scalable/apps/pl.mateusz.corncontrol.svg
+sudo install -Dm 644 ../Linux/pl.mateusz.corncontrol-offline.svg /usr/local/share/icons/hicolor/scalable/apps/pl.mateusz.corncontrol-offline.svg
 corn-control                    # or from the launcher; a second start raises the open window
 corn-control --dev DIR          # talks to a dev daemon (`corn-controld --dev DIR`)
 ```
@@ -232,6 +247,33 @@ block and at most the page's domain. A block's name is the user's text: the body
 markup in it (`body-markup`), and in the title `<`, `>` and `&` become look-alikes, since some servers read markup there
 too.
 
+### Tray icon
+
+The agent also puts an icon on the status bar, through the bar's system tray (`org.kde.StatusNotifierItem` with a
+`com.canonical.dbusmenu` menu, spoken by the agent's own D-Bus code). Its tooltip says how many blocks are active and
+the least allowance left; while corn-controld can't be reached the icon is grey and struck through
+(`pl.mateusz.corncontrol-offline`). The menu lists the active blocks with their state ("blocking", "12 min of
+allowance left") and the daemon's problems, then "Open corn-control", which starts the window or raises the open one;
+a click on the icon does the same. There is no Quit: the agent enforces the blocks.
+
+The icon needs both icons installed (see the window above) and a bar with a tray. In Noctalia that is the `tray`
+widget in a bar section of `~/.config/noctalia/config.toml`, for example:
+
+```toml
+[bar.default]
+end = [ "tray", "clock" ]
+```
+
+In Waybar it is the `tray` module; most other bars have one too. The agent registers the icon with whoever owns
+`org.kde.StatusNotifierWatcher` on the session bus, again each time that owner changes, so the icon appears when the
+bar starts after the agent and comes back after the bar restarts; without a bar the agent goes on as before. Only the
+bar may call the icon (the owner of the watcher's name or of an `org.kde.StatusNotifierHost-…` name); any other
+caller is refused, and no call can change a block: the most a call can do is open the window. The window starts in a
+systemd scope of its own (`systemd-run --user --scope`), so restarting the agent leaves it open, with the
+compositor's Wayland socket when the agent's unit has none. The icon runs on its own thread, which sleeps until the
+bus or a change wakes it; what it shows comes from what the agent has anyway, rounded to whole minutes, so the bar
+hears of a change at most once a minute while nothing else happens.
+
 ### Who counts as the agent
 
 The daemon takes usage reports only from a process running the installed agent: the executable `corn-control-agent`
@@ -415,8 +457,11 @@ session.
   edits, locks with random text, is refused, unlocks by typing, locks again and deletes a block, each step checked
   with `cornctl`; every paste route into the unlock field (Ctrl+V, Shift+Insert, middle click, the context menu, drag
   and drop) is refused while Polish letters are typed; the daemon going away and coming back, the agent line, a
-  second start, the keyboard and closing are checked too. With `--shots` it leaves screenshots of the list, the
-  editor and the unlock dialog, light and dark.
+  second start, the keyboard and closing are checked too. It creates, edits, locks, is refused, unlocks and deletes
+  a filter, checked with `cornctl`; reads statistics drawn from synthetic data back from the chart's description and
+  the values list; adds and removes a "not browser"; and closes the window with an unsaved editor (asked first). With
+  `--shots` it leaves screenshots of the list, the editor, the unlock dialog, the filters, the filter editor and the
+  statistics, light and dark.
 - `Linux/verify-unit.sh` checks the units (the agent's as a user unit) with `systemd-analyze verify` without
   installing them, and the environment file's lines.
 - `Linux/vm-test.sh ISO [OUT]` is the live test of DNS filters and the firewall on a real systemd system: it boots
@@ -441,3 +486,10 @@ session.
   `CORN_VM_BEFORE=REV` also those of the agent built from `REV`, and checks that the agent uses less of both
   (`CORN_VM_NO_BUILD=1`, which reuses the last build, is refused together with it: that agent is built each time).
   Checks marked "internet" need the guest's network (packages, Zen, the encrypted upstream).
+- `Linux/vm-test.sh --window ISO [OUT]` opens the window once in the same ISO (`Linux/vm-window.sh`, a 1366×768
+  screen): its start time and memory, a second start raising it, Ctrl+W ending it. Then the agent's tray icon on
+  Noctalia's bar (installed from the repositories when the image has none; a stand-in watcher from `Linux/vm-tray.py`
+  if it can't run): registered with the watcher, its menu listing the active blocks, another connection refused, a
+  click on the icon and "Open corn-control" opening the window in a scope of its own, the icon coming back after the
+  agent and the bar restart, going grey while the daemon is stopped, and the agent's CPU and wake-ups with the bar;
+  screenshots of the menu, dark and light, go to `OUT`.

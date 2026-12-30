@@ -2,7 +2,10 @@
 # The guest side of the window's VM check (Linux/vm-test.sh --window): runs as root in a CachyOS live session.
 # Installs Hyprland, GTK 4 and libadwaita, the daemon and the window `corn-control`, starts a Hyprland session on tty1
 # (software rendering), opens the window once with a few synthetic blocks and prints how long it took to show and
-# how much memory it uses; a second start must raise the first, and Ctrl+W must end the process.
+# how much memory it uses; a second start must raise the first, and Ctrl+W must end the process. Then the agent's
+# tray icon on Noctalia's bar (a stand-in watcher from Linux/vm-tray.py if Noctalia can't run): registered with the
+# watcher, its menu lists an active block, it refuses another connection, "Open corn-control" and a click on the icon
+# open the window, and it comes back after the bar restarts; screenshots of its menu, dark and light, go to OUT.
 # Ends with `PHASEW passed=N failed=M`.
 #
 # The packages need the internet. GTK pulls a newer GStreamer than the ISO has, so its plugins are upgraded with it.
@@ -130,4 +133,189 @@ step "closing"
 as_owner hyprctl dispatch "hl.dsp.send_shortcut({mods=\"CTRL\", key=\"W\", window=\"address:$(address_of)\"})" >/dev/null
 check "Ctrl+W closes the window and ends the process" within 15 bash -c "! kill -0 $pid 2>/dev/null"
 check "nothing of the window is left running" bash -c "! pgrep -u $owner -x corn-control >/dev/null"
+step "the tray icon"
+note "screen: $(as_owner hyprctl monitors 2>/dev/null | grep -m1 -oE '[0-9]+x[0-9]+@[0-9.]+')"
+user_ctl() { systemctl --user -M "$owner@" "$@"; }
+agent_pid() { user_ctl show -p MainPID --value corn-control-agent.service; }
+tray() { as_owner python3 /usr/local/share/corn-vm/vm-tray.py "$@"; }
+# A screenshot from QEMU (the compositor offers no capture protocol): shot NAME saves OUT/NAME.png; grab NAME fetches
+# NAME.ppm to /tmp.
+shot() { echo "shot: $1.png"; sleep 3; note "screenshot $1.png"; }
+grab() { echo "shot: $1.ppm"; rm -f "/tmp/$1.ppm"; within 20 curl -fsS "$payload/shots/$1.ppm" -o "/tmp/$1.ppm"; }
+for f in corn-control-agent corn-control-agent.service 60-corn-control.conf pl.mateusz.corncontrol-offline.svg vm-tray.py; do
+  curl -fsS "$payload/$f" -o "/root/$f" || fail "download $f"
+done
+# Where the owner can read it (/root can't be).
+install -Dm 644 /root/vm-tray.py /usr/local/share/corn-vm/vm-tray.py
+install -m 755 /root/corn-control-agent /usr/local/bin/
+install -d /etc/systemd/user /etc/environment.d
+install -m 644 /root/corn-control-agent.service /etc/systemd/user/
+install -m 644 /root/60-corn-control.conf /etc/environment.d/
+install -Dm 644 /root/pl.mateusz.corncontrol-offline.svg /usr/local/share/icons/hicolor/scalable/apps/pl.mateusz.corncontrol-offline.svg
+if pacman -S --noconfirm --needed python-gobject ydotool >>/root/pacman.log 2>&1; then
+  ok "python-gobject and ydotool installed (internet)"
+else
+  fail "python-gobject and ydotool installed (internet)"; tail -5 /root/pacman.log
+fi
+bar=noctalia
+if pacman -Q noctalia >/dev/null 2>&1; then
+  note "the image's own Noctalia: $(pacman -Q noctalia)"
+elif pacman -S --noconfirm --needed noctalia >>/root/pacman.log 2>&1; then
+  note "Noctalia installed from the repositories (the live image has none): $(pacman -Q noctalia)"
+else
+  bar=stand-in; note "Noctalia can't be installed: $(tail -1 /root/pacman.log); a stand-in watcher takes its place"
+fi
+# A bar with the tray, in the theme asked for ($1: dark or light).
+start_bar() {
+  if [ "$bar" = noctalia ]; then
+    install -d -o "$owner" -g "$owner" "/home/$owner/.config/noctalia"
+    printf '[bar.default]\nend = [ "tray", "clock" ]\n[theme]\nmode = "%s"\n' "$1" >"/home/$owner/.config/noctalia/config.toml"
+    chown "$owner:" "/home/$owner/.config/noctalia/config.toml"
+    launch "noctalia"
+  else
+    launch "python3 /usr/local/share/corn-vm/vm-tray.py watcher"
+  fi
+}
+stop_bar() {
+  if [ "$bar" = noctalia ]; then pkill -u "$owner" -x noctalia; else pkill -u "$owner" -f "vm-tray.py watcher"; fi
+  within 10 bash -c "! runuser -u $owner -- env DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus busctl --user status org.kde.StatusNotifierWatcher >/dev/null 2>&1"
+}
+watcher_up() { as_owner busctl --user status org.kde.StatusNotifierWatcher >/dev/null 2>&1; }
+
+# The live session may have left a watcher of its own desktop (it is D-Bus activated): it goes, so the agent starts
+# with none and the bar's comes late.
+if watcher_up; then
+  wpid=$(as_owner busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID s org.kde.StatusNotifierWatcher | awk '{print $2}')
+  note "a watcher was already running: $(cat /proc/"$wpid"/comm 2>/dev/null) (pid $wpid); it is stopped"
+  kill "$wpid" 2>/dev/null
+  within 10 bash -c "! runuser -u $owner -- env DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus busctl --user status org.kde.StatusNotifierWatcher >/dev/null 2>&1" \
+    || note "it came back: $(as_owner busctl --user status org.kde.StatusNotifierWatcher 2>/dev/null | grep -m1 '^Comm=')"
+fi
+user_ctl daemon-reload
+user_ctl enable --now corn-control-agent.service >/dev/null 2>&1
+check "the agent runs under its user unit" within 20 bash -c "systemctl --user -M $owner@ is-active -q corn-control-agent.service"
+item=""
+find_item() { item=$(tray item "$(agent_pid)"); [ -n "$item" ]; }
+check "the agent serves a StatusNotifierItem before any bar runs" within 20 find_item
+check "and waits for a watcher quietly" within 10 bash -c "journalctl -b --no-pager -o cat _SYSTEMD_USER_UNIT=corn-control-agent.service | grep -q 'no StatusNotifierWatcher yet'"
+unique=$(as_owner busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s "$item" | awk '{print $2}' | tr -d '"')
+# What the tray sends, to see what the bar read.
+as_owner dbus-monitor --session "sender='$unique'" >/root/tray-monitor.log 2>&1 &
+monitor=$!
+
+start_bar dark
+if [ "$bar" = noctalia ] && ! within 60 watcher_up; then
+  note "Noctalia didn't start a StatusNotifierWatcher: $(journalctl -b --no-pager -o cat -n 5 _COMM=noctalia | tr '\n' ' ')"
+  stop_bar; bar=stand-in; start_bar dark
+fi
+check "a watcher runs ($bar)" within 30 watcher_up
+registered() { tray registered | grep -q "$item"; }
+check "the icon is registered with the watcher" within 30 registered
+check "the agent says so" within 10 bash -c "journalctl -b --no-pager -o cat _SYSTEMD_USER_UNIT=corn-control-agent.service | grep -q 'registered with the StatusNotifierWatcher'"
+tray menu "$item" >/root/menu.txt
+note "menu: $(tr '\n' '|' </root/menu.txt)"
+check "its menu lists the active blocks" bash -c "grep -qx 'Social: blocking' /root/menu.txt && grep -qx 'Shopping: blocking' /root/menu.txt"
+check "and ends with Open corn-control, without Quit" bash -c "[ \"\$(tail -1 /root/menu.txt)\" = 'Open corn-control' ] && ! grep -qi quit /root/menu.txt"
+check "its icon is the online one" test "$(tray icon "$item")" = pl.mateusz.corncontrol
+sleep 1.2
+check "another connection is refused" test "$(tray stranger "$item")" = org.freedesktop.DBus.Error.AccessDenied
+sleep 1.2
+
+# The bar's own view: a right click on the icon shows the menu.
+ydotoold --socket-path=/tmp/.ydotool_socket >/root/ydotoold.log 2>&1 &
+ydo=$!
+export YDOTOOL_SOCKET=/tmp/.ydotool_socket
+within 10 test -S "$YDOTOOL_SOCKET"
+# Moves the pointer to $1,$2 (relative steps, read back from Hyprland until it is there).
+point() {
+  local i x y
+  for i in $(seq 40); do
+    read -r x y < <(as_owner hyprctl cursorpos 2>/dev/null | tr -d ',')
+    [ -z "$x" ] && return 1
+    local dx=$(($1 - x)) dy=$(($2 - y))
+    [ ${dx#-} -le 1 ] && [ ${dy#-} -le 1 ] && return 0
+    ydotool mousemove -x $(((dx > 60 || dx < -60) ? dx / 2 : dx)) -y $(((dy > 60 || dy < -60) ? dy / 2 : dy)) >/dev/null 2>&1
+    sleep 0.05
+  done
+  return 1
+}
+menu_shot() {
+  pkill -u "$owner" -x hyprland-welcome
+  sleep 3
+  local at
+  grab "bar-$1" || { note "no screenshot from QEMU"; return 1; }
+  at=$(python3 /usr/local/share/corn-vm/vm-tray.py find-icon "/tmp/bar-$1.ppm")
+  if [ -z "$at" ]; then note "the icon wasn't found on the bar's screenshot"; shot "tray-bar-$1"; return 1; fi
+  note "the icon is at $at"
+  point $at || { note "the pointer didn't get to the icon"; return 1; }
+  sleep 0.5
+  ydotool click 0xC1 >/dev/null 2>&1
+  sleep 1.5
+  shot "tray-menu-$1"
+  ydotool key 1:1 1:0 >/dev/null 2>&1  # Escape
+  sleep 0.5
+  return 0
+}
+if [ "$bar" = noctalia ]; then
+  if menu_shot dark; then
+    check "the bar read the menu: it lists the active block" within 5 grep -q '"Social: blocking"' /root/tray-monitor.log
+    # A left click on the icon is the bar's Activate: the window opens.
+    ydotool click 0xC0 >/dev/null 2>&1
+    check "a click on the icon in the bar opens the window" within 30 has_window
+    as_owner hyprctl dispatch "hl.dsp.send_shortcut({mods=\"CTRL\", key=\"W\", window=\"address:$(address_of)\"})" >/dev/null
+    check "Ctrl+W closes the window the click opened" within 15 bash -c "! pgrep -u $owner -x corn-control >/dev/null"
+    # The agent opens the window at most once every 2 s; the next open must not fall inside that.
+    sleep 3
+  else
+    note "the bar's menu couldn't be opened by pointer here"
+  fi
+fi
+tray open "$item"
+check "Open corn-control opens the window" within 30 has_window
+check "outside the agent's unit (its own scope)" bash -c "systemctl --user -M $owner@ status \$(pgrep -u $owner -xo corn-control) 2>/dev/null | head -1 | grep -q '\.scope'"
+check "with Wayland from the agent, though its unit has none" bash -c "tr '\0' '\n' </proc/\$(pgrep -u $owner -xo corn-control)/environ | grep -q '^WAYLAND_DISPLAY='"
+tray open "$item"
+sleep 4
+check "opening it again leaves one window" test "$(window_count)" = 1
+user_ctl restart corn-control-agent.service
+check "the window stays when the agent restarts" bash -c "sleep 3; pgrep -u $owner -x corn-control >/dev/null"
+check "the agent's icon comes back after it restarts" within 30 bash -c "i=\$(runuser -u $owner -- env DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus python3 /usr/local/share/corn-vm/vm-tray.py item \$(systemctl --user -M $owner@ show -p MainPID --value corn-control-agent.service)) && runuser -u $owner -- env DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus python3 /usr/local/share/corn-vm/vm-tray.py registered | grep -q \"\$i\""
+find_item
+kill "$monitor" 2>/dev/null
+unique=$(as_owner busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s "$item" | awk '{print $2}' | tr -d '"')
+as_owner dbus-monitor --session "sender='$unique'" >/root/tray-monitor.log 2>&1 &
+monitor=$!
+as_owner hyprctl dispatch "hl.dsp.send_shortcut({mods=\"CTRL\", key=\"W\", window=\"address:$(address_of)\"})" >/dev/null
+within 15 bash -c "! pgrep -u $owner -x corn-control >/dev/null"
+
+step "the bar restarts"
+registrations() { journalctl -b --no-pager -o cat _SYSTEMD_USER_UNIT=corn-control-agent.service | grep -c 'registered with the StatusNotifierWatcher'; }
+before=$(registrations)
+stop_bar
+check "the watcher is gone" bash -c "! runuser -u $owner -- env DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus busctl --user status org.kde.StatusNotifierWatcher >/dev/null 2>&1"
+start_bar light
+check "the icon returns after the bar restarts" within 60 registered
+check "the agent registered again" test "$(registrations)" -gt "$before"
+if [ "$bar" = noctalia ]; then menu_shot light || true; fi
+
+step "the daemon can't be reached"
+systemctl stop corn-controld
+check "the icon turns offline" within 60 bash -c "[ \"\$(runuser -u $owner -- env DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus python3 /usr/local/share/corn-vm/vm-tray.py icon $item)\" = pl.mateusz.corncontrol-offline ]"
+check "and its menu says why" bash -c "runuser -u $owner -- env DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus python3 /usr/local/share/corn-vm/vm-tray.py menu $item | grep -qx \"corn-controld can't be reached\""
+systemctl start corn-controld
+check "it comes back online with the daemon" within 60 bash -c "[ \"\$(runuser -u $owner -- env DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus python3 /usr/local/share/corn-vm/vm-tray.py icon $item)\" = pl.mateusz.corncontrol ]"
+
+step "the agent's CPU with the bar"
+cg=/sys/fs/cgroup$(user_ctl show -p ControlGroup --value corn-control-agent.service)
+u0=$(awk '/^usage_usec/ {print $2}' "$cg/cpu.stat"); pid=$(agent_pid)
+s0=$(awk '/ctxt_switches/ {s += $2} END {print s}' /proc/"$pid"/task/*/status)
+sleep 60
+u1=$(awk '/^usage_usec/ {print $2}' "$cg/cpu.stat")
+s1=$(awk '/ctxt_switches/ {s += $2} END {print s}' /proc/"$pid"/task/*/status)
+echo "note: TRAYCPU the agent with the bar's tray: $(python3 -c "print(f'{($u1 - $u0) / 600000:.2f}')")% of one core over 60 s, $(python3 -c "print(f'{($s1 - $s0) / 60:.1f}')") wake-ups (context switches) per second, two blocks active, no browser"
+tray_threads=$(for t in /proc/"$pid"/task/*; do [ "$(cat "$t/comm")" = tray ] && awk '/ctxt_switches/ {s += $2} END {print s}' "$t/status"; done)
+note "the tray thread's context switches since the agent started: ${tray_threads:-none}"
+journalctl -b --no-pager -o cat _SYSTEMD_USER_UNIT=corn-control-agent.service | grep 'tray' | tail -12 | sed 's/^/note: agent: /'
+kill "$monitor" "$ydo" 2>/dev/null
+stop_bar
 finish
