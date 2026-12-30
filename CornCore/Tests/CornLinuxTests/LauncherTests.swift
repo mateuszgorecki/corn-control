@@ -217,6 +217,7 @@ exit 1
             // A here-document's text is data, not commands.
             "heredoc": "#!/bin/sh\n: <<'DOC'\nexec /usr/bin/sleep \"$@\"\nDOC\nexec \"$HOME/apps/game\" \"$@\"\n",
             "heredoc-own": "#!/bin/sh\ncat <<EOF >&2\nexec /opt/other/other\nEOF\nexec \"$HOME/apps/game\" \"$@\"\n",
+            "heredoc-exit": "#!/bin/sh\n/opt/app/app \"$@\" &\n: <<exit\nexec /opt/other/other \"$@\"\nexit\n",
             "herestring": "#!/bin/bash\nread -r X <<< /opt/other/other\nexec /opt/app/app \"$@\"\n",
             // An `exec` whose program can't be worked out is never passed over for another one.
             "unresolved": "#!/bin/sh\nif [ -n \"$GAME_HOME\" ]; then exec \"$GAME_HOME/game\" \"$@\"; fi\nexec /opt/app/app \"$@\"\n",

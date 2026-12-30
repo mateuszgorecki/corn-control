@@ -6,11 +6,14 @@ import Foundation
 /// (Arch's `/usr/bin/chromium`). App rules match the running executable (`/proc/PID/exe`), which is never the script
 /// (it is the interpreter) nor the launcher (it `exec`s), so a rule must name the program behind them.
 ///
-/// Launchers are read, never run. A script's program is told only from its `exec` commands whose program is a
-/// literal path, or a variable assigned once from literals and the script's own folder (`$(dirname "$0")` and the
-/// like); `exec`s whose program can't be worked out are passed over, as they only add programs a rule would miss.
-/// A script that runs its program on an interpreter (`exec python3 app.py`), or can start more than one program,
-/// is not told: a rule for the interpreter would close every program that runs on it.
+/// Launchers are read, never run, and a script's program is told only when that is certain. Its `exec` commands
+/// must name their program by a literal path, a name in `PATH`, or a variable assigned once from literals and the
+/// script's own folder (`$(dirname "$0")` and the like); the last one must be on the main path and followed only by
+/// error output. Anything the reading doesn't fully follow (a here-document, `eval`, `source`, an `exec` it can't
+/// work out, …) makes the whole script unknown; only an `exec` of a program that isn't installed, or of one the
+/// script checked with `-x` first, is passed over. A script that runs its program on an interpreter
+/// (`exec python3 app.py`), can start more than one program, or names a program in a shared program folder
+/// (`programFolders`), is not told: a rule for it would close nothing, or other programs.
 public enum LinuxLaunchers {
     /// What a launcher leads to.
     public enum Program: Hashable, Sendable {

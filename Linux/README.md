@@ -464,11 +464,21 @@ Many apps start through a script (`/usr/bin/<app>` that ends in `exec /usr/lib/<
 launcher program. The process that runs is the program the launcher ends in, so that is what a rule must name. The
 window's chooser (the launcher's list and "Add Executable…") reads the launcher, never runs it, and:
 
-- stores the program a script `exec`s when that can be told safely: a shell script (`sh`, `bash`, `dash`, `zsh`, …)
+- stores the program a script `exec`s only when that is certain: a shell script (`sh`, `bash`, `dash`, `zsh`, …)
   up to 256 KiB, followed through up to 4 scripts, whose `exec` lines name exactly one program, by a path, a
   variable set once to a path, the script's own folder (`$(dirname "$0")`, `readlink -f`, `${BASH_SOURCE[0]}`) or a
-  name in `PATH`, with only `"$@"` and options after it; scripts in a folder the user can write are followed too, since
-  the rule is the user's own choice either way;
+  name in `PATH`, with only `"$@"`, options and redirections after it. Its last `exec` must be on the main path (not
+  after `||`, not in a function) and followed only by error output and `exit`. Scripts in a folder the user can write
+  are followed too, since the rule is the user's own choice either way;
+- treats as "can't be told" any script with something the reading doesn't fully follow: a here-document or
+  here-string, backquotes, `eval`, `source` or `.`, `trap`, `alias`, a function named like a command the reading
+  relies on (`dirname`, `cd`, …), a script that sets its own `PATH`, and any `exec` whose program it can't work
+  out. Two kinds of `exec` are passed over, since they can only start a program a rule misses, never name another:
+  a program named in the script's own words that isn't installed, and one run only inside an `if` that checked it
+  with `-x` (an optional tool, as Ardia's command-line tool);
+- never stores a program read from a script that lies in `/usr/bin`, `/usr/sbin`, `/usr/local/bin`, `/bin` or
+  `/sbin` (by its real path), or is an interpreter, so a mistake in the reading can't give a rule for `sleep`,
+  `zenity` or `flatpak`;
 - stores both rules for a small program (up to 64 KiB) that names one executable of its own name elsewhere (Arch's
   `/usr/bin/chromium` and `/usr/lib/chromium/chromium`): the launcher might be the app itself;
 - otherwise adds no rule and says that a rule would close nothing, offering "Add Running App…" (start the app, then
