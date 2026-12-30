@@ -18,6 +18,22 @@ import Testing
         #expect(AccessibilitySettings.missing(engine: nil, environment: [:], arguments: ["/usr/bin/browser"]) == nil)
     }
 
+    @Test func ardiasCommandLineInOneArgumentIsReadWordByWord() {
+        // Ardia (Chromium) rewrites its command line into one argument, after the switches its launcher adds.
+        let started = "/usr/lib/ardia/ardia --ardia-shared-wayland-display --ozone-platform=wayland --force-renderer-accessibility"
+        #expect(AccessibilitySettings.missing(engine: .chromium, environment: nil, arguments: [started + " https://site.example/"]) == nil)
+        #expect(AccessibilitySettings.missing(engine: .chromium, environment: nil, arguments: [started]) == nil)
+        #expect(!LinuxBrowsers.isHelper(arguments: [started]))
+        let without = "/usr/lib/ardia/ardia --ardia-shared-wayland-display --ozone-platform=wayland"
+        #expect(AccessibilitySettings.missing(engine: .chromium, environment: nil, arguments: [without])
+            == "started without --force-renderer-accessibility")
+        // Words that only contain the switch don't count.
+        #expect(AccessibilitySettings.missing(engine: .chromium, environment: nil,
+                                              arguments: [without + " https://site.example/?q=--force-renderer-accessibility"])
+            == "started without --force-renderer-accessibility")
+        #expect(LinuxBrowsers.isHelper(arguments: ["/usr/lib/ardia/ardia --type=renderer --enable-features=X"]))
+    }
+
     @Test func theEnvironmentIsReadFromNulSeparatedPairs() {
         let data = Data("A=1\0EMPTY=\0WITH=eq=uals\0junk\0".utf8)
         #expect(AccessibilitySettings.environment(data) == ["A": "1", "EMPTY": "", "WITH": "eq=uals"])
@@ -50,6 +66,7 @@ import Testing
         var watch = LinuxBrowserBackstop()
         watch.exists = { engines.contains($0) }
         watch.arguments = { args[$0] ?? [] }
+        watch.installedByRoot = { _ in true }
         let (browsers, mains) = watch.prepare(offered, processes: processes, notBrowsers: [])
         #expect(Set(mains.keys) == [10, 20, 50])
         #expect(mains[20] == CodeIdentity(identifier: "/usr/lib/chromium/chromium"))
@@ -58,6 +75,27 @@ import Testing
         // The user's not-a-browser list wins.
         let (_, listed) = watch.prepare(offered, processes: processes, notBrowsers: ["fox"])
         #expect(Set(listed.keys) == [20, 50])
+    }
+
+    @Test func firefoxsCrashHelperIsNoSecondBrowserButARenamedCopyIs() throws {
+        let config = Configuration(blocks: [Block(name: "News", web: ["site.example/news"])])
+        let policy = EffectivePolicy(configuration: config, at: Date(), usage: [:], allowancesSuspended: true, clock: WeekClock())
+        let offered = try #require(BrowserBackstop(agentSilent: true, policy: policy, reportedIDs: []))
+        // Firefox 162 from Arch keeps `crashhelper` running beside `libxul.so`; the user's copy of Firefox under that
+        // name lies in a folder the user can write.
+        let paths: [Int32: String] = [10: "/usr/lib/firefox/firefox", 11: "/usr/lib/firefox/crashhelper",
+                                      12: "/usr/lib/firefox/firefox", 20: "/home/u/fox/crashhelper"]
+        let args: [Int32: [String]] = [10: ["/usr/lib/firefox/firefox"], 11: ["/usr/lib/firefox/crashhelper", "10", "3", "4"],
+                                       12: ["/usr/lib/firefox/firefox -contentproc -isForBrowser 10 tab"],
+                                       20: ["/home/u/fox/crashhelper"]]
+        var watch = LinuxBrowserBackstop()
+        watch.exists = { ["/usr/lib/firefox/libxul.so", "/home/u/fox/libxul.so"].contains($0) }
+        watch.arguments = { args[$0] ?? [] }
+        watch.installedByRoot = { $0.hasPrefix("/usr/") }
+        let (browsers, mains) = watch.prepare(offered, processes: paths.map { ProcessEntry(pid: $0.key, uid: 1000, path: $0.value) },
+                                              notBrowsers: [])
+        #expect(Set(mains.keys) == [10, 20])
+        #expect(browsers.reportedIDs == ["/usr/lib/firefox/firefox", "/home/u/fox/crashhelper"])
     }
 
     /// The actions the daemon's backstop takes for `processes` while the agent is silent under a path block.

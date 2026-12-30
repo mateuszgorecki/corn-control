@@ -33,9 +33,38 @@ public enum LinuxBrowsers {
     /// processes rewrite their command line into one string, so the words of every argument count.
     public static func isHelper(arguments: [String]) -> Bool {
         let words = arguments.flatMap { $0.split(separator: " ") }
-        // Chromium's crash reporter is a program of its own next to the browser, and outlives it.
-        if let program = words.first, program.hasSuffix("crashpad_handler") { return true }
         return words.dropFirst().contains { $0 == "-contentproc" || $0.hasPrefix("--type=") }
+    }
+
+    /// Programs of their own that Firefox, Zen and Chromium browsers ship beside the engine and run next to the
+    /// browser or after it (crash helpers and reporters, sandbox helpers, graphics tests, updaters), as the current
+    /// Arch packages (`firefox`, `chromium`, `vivaldi`) and the archives of `zen-browser-bin` and `ardia-bin` name
+    /// them. Chromium's crash handler (`chrome_crashpad_handler`) is told by its name's end wherever it is.
+    public static let helperPrograms: Set<String> = [
+        "crashhelper", "crashreporter", "pingsender", "gfxtest", "updater", "chrome-sandbox", "vivaldi-sandbox",
+        "ardia-update-verify",
+    ]
+
+    /// Whether `executable` (the real path of a process's executable, never its command line) is a helper program
+    /// a browser ships beside its engine, not a browser: Chromium's crash handler, or one of `helperPrograms` that
+    /// `installedByRoot` says only root could have put there. So a copy of a browser renamed to a helper's name in a
+    /// folder the user can write still counts as a browser.
+    public static func isHelperProgram(executable: String,
+                                       installedByRoot: (String) -> Bool = LinuxBrowsers.installedByRoot) -> Bool {
+        let name = (executable as NSString).lastPathComponent
+        if name.hasSuffix("crashpad_handler") { return true }
+        return helperPrograms.contains(name) && installedByRoot(executable)
+    }
+
+    /// Whether the file at `path` and its folder belong to root and nobody else may write them (a package's files).
+    public static func installedByRoot(_ path: String) -> Bool {
+        let fm = FileManager.default
+        return [path, (path as NSString).deletingLastPathComponent].allSatisfy { item in
+            guard let attributes = try? fm.attributesOfItem(atPath: item),
+                  let owner = attributes[.ownerAccountID] as? NSNumber, let mode = attributes[.posixPermissions] as? NSNumber
+            else { return false }
+            return owner.intValue == 0 && mode.intValue & 0o022 == 0
+        }
     }
 
     /// Whether the user listed the browser as not a browser (`Configuration.notBrowsers`): by its executable's

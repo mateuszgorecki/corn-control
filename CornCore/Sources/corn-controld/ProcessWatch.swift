@@ -10,10 +10,11 @@ import Glibc
 /// by the daemon itself: `DesktopFolders`), or one the agent last reported, unless the user listed it as not a
 /// browser by path, file name or desktop ID: that list wins over an earlier report too. It is named by its
 /// executable's path, the code identity the core's backstop matches. Helper processes (content processes, renderers)
-/// are left alone: they end with the browser.
+/// and the helper programs browsers ship beside the engine (`LinuxBrowsers.isHelperProgram`) are left alone.
 struct LinuxBrowserBackstop {
     private var engines: [String: LinuxBrowserEngine?] = [:]
     var exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    var installedByRoot: (String) -> Bool = LinuxBrowsers.installedByRoot
     var arguments: (Int32) -> [String] = { pid in
         guard let data = FileManager.default.contents(atPath: "/proc/\(pid)/cmdline") else { return [] }
         return data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
@@ -31,7 +32,8 @@ struct LinuxBrowserBackstop {
         }
         for p in processes where !p.isUnlinked {
             let reported = browsers.reportedIDs.contains(p.path)
-            guard reported || LinuxBrowsers.isBrowser(executable: p.path, engine: engine(p.path), desktop: desktop, notBrowsers: notBrowsers)
+            guard reported || LinuxBrowsers.isBrowser(executable: p.path, engine: engine(p.path), desktop: desktop, notBrowsers: notBrowsers),
+                  !LinuxBrowsers.isHelperProgram(executable: p.path, installedByRoot: installedByRoot)
             else { continue }
             let args = arguments(p.pid)
             guard !args.isEmpty, !LinuxBrowsers.isHelper(arguments: args) else { continue }

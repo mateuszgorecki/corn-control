@@ -22,11 +22,59 @@ import Testing
         #expect(LinuxBrowsers.isHelper(arguments: ["/usr/lib/chromium/chromium", "--type=renderer", "--lang=en"]))
         #expect(LinuxBrowsers.isHelper(arguments: ["/usr/lib/chromium/chromium --type=zygote --no-sandbox"]))
         #expect(LinuxBrowsers.isHelper(arguments: ["/opt/fox/fox -contentproc -isForBrowser -prefsLen 1 tab"]))
-        #expect(LinuxBrowsers.isHelper(arguments: ["/usr/lib/chromium/chrome_crashpad_handler", "--monitor-self"]))
         #expect(!LinuxBrowsers.isHelper(arguments: ["/usr/lib/chromium/chromium", "--force-renderer-accessibility"]))
         #expect(!LinuxBrowsers.isHelper(arguments: ["/opt/fox/fox", "https://site.example/?a=--type=x"]))
         // The program's own name never counts as a switch.
         #expect(!LinuxBrowsers.isHelper(arguments: ["--type=odd-name"]))
+    }
+
+    /// The files of the current Arch packages (`firefox` 162, `chromium`) and of the archives `zen-browser-bin` and
+    /// `ardia-bin` install, executables and the engine's marks.
+    static let layouts: [String: [String]] = [
+        "/usr/lib/firefox": ["firefox", "crashhelper", "crashreporter", "pingsender", "gfxtest", "libxul.so", "omni.ja"],
+        "/opt/zen-browser-bin": ["zen", "zen-bin", "updater", "pingsender", "gfxtest", "libxul.so"],
+        "/usr/lib/chromium": ["chromium", "chrome_crashpad_handler", "chrome-sandbox", "resources.pak",
+                              "chrome_100_percent.pak", "v8_context_snapshot.bin"],
+        "/usr/lib/ardia": ["ardia", "ardia-launch", "chrome", "ardia-update", "ardia-update-verify", "chrome_crashpad_handler",
+                           "chrome-sandbox", "libardia_app.so", "resources.pak", "chrome_100_percent.pak", "v8_context_snapshot.bin"],
+    ]
+
+    @Test func theHelpersBrowsersShipBesideTheEngineAreNoBrowsers() {
+        let files = Set(Self.layouts.flatMap { folder, names in names.map { folder + "/" + $0 } })
+        let browsers: Set<String> = ["/usr/lib/firefox/firefox", "/opt/zen-browser-bin/zen-bin", "/usr/lib/chromium/chromium",
+                                     "/usr/lib/ardia/ardia"]
+        let helpers: Set<String> = [
+            "/usr/lib/firefox/crashhelper", "/usr/lib/firefox/crashreporter", "/usr/lib/firefox/pingsender", "/usr/lib/firefox/gfxtest",
+            "/opt/zen-browser-bin/updater", "/opt/zen-browser-bin/pingsender", "/opt/zen-browser-bin/gfxtest",
+            "/usr/lib/chromium/chrome_crashpad_handler", "/usr/lib/chromium/chrome-sandbox",
+            "/usr/lib/ardia/chrome_crashpad_handler", "/usr/lib/ardia/chrome-sandbox", "/usr/lib/ardia/ardia-update-verify",
+        ]
+        for program in browsers.union(helpers) {
+            // Every one of them sits beside the engine: only its name tells the helper.
+            #expect(LinuxBrowsers.engine(executable: program, exists: files.contains) != nil, "\(program)")
+            #expect(LinuxBrowsers.isHelperProgram(executable: program, installedByRoot: { _ in true }) == helpers.contains(program),
+                    "\(program)")
+        }
+        // A copy of a browser renamed to a helper's name, in a folder the user can write, is still a browser; only
+        // Chromium's crash handler is told by its name alone, as before.
+        #expect(!LinuxBrowsers.isHelperProgram(executable: "/home/u/fox/crashhelper", installedByRoot: { _ in false }))
+        #expect(!LinuxBrowsers.isHelperProgram(executable: "/home/u/zen/updater", installedByRoot: { _ in false }))
+        #expect(LinuxBrowsers.isHelperProgram(executable: "/home/u/chromium/chrome_crashpad_handler", installedByRoot: { _ in false }))
+        // The command line (`argv[0]`) no longer makes a crash handler: a browser started under that name is one.
+        #expect(!LinuxBrowsers.isHelper(arguments: ["/usr/lib/chromium/chrome_crashpad_handler", "--monitor-self"]))
+    }
+
+    @Test func onlyAFileAndFolderNobodyButRootMayWriteCountAsInstalledByRoot() throws {
+        // Executables are read through /proc/PID/exe, with every symlink resolved.
+        #expect(LinuxBrowsers.installedByRoot(URL(fileURLWithPath: "/usr/bin/env").resolvingSymlinksInPath().path))
+        #expect(!LinuxBrowsers.installedByRoot("/tmp"), "a folder everyone may write")
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let copy = folder.appendingPathComponent("crashhelper").path
+        #expect(FileManager.default.createFile(atPath: copy, contents: Data("#!/bin/sh\n".utf8), attributes: [.posixPermissions: 0o755]))
+        #expect(getuid() == 0 || !LinuxBrowsers.installedByRoot(copy))
+        #expect(!LinuxBrowsers.installedByRoot(folder.path + "/missing"))
     }
 
     @Test func aBrowserIsOnAnEngineOrRegisteredForWebLinksAndNotListed() {

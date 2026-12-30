@@ -97,7 +97,8 @@ public final class BrowserScanner {
             let executable = exe.hasSuffix(" (deleted)") ? String(exe.dropLast(10)) : exe
             let engine = engine(of: executable)
             guard engine != nil || desktop[executable] != nil else { continue }
-            guard LinuxBrowsers.isBrowser(executable: executable, engine: engine, desktop: desktop, notBrowsers: notBrowsers) else { continue }
+            guard LinuxBrowsers.isBrowser(executable: executable, engine: engine, desktop: desktop, notBrowsers: notBrowsers),
+                  !LinuxBrowsers.isHelperProgram(executable: executable) else { continue }
             guard let started = ProcessStart.ticks(pid) else { continue }
             let environ = (try? Data(contentsOf: URL(fileURLWithPath: "/proc/\(pid)/environ"))).map(AccessibilitySettings.environment)
             let missing = AccessibilitySettings.missing(engine: engine, environment: environ, arguments: arguments)
