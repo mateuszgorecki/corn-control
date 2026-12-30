@@ -28,6 +28,32 @@ cornctl status
 `--set-owner` writes the one user besides root the daemon serves to `/var/lib/corn-control/owner` (root only).
 Configurations exported on macOS import here (`cornctl import --from FILE`).
 
+## The window
+
+`corn-control` is a GTK 4 and libadwaita window for the blocks and locks: the list with each block's switch, summary,
+activity and lock, the editor (sites, exceptions, apps, schedule, breaks and allowances, the lock), and the unlock
+dialog. It is one more client of the daemon, like `cornctl`: the daemon decides what is allowed, the window shows its
+answers. While it is open it asks the daemon for the state every 2 s; closed, it doesn't run at all.
+
+It needs GTK 4 and libadwaita with their headers to build: `sudo pacman -S --needed gtk4 libadwaita` on Arch-based
+systems, `sudo apt install libgtk-4-dev libadwaita-1-dev` on Debian or Ubuntu. The package builds the window only
+where `/usr/include/libadwaita-1/adwaita.h` exists; `CORN_GTK=1` asks for it anyway (a build then fails without the
+headers) and `CORN_GTK=0` leaves it out.
+
+```sh
+cd CornCore && swift build -c release --product corn-control
+sudo install -m 755 .build/release/corn-control /usr/local/bin/
+sudo install -Dm 644 ../Linux/pl.mateusz.corncontrol.desktop /usr/local/share/applications/pl.mateusz.corncontrol.desktop
+sudo install -Dm 644 ../Linux/pl.mateusz.corncontrol.svg /usr/local/share/icons/hicolor/scalable/apps/pl.mateusz.corncontrol.svg
+corn-control                    # or from the launcher; a second start raises the open window
+corn-control --dev DIR          # talks to a dev daemon (`corn-controld --dev DIR`)
+```
+
+The window uses the system's light or dark style. Apps added from the launcher's list become rules for the
+program the entry starts (`Exec`, followed through links); entries started through a sandbox or a helper (Flatpak,
+Snap, `env`, a shell, `gtk-launch`, `xdg-open`, …) aren't listed, since closing the helper closes nothing. Rules
+that don't close anything on Linux (a folder the whole system shares, a macOS app) say so in the editor.
+
 ## Files
 
 | Path | What |
@@ -383,6 +409,14 @@ session.
 - `swift test` in `CornCore` runs the unit tests (`CornLinuxTests` on Linux).
 - `Linux/live-test.sh` builds both executables and runs the daemon as root in a throwaway, unprivileged Docker
   container with an owner and a third user.
+- `Linux/window-test.sh [--shots DIR]` is the window's live test, headless in a throwaway container of the GTK image
+  (`Linux/gtk.Dockerfile`, tag `corn-control-swift:6.4-gtk`): Xvfb at 1366×768, the accessibility bus and a dev
+  daemon. `Linux/window-test.py` drives the real window over AT-SPI with real key presses and clicks: it creates,
+  edits, locks with random text, is refused, unlocks by typing, locks again and deletes a block, each step checked
+  with `cornctl`; every paste route into the unlock field (Ctrl+V, Shift+Insert, middle click, the context menu, drag
+  and drop) is refused while Polish letters are typed; the daemon going away and coming back, the agent line, a
+  second start, the keyboard and closing are checked too. With `--shots` it leaves screenshots of the list, the
+  editor and the unlock dialog, light and dark.
 - `Linux/verify-unit.sh` checks the units (the agent's as a user unit) with `systemd-analyze verify` without
   installing them, and the environment file's lines.
 - `Linux/vm-test.sh ISO [OUT]` is the live test of DNS filters and the firewall on a real systemd system: it boots

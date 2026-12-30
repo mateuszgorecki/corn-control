@@ -154,6 +154,8 @@ public final class IdleWatch: @unchecked Sendable {
 /// that long; again after a failure.
 public final class LoginWatch: @unchecked Sendable {
     public var recheck: TimeInterval = 60
+    /// The clock the recheck's deadline is kept on (tests).
+    var now: @Sendable () -> Date = { Date() }
 
     public init() {}
 
@@ -195,9 +197,11 @@ public final class LoginWatch: @unchecked Sendable {
             var owner = try Self.owner(bus)
             var state = try Self.read(bus, session, owner: owner)
             handler(state)
-            var checked = Date()
+            var checked = now()
             while true {
-                if let signal = try bus.nextSignal(timeout: recheck) {
+                // Only the time left until the next look: signals must not push it back.
+                let left = max(0, recheck - abs(now().timeIntervalSince(checked)))
+                if let signal = try bus.nextSignal(timeout: left) {
                     let before = state
                     if signal.sender == Self.busName, signal.interface == Self.busName, signal.member == "NameOwnerChanged",
                        signal.arguments.count == 3, signal.arguments[0].string == Self.login {
@@ -213,8 +217,8 @@ public final class LoginWatch: @unchecked Sendable {
                     }
                     if state != before { handler(state) }
                 }
-                if abs(Date().timeIntervalSince(checked)) >= recheck {
-                    checked = Date()
+                if abs(now().timeIntervalSince(checked)) >= recheck {
+                    checked = now()
                     guard try Self.displaySession(bus) == session else { return "the user's graphical session changed" }
                     let before = state
                     state = try Self.read(bus, session, owner: owner)

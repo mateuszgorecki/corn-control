@@ -141,8 +141,5 @@ struct UnlockSheet: View {
     /// Tallest the challenge region gets before it scrolls.
     static let challengeHeight: CGFloat = 240
 
-    static func countdown(_ seconds: TimeInterval) -> String {
-        let s = max(0, Int(seconds.rounded(.up)))
-        return String(format: "%d:%02d", s / 60, s % 60)
-    }
+    static func countdown(_ seconds: TimeInterval) -> String { BlockText.countdown(seconds) }
 }

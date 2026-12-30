@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=corn-control
+GenericName=Blocks and locks
+Comment=See and change corn-control's blocks and locks
+Exec=corn-control
+Icon=pl.mateusz.corncontrol
+Terminal=false
+Categories=Utility;GTK;
+Keywords=block;lock;focus;
+StartupNotify=true
+DBusActivatable=false

@@ -96,21 +96,11 @@ struct BlockRow: View {
         .padding(.vertical, 4)
     }
 
-    private var summary: String {
-        var parts: [String] = []
-        if !block.web.isEmpty { parts.append("\(block.web.count) site\(block.web.count == 1 ? "" : "s")") }
-        if !block.apps.isEmpty { parts.append("\(block.apps.count) app\(block.apps.count == 1 ? "" : "s")") }
-        parts.append(block.mode == .continuous ? "continuous" : Describe.segments(block.segments).joined(separator: "; "))
-        parts.append("lock: \(Describe.lock(block.lock))")
-        return parts.joined(separator: " · ")
-    }
+    private var summary: String { BlockText.summary(block) }
 
-    /// What the block does now and what happens next, one line each. While an update is `updating` the daemon,
-    /// a status without the next change (a daemon from before it) says so instead.
+    /// What the block does now and what happens next, one line each (`BlockText.activity`).
     static func activityText(_ s: BlockStatus, now: Date, updating: Bool = false, separator: String = "\n") -> String {
-        var lines = StatusText.activity(s, now: now, calendar: .current)
-        if updating, s.next == nil, s.activity != .disabled { lines.append("next change: finishing the update…") }
-        return lines.joined(separator: separator)
+        BlockText.activity(s, now: now, calendar: .current, updating: updating, separator: separator)
     }
 
     static func lockText(_ l: BlockStatus.LockStatus, now: Date) -> String {
