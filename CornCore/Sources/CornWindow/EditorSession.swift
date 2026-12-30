@@ -7,6 +7,8 @@ import Foundation
 /// without reopening). Whether a change is allowed stays the daemon's decision.
 public struct EditorSession: Sendable {
     public var draft: BlockDraft
+    /// The draft as the editor opened it: closing an editor whose draft differs throws work away.
+    public let opened: BlockDraft
     public let isNew: Bool
     /// The daemon's refusal or failure of the last request, shown above the buttons.
     public var daemonError: String?
@@ -17,12 +19,24 @@ public struct EditorSession: Sendable {
 
     public init(new: Void = ()) {
         draft = BlockDraft()
+        opened = draft
         isNew = true
     }
 
     public init(editing block: Block) {
         draft = BlockDraft(block)
+        opened = draft
         isNew = false
+    }
+
+    /// The form takes input: not while a request is on its way, so what it sends is what the form shows (a draft
+    /// changed meanwhile would be thrown away when a save closes the editor). The answer makes it editable again.
+    public var editable: Bool { !busy }
+
+    /// Cancel and Escape ask before closing: the draft was changed, or rules are typed in a box (`typed`) but not
+    /// added yet.
+    public func asksBeforeClosing(typed: [RuleInput]) -> Bool {
+        draft != opened || typed.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     // MARK: What the state says about the block

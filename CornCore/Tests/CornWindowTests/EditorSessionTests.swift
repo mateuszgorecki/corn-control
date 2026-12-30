@@ -106,6 +106,39 @@ import Testing
         #expect(editor.lockAgainRequest == .lock(block: saved.id.uuidString))
     }
 
+    @Test func theFormWaitsForTheAnswerAndKeepsTheDraft() {
+        var editor = EditorSession(editing: saved)
+        editor.draft.name = "Deep focus"
+        #expect(editor.editable)
+        editor.busy = true
+        #expect(!editor.editable)
+        // A failed answer makes the form editable again, the draft as it was sent.
+        _ = editor.answered(.unreachable("gone"), to: .save)
+        #expect(editor.editable && editor.draft.name == "Deep focus")
+        editor.busy = true
+        _ = editor.answered(.reply(.refused("Focus is locked")), to: .delete)
+        #expect(editor.editable && editor.draft.name == "Deep focus")
+    }
+
+    @Test func closingAsksOnlyWhenSomethingWouldBeLost() {
+        var editor = EditorSession(editing: saved)
+        #expect(!editor.asksBeforeClosing(typed: [RuleInput(), RuleInput()]))
+        var typed = RuleInput()
+        typed.typed("pending.test")
+        #expect(editor.asksBeforeClosing(typed: [RuleInput(), typed]))
+        typed.typed(" \n")
+        #expect(!editor.asksBeforeClosing(typed: [typed]))
+        editor.draft.name = "Deep focus"
+        #expect(editor.asksBeforeClosing(typed: []))
+        // Changed back: nothing is lost.
+        editor.draft.name = saved.name
+        #expect(!editor.asksBeforeClosing(typed: []))
+        var new = EditorSession()
+        #expect(!new.asksBeforeClosing(typed: []))
+        new.draft.name = "N"
+        #expect(new.asksBeforeClosing(typed: []))
+    }
+
     @Test func aNewBlockNeedsANameAndValidFields() {
         var editor = EditorSession()
         let s = state(.none)

@@ -9,7 +9,11 @@ import Foundation
 ///
 /// The draft is the editor's own: a refresh redraws what the daemon says (the banner, which choices are offered)
 /// and never a field the user types in. The form is rebuilt only when its shape changes (a rule added, a choice
-/// that shows other fields, the block locked or unlocked).
+/// that shows other fields, the block locked or unlocked); the focus and the text cursor go back where they were.
+/// While a request is on its way the form takes no input. Cancel and Escape ask before throwing a changed draft
+/// away.
+///
+/// Signal handlers hold the dialog weakly: GTK may emit a signal after `closed`, when the window has let it go.
 final class EditorDialog {
     let widget: Widget
     private unowned let window: MainWindow
@@ -28,7 +32,8 @@ final class EditorDialog {
     private let delete: Widget
     private let save: Widget
 
-    /// Redraws one control from the session; set while the form is built.
+    /// Redraws one control from the session; set while the form is built. Only `sync()` calls them, so they may hold
+    /// the dialog unowned.
     private var syncers: [() -> Void] = []
     /// Controls that can hold the focus, by a key that survives a rebuild.
     private var keyed: [String: Widget] = [:]
@@ -89,11 +94,14 @@ final class EditorDialog {
         adw_dialog_set_child(c(widget), toolbar)
         adw_dialog_set_default_widget(c(widget), save)
 
-        on(save, "clicked") { [unowned self] in send(.save) }
-        on(cancel, "clicked") { [unowned self] in adw_dialog_close(c(widget)) }
-        on(delete, "clicked") { [unowned self] in confirmDelete() }
-        on(errorUnlock, "clicked") { [unowned self] in window.openUnlock(session.draft.id) }
-        onPointer(banner, "button-clicked") { [unowned self] _ in
+        on(save, "clicked") { [weak self] in self?.send(.save) }
+        // Closes, or asks first through `close-attempt` when the draft was changed (as Escape does).
+        on(cancel, "clicked") { [weak self] in if let self { adw_dialog_close(c(widget)) } }
+        on(widget, "close-attempt") { [weak self] in self?.confirmDiscard() }
+        on(delete, "clicked") { [weak self] in self?.confirmDelete() }
+        on(errorUnlock, "clicked") { [weak self] in self.map { $0.window.openUnlock($0.session.draft.id) } }
+        on(banner, "button-clicked") { [weak self] in
+            guard let self else { return }
             switch session.banner(state) {
             case .locked?: window.openUnlock(session.draft.id)
             case .unlocked?: send(.lockAgain)
@@ -118,6 +126,7 @@ final class EditorDialog {
     // MARK: Requests
 
     private func send(_ sent: EditorSession.Sent) {
+        let focus = focused()
         let request: DaemonRequest?
         switch sent {
         case .save: request = session.canSave(state) ? session.saveRequest : nil
@@ -132,7 +141,9 @@ final class EditorDialog {
             if session.answered(outcome, to: sent) {
                 adw_dialog_force_close(c(widget))
             } else {
+                // The form takes input again, the draft as it was sent; the focus goes back where it was.
                 render()
+                restore(focus)
             }
         }
     }
@@ -145,9 +156,24 @@ final class EditorDialog {
         adw_alert_dialog_set_response_appearance(c(alert), "delete", ADW_RESPONSE_DESTRUCTIVE)
         adw_alert_dialog_set_default_response(c(alert), "cancel")
         adw_alert_dialog_set_close_response(c(alert), "cancel")
-        onPointer(alert, "response") { [unowned self] response in
-            guard let response, String(cString: response.assumingMemoryBound(to: CChar.self)) == "delete" else { return }
+        onPointer(alert, "response") { [weak self] response in
+            guard let self, let response, String(cString: response.assumingMemoryBound(to: CChar.self)) == "delete" else { return }
             send(.delete)
+        }
+        adw_dialog_present(c(alert), widget)
+    }
+
+    /// Cancel or Escape on a changed draft: discard it, or keep editing.
+    private func confirmDiscard() {
+        let alert = adw_alert_dialog_new("Discard changes?", "What you changed in this block hasn't been saved.")!
+        adw_alert_dialog_add_response(c(alert), "keep", "_Keep Editing")
+        adw_alert_dialog_add_response(c(alert), "discard", "_Discard")
+        adw_alert_dialog_set_response_appearance(c(alert), "discard", ADW_RESPONSE_DESTRUCTIVE)
+        adw_alert_dialog_set_default_response(c(alert), "keep")
+        adw_alert_dialog_set_close_response(c(alert), "keep")
+        onPointer(alert, "response") { [weak self] response in
+            guard let self, let response, String(cString: response.assumingMemoryBound(to: CChar.self)) == "discard" else { return }
+            adw_dialog_force_close(c(widget))
         }
         adw_dialog_present(c(alert), widget)
     }
@@ -161,7 +187,7 @@ final class EditorDialog {
         switch session.banner(state) {
         case .locked?:
             adw_banner_set_title(banner, "Locked — you can only make this block stricter.")
-            adw_banner_set_button_label(banner, "Unlock…")
+            adw_banner_set_button_label(banner, session.busy ? nil : "Unlock…")
         case .unlocked?:
             adw_banner_set_title(banner, "Unlocked — you can loosen this block until you lock it again.")
             adw_banner_set_button_label(banner, session.busy ? nil : "Lock again")
@@ -169,6 +195,8 @@ final class EditorDialog {
             break
         }
         adw_banner_set_revealed(banner, session.banner(state) == nil ? 0 : 1)
+        sensitive(scroll, session.editable)
+        adw_dialog_set_can_close(c(widget), session.asksBeforeClosing(typed: [sites, exceptions]) ? 0 : 1)
         for f in syncers { f() }
 
         removeChildren(problems)
@@ -188,9 +216,9 @@ final class EditorDialog {
         sensitive(save, session.canSave(state))
     }
 
-    /// Builds the form anew from the draft, keeping the scroll position and the focused control.
+    /// Builds the form anew from the draft, keeping the scroll position, the focused control and its text cursor.
     private func rebuild() {
-        let focusKey = focusedKey()
+        let focus = focused()
         let adjustment = gtk_scrolled_window_get_vadjustment(c(scroll))
         let position = adjustment.map { gtk_adjustment_get_value($0) } ?? 0
         builtLocked = session.stricter(state) != nil
@@ -203,22 +231,39 @@ final class EditorDialog {
         append(form, apps())
         append(form, schedule())
         append(form, lockGroup())
+        // At once, so a key pressed next goes into the new control; again once it is shown, should it not have
+        // taken the focus before.
+        restore(focus)
         onMain { [weak self] in
             guard let self else { return }
             if let adjustment { gtk_adjustment_set_value(adjustment, position) }
-            if let focusKey, let target = keyed[focusKey] { gtk_widget_grab_focus(target) }
+            restore(focus)
         }
     }
 
-    /// The key of the control holding the focus, if it is one of the form's.
-    private func focusedKey() -> String? {
-        guard let root = gtk_widget_get_root(widget), let focus = gtk_root_get_focus(root) else { return nil }
-        return keyed.first { $0.value == focus || gtk_widget_is_ancestor(focus, $0.value) != 0 }?.key
+    /// The control holding the focus, by its key that survives a rebuild, and where the text cursor was in it.
+    private struct Focus {
+        let key: String
+        let cursor: Int32
+    }
+
+    /// Where the focus is, if in one of the form's controls.
+    private func focused() -> Focus? {
+        guard let root = gtk_widget_get_root(widget), let focus = gtk_root_get_focus(root),
+              let key = keyed.first(where: { $0.value == focus || gtk_widget_is_ancestor(focus, $0.value) != 0 })?.key
+        else { return nil }
+        return Focus(key: key, cursor: cc_cursor(focus))
+    }
+
+    /// Puts the focus back into the control `focus` names, unless it is there already.
+    private func restore(_ focus: Focus?) {
+        guard let focus, let target = keyed[focus.key], cc_focus_within(widget, target) == 0 else { return }
+        cc_focus(target, focus.cursor)
     }
 
     /// Changes the draft from a control and redraws; `shape` rebuilds the form (the change shows other fields).
     private func edit(shape: Bool = false, _ change: (inout BlockDraft) -> Void) {
-        guard !quiet else { return }
+        guard !quiet, session.editable else { return }
         change(&session.draft)
         if shape { rebuild() }
         sync()
@@ -254,7 +299,7 @@ final class EditorDialog {
     private func loosens(_ part: BlockPart) -> Widget {
         let text = label("This loosens a locked block", ["error"])
         gtk_widget_set_hexpand(text, 1)
-        let unlock = button("Unlock…", name: "Unlock to loosen \(part.rawValue)") { [unowned self] in window.openUnlock(session.draft.id) }
+        let unlock = button("Unlock…", name: "Unlock to loosen \(part.rawValue)") { [weak self] in self.map { $0.window.openUnlock($0.session.draft.id) } }
         let line = box(false, spacing: 12, [text, unlock])
         syncers.append { [unowned self] in show(line, session.loosened(state).contains(part)) }
         return line
@@ -263,10 +308,10 @@ final class EditorDialog {
     // MARK: Parts
 
     private func basics() -> Widget {
-        let name = keep("name", entry(session.draft.name, name: "Name") { [unowned self] text in edit { $0.name = text } })
+        let name = keep("name", entry(session.draft.name, name: "Name") { [weak self] text in self?.edit { $0.name = text } })
         gtk_widget_set_hexpand(name, 1)
         let nameRow = box(false, spacing: 12, [label("Name", wrap: false), name])
-        let enabled = LabeledSwitch("On") { [unowned self] on in edit { $0.enabled = on } }
+        let enabled = LabeledSwitch("On") { [weak self] on in self?.edit { $0.enabled = on } }
         keyed["enabled"] = enabled.toggle
         syncers.append { [unowned self] in
             enabled.update(session.draft.enabled, offered: session.offers(state) { $0.enabled.toggle() })
@@ -279,7 +324,8 @@ final class EditorDialog {
         let list = exceptions ? session.draft.exceptions : session.draft.web
         var children: [Widget] = []
         for rule in list {
-            let remove = button("Remove", name: "Remove \(kind) \(rule.pattern)") { [unowned self] in
+            let remove = button("Remove", name: "Remove \(kind) \(rule.pattern)") { [weak self] in
+                guard let self else { return }
                 edit(shape: true) { d in if exceptions { d.exceptions.removeAll { $0 == rule } } else { d.web.removeAll { $0 == rule } } }
             }
             syncers.append { [unowned self] in sensitive(remove, session.offersRemoving(rule, exceptions: exceptions, state)) }
@@ -300,7 +346,8 @@ final class EditorDialog {
         gtk_scrolled_window_set_min_content_height(c(frame), 52)
         gtk_widget_add_css_class(frame, "card")
         gtk_widget_set_hexpand(frame, 1)
-        let add = button("Add", name: exceptions ? "Add exceptions" : "Add sites") { [unowned self] in
+        let add = button("Add", name: exceptions ? "Add exceptions" : "Add sites") { [weak self] in
+            guard let self else { return }
             if exceptions { self.exceptions.add(to: &session.draft, exceptions: true) } else { sites.add(to: &session.draft, exceptions: false) }
             rebuild()
             sync()
@@ -308,10 +355,14 @@ final class EditorDialog {
         gtk_widget_set_valign(add, GTK_ALIGN_END)
         let inputRow = box(false, spacing: 8, [w(keep(exceptions ? "exceptions.input" : "sites.input", frame)), add])
         let problemsBox = box(true, spacing: 2)
-        on(buffer, "changed") { [unowned self] in
+        on(buffer, "changed") { [weak self] in
+            guard let self else { return }
             var start = GtkTextIter(), end = GtkTextIter()
             gtk_text_buffer_get_bounds(buffer, &start, &end)
-            let text = String(cString: gtk_text_buffer_get_text(buffer, &start, &end, 0))
+            // The buffer's text is a copy that is ours to free.
+            guard let chars = gtk_text_buffer_get_text(buffer, &start, &end, 0) else { return }
+            let text = String(cString: chars)
+            g_free(chars)
             if exceptions { self.exceptions.typed(text) } else { sites.typed(text) }
             sync()
         }
@@ -334,13 +385,13 @@ final class EditorDialog {
         var children: [Widget] = []
         for app in session.draft.apps {
             let title = Describe.app(app)
-            let remove = button("Remove", name: "Remove app \(title)") { [unowned self] in edit(shape: true) { $0.apps.removeAll { $0 == app } } }
+            let remove = button("Remove", name: "Remove app \(title)") { [weak self] in self?.edit(shape: true) { $0.apps.removeAll { $0 == app } } }
             syncers.append { [unowned self] in sensitive(remove, session.offersRemoving(app, state)) }
             children.append(row(title, subtitle: EditorSession.appNote(app), [remove]))
         }
-        let addApp = keep("apps.addApp", button("Add App…", name: "Add App") { [unowned self] in chooseApp() })
-        let addFile = keep("apps.addBinary", button("Add Executable…", name: "Add Executable") { [unowned self] in chooseFile(folder: false) })
-        let addFolder = keep("apps.addFolder", button("Add Folder…", name: "Add Folder") { [unowned self] in chooseFile(folder: true) })
+        let addApp = keep("apps.addApp", button("Add App…", name: "Add App") { [weak self] in self?.chooseApp() })
+        let addFile = keep("apps.addBinary", button("Add Executable…", name: "Add Executable") { [weak self] in self?.chooseFile(folder: false) })
+        let addFolder = keep("apps.addFolder", button("Add Folder…", name: "Add Folder") { [weak self] in self?.chooseFile(folder: true) })
         let problem = label(appProblem ?? "", ["error", "caption"])
         show(problem, appProblem != nil)
         let below = box(true, spacing: 6, [box(false, spacing: 8, [addApp, addFile, addFolder]), problem, loosens(.apps)])
@@ -385,7 +436,8 @@ final class EditorDialog {
     }
 
     private func schedule() -> Widget {
-        let mode = ChoiceRow(name: "When", choices: [("Always", BlockMode.continuous), ("On a schedule", .scheduled)]) { [unowned self] m in
+        let mode = ChoiceRow(name: "When", choices: [("Always", BlockMode.continuous), ("On a schedule", .scheduled)]) { [weak self] m in
+            guard let self else { return }
             edit(shape: true) { $0.mode = m }
         }
         keyed["schedule.mode"] = mode.widget
@@ -395,8 +447,10 @@ final class EditorDialog {
             children.append(breakEditor(.continuous, key: "continuous"))
         } else {
             for i in session.draft.segments.indices { children.append(segment(i)) }
-            children.append(keep("schedule.addSegment", button("Add Segment") { [unowned self] in
-                edit(shape: true) { $0.segments.append(SegmentDraft(day: DayNames.today(window.now))) }
+            children.append(keep("schedule.addSegment", button("Add Segment") { [weak self] in
+                guard let self else { return }
+                let day = DayNames.today(window.now)
+                edit(shape: true) { $0.segments.append(SegmentDraft(day: day)) }
             }))
             children.append(label("On the same day, an end at or before the start ends on the next day; 24:00 is midnight.",
                                   ["dim-label", "caption"]))
@@ -407,20 +461,25 @@ final class EditorDialog {
 
     private func segment(_ i: Int) -> Widget {
         let n = i + 1
-        let day = Choice<Int>(name: "Segment \(n) day", title: { DayNames.full[$0] }) { [unowned self] d in
+        let day = Choice<Int>(name: "Segment \(n) day", title: { DayNames.full[$0] }) { [weak self] d in
+            guard let self else { return }
             edit { $0.segments[i].day = d }
         }
-        let from = entry(session.draft.segments[i].from, name: "Segment \(n) from", chars: 6) { [unowned self] t in
+        let from = entry(session.draft.segments[i].from, name: "Segment \(n) from", chars: 6) { [weak self] t in
+            guard let self else { return }
             edit { $0.segments[i].from = t }
         }
         let endDay = Choice<Int>(name: "Segment \(n) end day",
-                                 title: { [unowned self] a in DayNames.endDay(start: session.draft.segments[i].day, after: a) }) { [unowned self] a in
+                                 title: { [weak self] a in self.map { DayNames.endDay(start: $0.session.draft.segments[i].day, after: a) } ?? "" }) { [weak self] a in
+            guard let self else { return }
             edit { $0.segments[i].endsAfterDays = a }
         }
-        let to = entry(session.draft.segments[i].to, name: "Segment \(n) to", chars: 6) { [unowned self] t in
+        let to = entry(session.draft.segments[i].to, name: "Segment \(n) to", chars: 6) { [weak self] t in
+            guard let self else { return }
             edit { $0.segments[i].to = t }
         }
-        let remove = button("Remove", name: "Remove segment \(n)") { [unowned self] in
+        let remove = button("Remove", name: "Remove segment \(n)") { [weak self] in
+            guard let self else { return }
             let id = session.draft.segments[i].id
             edit(shape: true) { $0.segments.removeAll { $0.id == id } }
         }
@@ -450,7 +509,8 @@ final class EditorDialog {
     private func breakEditor(_ slot: EditorSession.BreakSlot, key: String) -> Widget {
         let what: String
         if case let .segment(i) = slot { what = "Segment \(i + 1) allowance" } else { what = "Allowance" }
-        let allowance = LabeledSwitch(what) { [unowned self] on in
+        let allowance = LabeledSwitch(what) { [weak self] on in
+            guard let self else { return }
             var rule = session.breakRule(slot)
             rule.allowance = on
             edit(shape: true) { EditorSession.set(rule, at: slot, in: &$0) }
@@ -461,12 +521,14 @@ final class EditorDialog {
         }
         var children = [allowance.widget]
         if session.breakRule(slot).allowance {
-            let minutes = entry(session.breakRule(slot).minutes, name: "\(what) minutes", chars: 5) { [unowned self] t in
+            let minutes = entry(session.breakRule(slot).minutes, name: "\(what) minutes", chars: 5) { [weak self] t in
+                guard let self else { return }
                 var rule = session.breakRule(slot)
                 rule.minutes = t
                 edit { EditorSession.set(rule, at: slot, in: &$0) }
             }
-            let reset = Choice<AllowanceReset>(name: "\(what) resets every", title: { $0.rawValue }) { [unowned self] value in
+            let reset = Choice<AllowanceReset>(name: "\(what) resets every", title: { $0.rawValue }) { [weak self] value in
+                guard let self else { return }
                 var rule = session.breakRule(slot)
                 rule.reset = value
                 edit { EditorSession.set(rule, at: slot, in: &$0) }
@@ -480,7 +542,7 @@ final class EditorDialog {
 
     private func lockGroup() -> Widget {
         let kind = ChoiceRow(name: "Lock", choices: [("None", LockDraft.Kind.none), ("Random text", .randomText), ("Delay", .delay)]) {
-            [unowned self] k in edit(shape: true) { $0.lock.kind = k }
+            [weak self] k in self?.edit(shape: true) { $0.lock.kind = k }
         }
         keyed["lock.kind"] = kind.widget
         syncers.append { [unowned self] in kind.update(selected: session.draft.lock.kind) { k in session.offersLock(state) { $0.kind = k } } }
@@ -489,13 +551,14 @@ final class EditorDialog {
         case .none:
             break
         case .randomText:
-            let length = entry(session.draft.lock.textLength, name: "Text length", chars: 5) { [unowned self] t in edit { $0.lock.textLength = t } }
-            let textKind = Choice<TextKind>(name: "Length in", title: { $0 == .characters ? "characters" : "words" }) { [unowned self] k in
+            let length = entry(session.draft.lock.textLength, name: "Text length", chars: 5) { [weak self] t in self?.edit { $0.lock.textLength = t } }
+            let textKind = Choice<TextKind>(name: "Length in", title: { $0 == .characters ? "characters" : "words" }) { [weak self] k in
+                guard let self else { return }
                 edit { $0.lock.textKind = k }
             }
             syncers.append { [unowned self] in textKind.update(session.textKindChoices(state), selected: session.draft.lock.textKind) }
-            let hidden = LabeledSwitch("Hide what I type") { [unowned self] on in edit { $0.lock.hidden = on } }
-            let clear = LabeledSwitch("Clear the input on a wrong entry") { [unowned self] on in edit { $0.lock.clearOnError = on } }
+            let hidden = LabeledSwitch("Hide what I type") { [weak self] on in self?.edit { $0.lock.hidden = on } }
+            let clear = LabeledSwitch("Clear the input on a wrong entry") { [weak self] on in self?.edit { $0.lock.clearOnError = on } }
             keyed["lock.hidden"] = hidden.toggle
             keyed["lock.clear"] = clear.toggle
             syncers.append { [unowned self] in
@@ -504,11 +567,11 @@ final class EditorDialog {
             }
             children += [box(false, spacing: 8, [keep("lock.length", length), keep("lock.textKind", textKind.widget)]), hidden.widget, clear.widget]
         case .delay:
-            let minutes = entry(session.draft.lock.delayMinutes, name: "Delay minutes", chars: 6) { [unowned self] t in edit { $0.lock.delayMinutes = t } }
+            let minutes = entry(session.draft.lock.delayMinutes, name: "Delay minutes", chars: 6) { [weak self] t in self?.edit { $0.lock.delayMinutes = t } }
             children.append(box(false, spacing: 8, [label("Wait", wrap: false), keep("lock.delay", minutes),
                                                      label("minutes after asking to unlock", wrap: false)]))
         }
-        let window = LabeledSwitch("Lock window") { [unowned self] on in edit(shape: true) { $0.lock.hasLockWindow = on } }
+        let window = LabeledSwitch("Lock window") { [weak self] on in self?.edit(shape: true) { $0.lock.hasLockWindow = on } }
         keyed["lock.window"] = window.toggle
         syncers.append { [unowned self] in
             window.update(session.draft.lock.hasLockWindow, offered: session.offersLock(state) { $0.hasLockWindow.toggle() })
@@ -516,18 +579,20 @@ final class EditorDialog {
         children.append(window.widget)
         if session.draft.lock.hasLockWindow {
             let windowKind = Choice<LockWindow.Kind>(name: "Unlocking is",
-                                                     title: { $0 == .lockedDuring ? "impossible during" : "only possible during" }) { [unowned self] k in
+                                                     title: { $0 == .lockedDuring ? "impossible during" : "only possible during" }) { [weak self] k in
+                guard let self else { return }
                 edit { $0.lock.window.kind = k }
             }
             syncers.append { [unowned self] in windowKind.update(session.windowKindChoices(state), selected: session.draft.lock.window.kind) }
-            let from = entry(session.draft.lock.window.from, name: "Lock window from", chars: 6) { [unowned self] t in edit { $0.lock.window.from = t } }
-            let to = entry(session.draft.lock.window.to, name: "Lock window to", chars: 6) { [unowned self] t in edit { $0.lock.window.to = t } }
+            let from = entry(session.draft.lock.window.from, name: "Lock window from", chars: 6) { [weak self] t in self?.edit { $0.lock.window.from = t } }
+            let to = entry(session.draft.lock.window.to, name: "Lock window to", chars: 6) { [weak self] t in self?.edit { $0.lock.window.to = t } }
             let days = box(false, spacing: 0)
             gtk_widget_add_css_class(days, "linked")
             for d in 0 ..< 7 {
                 let toggle = gtk_toggle_button_new_with_label(Describe.dayNames[d])!
                 cc_accessible_label(toggle, "Lock window on \(DayNames.full[d])")
-                onPointer(toggle, "notify::active") { [unowned self] _ in
+                onPointer(toggle, "notify::active") { [weak self] _ in
+                    guard let self else { return }
                     let on = gtk_toggle_button_get_active(c(toggle)) != 0
                     edit { d0 in if on { d0.lock.window.days.insert(d) } else { d0.lock.window.days.remove(d) } }
                 }

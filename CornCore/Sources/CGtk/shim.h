@@ -44,6 +44,46 @@ static inline void cc_set_css(const char *css) {
     g_object_unref(provider);
 }
 
+/// Where the text cursor is in `widget` (a text field's inner text or a text view), -1 for any other widget.
+static inline int cc_cursor(GtkWidget *widget) {
+    if (GTK_IS_EDITABLE(widget)) return gtk_editable_get_position(GTK_EDITABLE(widget));
+    if (GTK_IS_TEXT_VIEW(widget)) {
+        GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(widget));
+        GtkTextIter at;
+        gtk_text_buffer_get_iter_at_mark(buffer, &at, gtk_text_buffer_get_insert(buffer));
+        return gtk_text_iter_get_offset(&at);
+    }
+    return -1;
+}
+
+/// Puts the focus into `widget` (into the text view a scrolled window holds) without selecting its text, with the
+/// cursor at `cursor` when it is 0 or more: what typing went into before the widget was built anew goes on there.
+static inline void cc_focus(GtkWidget *widget, int cursor) {
+    if (GTK_IS_SCROLLED_WINDOW(widget) && GTK_IS_TEXT_VIEW(gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(widget))))
+        widget = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(widget));
+    if (GTK_IS_ENTRY(widget)) {
+        gtk_entry_grab_focus_without_selecting(GTK_ENTRY(widget));
+        if (cursor >= 0) gtk_editable_set_position(GTK_EDITABLE(widget), cursor);
+    } else if (GTK_IS_TEXT_VIEW(widget)) {
+        gtk_widget_grab_focus(widget);
+        if (cursor >= 0) {
+            GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(widget));
+            GtkTextIter at;
+            gtk_text_buffer_get_iter_at_offset(buffer, &at, cursor);
+            gtk_text_buffer_place_cursor(buffer, &at);
+        }
+    } else {
+        gtk_widget_grab_focus(widget);
+    }
+}
+
+/// Whether the focus of `widget`'s window is `target` or inside it.
+static inline gboolean cc_focus_within(GtkWidget *widget, GtkWidget *target) {
+    GtkRoot *root = gtk_widget_get_root(widget);
+    GtkWidget *focus = root ? gtk_root_get_focus(root) : NULL;
+    return focus != NULL && (focus == target || gtk_widget_is_ancestor(focus, target));
+}
+
 /// A drop target for text, to take (and refuse) drops on a field.
 static inline GtkEventController *cc_text_drop_target(void) {
     return GTK_EVENT_CONTROLLER(gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_COPY | GDK_ACTION_MOVE));

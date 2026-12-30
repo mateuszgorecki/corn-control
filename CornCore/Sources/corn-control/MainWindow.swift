@@ -293,14 +293,17 @@ private final class RowWidgets {
         row = gtk_list_box_row_new()
         gtk_list_box_row_set_activatable(c(row), 0)
         gtk_list_box_row_set_child(c(row), content)
+        // Held while the row is out of the list (the list is refilled when the blocks change); `deinit` lets it go.
         g_object_ref_sink(c(row))
-        onStateSet(toggle) { [unowned self, unowned window] on in
-            guard !quiet else { return false }
+        onStateSet(toggle) { [weak self, unowned window] on in
+            guard let self, !quiet else { return false }
             // The switch shows the daemon's word: it moves when the refresh after the answer says so.
             window.toggled(id, on)
             return true
         }
     }
+
+    deinit { g_object_unref(c(row)) }
 
     func update(_ r: BlockRow) {
         quiet = true

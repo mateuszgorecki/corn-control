@@ -209,8 +209,8 @@ final class Choice<Value: Equatable> {
         model = gtk_string_list_new(nil)
         widget = gtk_drop_down_new(c(model), nil)
         cc_accessible_label(widget, name)
-        onPointer(widget, "notify::selected") { [unowned self] _ in
-            guard !quiet else { return }
+        onPointer(widget, "notify::selected") { [weak self] _ in
+            guard let self, !quiet else { return }
             let i = Int(gtk_drop_down_get_selected(c(widget)))
             if i < values.count { chosen(values[i]) }
         }
@@ -255,8 +255,8 @@ final class ChoiceRow<Value: Equatable> {
             let b = gtk_toggle_button_new_with_label(title)!
             cc_accessible_label(b, "\(name): \(title)")
             if let first { gtk_toggle_button_set_group(c(b), c(first)) } else { first = b }
-            onPointer(b, "notify::active") { [unowned self] _ in
-                guard !quiet, gtk_toggle_button_get_active(c(b)) != 0 else { return }
+            onPointer(b, "notify::active") { [weak self] _ in
+                guard let self, !quiet, gtk_toggle_button_get_active(c(b)) != 0 else { return }
                 chosen(value)
             }
             append(widget, b)
@@ -288,8 +288,8 @@ final class LabeledSwitch {
         let l = label(title)
         gtk_widget_set_hexpand(l, 1)
         widget = box(false, spacing: 12, [l, toggle])
-        onPointer(toggle, "notify::active") { [unowned self] _ in
-            guard !quiet else { return }
+        onPointer(toggle, "notify::active") { [weak self] _ in
+            guard let self, !quiet else { return }
             changed(gtk_switch_get_active(c(toggle)) != 0)
         }
     }

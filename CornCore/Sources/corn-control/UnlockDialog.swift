@@ -4,7 +4,8 @@ import CornWindow
 import Foundation
 
 /// Asks the daemon to unlock one block and walks through what it wants: type a random text (pasting refused every
-/// way GTK offers), or wait out a delay with a countdown. Draws `UnlockSession`; the daemon decides.
+/// way GTK offers), or wait out a delay with a countdown. Draws `UnlockSession`; the daemon decides. Signal handlers
+/// hold the dialog weakly: GTK may emit a signal after `closed`, when the window has let it go.
 final class UnlockDialog {
     let widget: Widget
     private unowned let window: MainWindow
@@ -68,7 +69,7 @@ final class UnlockDialog {
         stateLine = label("", ["title-4", "numeric"])
         answer = label("")
         cc_accessible_description(answer, "Answer")
-        let close = button("_Close", name: "Close") { [unowned self] in adw_dialog_close(c(widget)) }
+        let close = button("_Close", name: "Close") { [weak self] in if let self { adw_dialog_close(c(widget)) } }
         gtk_widget_set_halign(close, GTK_ALIGN_END)
 
         let content = box(true, spacing: 12, [lockLine, starting, challengeBox, stateLine, answer, close])
@@ -80,18 +81,19 @@ final class UnlockDialog {
         adw_toolbar_view_set_content(c(toolbar), content)
         adw_dialog_set_child(c(widget), toolbar)
 
-        Self.refusePaste(input) { [unowned self] in
+        Self.refusePaste(input) { [weak self] in
+            guard let self else { return }
             session.pasteRefused()
             gtk_widget_error_bell(input)
             render()
         }
-        on(input, "changed") { [unowned self] in
-            guard !quiet else { return }
+        on(input, "changed") { [weak self] in
+            guard let self, !quiet else { return }
             session.input = entryText(input)
             render()
         }
-        on(input, "activate") { [unowned self] in send() }
-        on(submit, "clicked") { [unowned self] in send() }
+        on(input, "activate") { [weak self] in self?.send() }
+        on(submit, "clicked") { [weak self] in self?.send() }
     }
 
     /// Refuses every way GTK has of putting text into `entry` other than typing: the clipboard (Ctrl+V,
