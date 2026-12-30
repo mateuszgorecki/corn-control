@@ -64,7 +64,7 @@ let hyprland = HyprlandSockets()
 // `CORN_NOTICE_LEAD_MINUTES` in the agent's environment says 1 to 120).
 let lead = Int(ProcessInfo.processInfo.environment["CORN_NOTICE_LEAD_MINUTES"] ?? "").flatMap { (1...120).contains($0) ? $0 : nil }
 let agent = LinuxAgent(feed: feed, compositor: hyprland, noticeFile: AgentNotices.file(devDirectory: devDirectory),
-                       noticeLeadMinutes: lead ?? NoticeTiming.defaultLeadMinutes)
+                       noticeLeadMinutes: lead ?? NoticeTiming.defaultLeadMinutes, devDirectory: devDirectory)
 let terminate = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 signal(SIGTERM, SIG_IGN)
 terminate.setEventHandler {

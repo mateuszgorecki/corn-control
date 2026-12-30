@@ -1,9 +1,37 @@
 // GTK 4 and libadwaita for the `corn-control` window, with small wrappers for what Swift can't call: variadic
 // functions and the type-check macros.
 #include <adwaita.h>
+#include <stdio.h>
+#include <string.h>
 
 /// The accessible name of a widget (what a screen reader says and AT-SPI's `name`). A button names itself after its
 /// label through `labelled-by`, which would win over the name, so that relation goes.
+/* With `CORN_SIGNAL_LOG=FILE`, a connection is written there as "type<TAB>signal<TAB>shape<TAB>n_params<TAB>return":
+ * the type that defines the signal (as GObject knows it), for Linux/check-signals.py to check against the GIR data. */
+static inline void cc_log_signal(gpointer instance, const char *signal, const char *shape) {
+    static FILE *log = NULL;
+    static gboolean opened = FALSE;
+    if (!opened) {
+        opened = TRUE;
+        const char *path = g_getenv("CORN_SIGNAL_LOG");
+        if (path && *path) log = fopen(path, "a");
+    }
+    if (!log) return;
+    char *name = g_strdup(signal);
+    char *detail = strstr(name, "::");
+    if (detail) *detail = 0;
+    guint id = g_signal_lookup(name, G_TYPE_FROM_INSTANCE(instance));
+    if (id == 0) {
+        fprintf(log, "%s\t%s\t%s\t-\t-\n", G_OBJECT_TYPE_NAME(instance), name, shape);
+    } else {
+        GSignalQuery q;
+        g_signal_query(id, &q);
+        fprintf(log, "%s\t%s\t%s\t%u\t%s\n", g_type_name(q.itype), name, shape, q.n_params, g_type_name(q.return_type));
+    }
+    fflush(log);
+    g_free(name);
+}
+
 static inline void cc_accessible_label(GtkWidget *widget, const char *label) {
     gtk_accessible_reset_relation(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_RELATION_LABELLED_BY);
     gtk_accessible_update_property(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
@@ -87,4 +115,25 @@ static inline gboolean cc_focus_within(GtkWidget *widget, GtkWidget *target) {
 /// A drop target for text, to take (and refuse) drops on a field.
 static inline GtkEventController *cc_text_drop_target(void) {
     return GTK_EVENT_CONTROLLER(gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_COPY | GDK_ACTION_MOVE));
+}
+
+/// A drawing area that assistive technology reads as an image: its accessible name and description carry what it
+/// shows.
+static inline GtkWidget *cc_chart_area(void) {
+    return g_object_new(GTK_TYPE_DRAWING_AREA, "accessible-role", GTK_ACCESSIBLE_ROLE_IMG, NULL);
+}
+
+/// A drawing area that assistive technology skips (a legend's colour swatch next to its label).
+static inline GtkWidget *cc_swatch_area(void) {
+    return g_object_new(GTK_TYPE_DRAWING_AREA, "accessible-role", GTK_ACCESSIBLE_ROLE_PRESENTATION, NULL);
+}
+
+/// A Pango layout of `text` for `widget`, at `scale` of its font (1 for the normal size).
+static inline PangoLayout *cc_layout(GtkWidget *widget, const char *text, double scale) {
+    PangoLayout *layout = gtk_widget_create_pango_layout(widget, text);
+    PangoAttrList *attrs = pango_attr_list_new();
+    pango_attr_list_insert(attrs, pango_attr_scale_new(scale));
+    pango_layout_set_attributes(layout, attrs);
+    pango_attr_list_unref(attrs);
+    return layout;
 }

@@ -45,11 +45,17 @@ final class LinuxAgent {
     private var loggedPresence: String?
     /// Block notices (as on macOS) and what the agent closed, as desktop notifications.
     private let notices: AgentNotices
+    /// The tray icon (`TrayIcon`), on its own thread and bus connection.
+    private var tray: TrayIcon?
+    private let devDirectory: URL?
+    /// When the tray last started the window: a burst of clicks starts it once.
+    private var lastOpen: Date?
 
-    init(feed: PolicyFeed, compositor: HyprlandSockets?, noticeFile: URL, noticeLeadMinutes: Int,
+    init(feed: PolicyFeed, compositor: HyprlandSockets?, noticeFile: URL, noticeLeadMinutes: Int, devDirectory: URL?,
          notifier: NotificationPoster = DesktopNotifications()) {
         self.feed = feed
         self.compositor = compositor
+        self.devDirectory = devDirectory
         notices = AgentNotices(file: noticeFile, leadMinutes: noticeLeadMinutes, poster: notifier, log: { say($0) }) { work in
             DispatchQueue.main.async { MainActor.assumeIsolated { work() } }
         }
@@ -74,6 +80,11 @@ final class LinuxAgent {
             say("no compositor the agent knows: blocked pages close their browser")
         }
         watchPresence()
+        let tray = TrayIcon(open: { token in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.openWindow(token: token) } }
+        }, log: { say($0) })
+        tray.start(trayState(at: feed.now()))
+        self.tray = tray
         say("notices \(Int(notices.lead / 60)) min ahead, posted ones kept in \(notices.file.path)")
         say("agent started")
     }
@@ -147,7 +158,9 @@ final class LinuxAgent {
             giveEnvironment()
         }
         let now = feed.now()
-        guard let policy = feed.policy(at: now) else { return }
+        let current = feed.policy(at: now)
+        tray?.update(trayState(policy: current))
+        guard let policy = current else { return }
         let due = plan.due(at: wall, policy: policy,
                            browsers: browsers.mapValues { ReadPlan.Browser(answered: $0.answered, lastRead: $0.lastRead, gone: $0.gone) },
                            front: active?.pid, away: presence.away)
@@ -275,6 +288,46 @@ final class LinuxAgent {
         enforced = true
         say("enforced once (\(browsers.count) browsers read): reports count as liveness from now on")
         feed.markEnforced()
+    }
+
+    // MARK: Tray icon
+
+    private func trayState(at now: Date) -> TrayState { trayState(policy: feed.policy(at: now)) }
+
+    /// What the tray shows, from the policy the agent enforces and what its feed knows of the daemon.
+    private func trayState(policy: EffectivePolicy?) -> TrayState {
+        let health = feed.health()
+        return TrayState(policy: policy, reachable: health.reachable, status: health.status)
+    }
+
+    /// Starts the window (or raises it: it is a single instance) for the tray, at most once in 2 seconds.
+    private func openWindow(token: String?) {
+        let wall = Date()
+        if let lastOpen, abs(wall.timeIntervalSince(lastOpen)) < 2 { return }
+        lastOpen = wall
+        let environment = ProcessInfo.processInfo.environment
+        let runtime = environment["XDG_RUNTIME_DIR"] ?? "/run/user/\(getuid())"
+        let wayland = WaylandSocket.path(runtime: runtime, hyprlandFolder: compositor?.folder(), environment: environment) {
+            try? String(contentsOfFile: $0, encoding: .utf8)
+        }
+        let own = (try? FileManager.default.destinationOfSymbolicLink(atPath: "/proc/self/exe")) ?? CommandLine.arguments[0]
+        guard let command = WindowCommand.make(agentExecutable: own, devDirectory: devDirectory?.path, environment: environment,
+                                               wayland: wayland, token: token, isExecutable: { access($0, X_OK) == 0 })
+        else {
+            say("tray: can't open the window: no corn-control next to the agent or on PATH")
+            return
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: command.executable)
+        process.arguments = command.arguments
+        process.environment = command.environment
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+            say("tray: opening the window (\(command.executable))")
+        } catch {
+            say("tray: can't open the window: \(error)")
+        }
     }
 
     // MARK: Metering and reports

@@ -367,12 +367,7 @@ private struct StatisticsContent: View {
     }
 
     /// "3 stops · 2 sites · 1 app · 12 min of allowance".
-    static func summary(_ b: StatsReport.BlockTotals) -> String {
-        func n(_ count: Int, _ word: String) -> String { "\(count) \(word)\(count == 1 ? "" : "s")" }
-        var parts = [n(b.stops, "stop"), n(b.siteStops, "site"), n(b.appStops, "app")]
-        if b.allowanceSeconds > 0 { parts.append("\(Int(b.allowanceSeconds / 60)) min of allowance") }
-        return parts.joined(separator: " · ")
-    }
+    static func summary(_ b: StatsReport.BlockTotals) -> String { StatsText.summary(b) }
 
     /// The app's name for a bundle ID it was stopped as, else the ID (or executable name) itself.
     static func appName(_ target: String) -> String {

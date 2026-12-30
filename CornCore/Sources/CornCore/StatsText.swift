@@ -101,6 +101,14 @@ public enum StatsText {
         "allowance used up at \(at.formatted(date: .omitted, time: .shortened))"
     }
 
+    /// One block's numbers in the window: "3 stops · 2 sites · 1 app · 12 min of allowance".
+    public static func summary(_ b: StatsReport.BlockTotals) -> String {
+        func n(_ count: Int, _ word: String) -> String { "\(count) \(word)\(count == 1 ? "" : "s")" }
+        var parts = [n(b.stops, "stop"), n(b.siteStops, "site"), n(b.appStops, "app")]
+        if b.allowanceSeconds > 0 { parts.append("\(Int(b.allowanceSeconds / 60)) min of allowance") }
+        return parts.joined(separator: " · ")
+    }
+
     static func stops(_ n: Int) -> String { "\(n) stop\(n == 1 ? "" : "s")" }
 
     /// Whole minutes, rounded down (a few seconds of use are 0 min).

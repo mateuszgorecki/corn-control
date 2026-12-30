@@ -256,14 +256,27 @@ final class FakeBus: DBusLink, @unchecked Sendable {
         }
         let errors = Locked<[String]>([])
         let group = DispatchGroup()
-        let deadline = Date().addingTimeInterval(0.3)
+        // Both connects must be under way before either gives up (one that starts later finds the address refused,
+        // rightly): each runs on a thread of its own, both released at once, and the deadline counts from then. A
+        // queue's worker could start late on a busy machine.
+        let ready = DispatchSemaphore(value: 0), go = DispatchSemaphore(value: 0)
+        let deadline = Locked(Date.distantFuture)
         for _ in 0 ..< 2 {
-            DispatchQueue.global().async(group: group) {
-                do { _ = try DBusConnection.connect(address, until: deadline, opening: opening) } catch {
+            group.enter()
+            Thread.detachNewThread {
+                ready.signal()
+                go.wait()
+                do { _ = try DBusConnection.connect(address, until: deadline.withLock { $0 }, opening: opening) } catch {
                     errors.withLock { $0.append("\(error)") }
                 }
+                group.leave()
             }
         }
+        ready.wait()
+        ready.wait()
+        deadline.withLock { $0 = Date().addingTimeInterval(0.5) }
+        go.signal()
+        go.signal()
         group.wait()
         #expect(errors.withLock { $0 } == Array(repeating: "no answer: no connection to the bus at \(address) in time", count: 2))
         release[0].signal()

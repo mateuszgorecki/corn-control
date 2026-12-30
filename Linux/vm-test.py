@@ -5,7 +5,9 @@ console and runs Linux/vm-guest.sh: phase 1 (install, checks, a setup that a for
 after the reboot (recovery, kill -9 during setup, uninstall).
 
 With MODE `agent` it runs Linux/vm-agent.sh instead, one phase (A) without a reboot: the agent in a Hyprland session.
-With MODE `window` it runs Linux/vm-window.sh, one phase (W): the window opened once in a Hyprland session.
+With MODE `window` it runs Linux/vm-window.sh, one phase (W): the window opened once in a Hyprland session, and the
+agent's tray icon on a status bar; the screen is 1366×768, and a guest line `shot: NAME.png` saves a screenshot to OUT
+(`shot: NAME.ppm`: to the payload's shots/, for the guest to fetch).
 
 Usage: vm-test.py ISO WORK OUT [MODE]   WORK holds overlay.img and payload/ (served to the guest on 10.0.2.2:8099); OUT
 gets console.log. Exit 0 = every phase passed every check.
@@ -37,7 +39,9 @@ qemu = subprocess.Popen([
     "-drive", f"if=pflash,format=raw,file={work}/vars.fd",
     "-drive", f"file={work}/overlay.img,format=raw,if=virtio",
     "-drive", f"file={iso},media=cdrom,readonly=on",
-    "-nic", "user,model=virtio-net-pci", "-vga", "std", "-display", "none",
+    "-nic", "user,model=virtio-net-pci", "-display", "none",
+    # The X220's screen, for the window's screenshots.
+    *(["-vga", "none", "-device", "VGA,edid=on,xres=1366,yres=768"] if mode == "window" else ["-vga", "std"]),
     "-serial", f"unix:{SER},server,nowait", "-monitor", f"unix:{MON},server,nowait",
 ])
 for _ in range(100):
@@ -71,6 +75,19 @@ def read(seconds=0.5):
     for line in lines[printed:-1]:
         if re.match(r"^(ok|FAIL|step|note|PHASE\d)", line):
             print(line, flush=True)
+        # The window's test asks for screenshots (the compositor offers no capture protocol): QEMU's own, a PNG into
+        # OUT, or a PPM into the payload for the guest to fetch (`/shots/NAME.ppm`).
+        m = re.match(r"^shot: ([a-z0-9-]+)\.(png|ppm)\s*$", line)
+        if m:
+            name, kind = m.groups()
+            target = os.path.join(out, f"{name}.png") if kind == "png" else os.path.join(work, "payload", "shots", f"{name}.ppm")
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            mon.send(f"screendump {target} -f {kind}\n".encode())
+            time.sleep(1)
+            try:
+                mon.recv(65536)
+            except socket.timeout:
+                pass
         # The agent's test asks for input the compositor takes as the user's: QEMU's mouse and keyboard.
         if re.match(r"^input: mouse\s*$", line):
             for command in ("mouse_move 40 30", "mouse_move -40 -30", "sendkey shift"):
@@ -155,7 +172,7 @@ try:
         m = run_phase("A", 3600, "vm-agent.sh")
         results.append((int(m.group(1)), int(m.group(2))))
     elif mode == "window":
-        m = run_phase("W", 2400, "vm-window.sh")
+        m = run_phase("W", 3000, "vm-window.sh")
         results.append((int(m.group(1)), int(m.group(2))))
     else:
         m = run_phase(1, 3600)

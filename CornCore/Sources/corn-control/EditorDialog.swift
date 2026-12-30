@@ -14,7 +14,7 @@ import Foundation
 /// away.
 ///
 /// Signal handlers hold the dialog weakly: GTK may emit a signal after `closed`, when the window has let it go.
-final class EditorDialog {
+final class EditorDialog: OpenEditor {
     let widget: Widget
     private unowned let window: MainWindow
     private var session: EditorSession
@@ -97,13 +97,13 @@ final class EditorDialog {
         on(save, "clicked") { [weak self] in self?.send(.save) }
         // Closes, or asks first through `close-attempt` when the draft was changed (as Escape does).
         on(cancel, "clicked") { [weak self] in if let self { adw_dialog_close(c(widget)) } }
-        on(widget, "close-attempt") { [weak self] in self?.confirmDiscard() }
+        on(widget, "close-attempt") { [weak self] in self.map { $0.confirmDiscard(then: $0.window.afterDiscard) } }
         on(delete, "clicked") { [weak self] in self?.confirmDelete() }
-        on(errorUnlock, "clicked") { [weak self] in self.map { $0.window.openUnlock($0.session.draft.id) } }
+        on(errorUnlock, "clicked") { [weak self] in self.map { $0.window.openUnlock(.block($0.session.draft.id)) } }
         on(banner, "button-clicked") { [weak self] in
             guard let self else { return }
             switch session.banner(state) {
-            case .locked?: window.openUnlock(session.draft.id)
+            case .locked?: window.openUnlock(.block(session.draft.id))
             case .unlocked?: send(.lockAgain)
             case nil: break
             }
@@ -163,8 +163,10 @@ final class EditorDialog {
         adw_dialog_present(c(alert), widget)
     }
 
-    /// Cancel or Escape on a changed draft: discard it, or keep editing.
-    private func confirmDiscard() {
+    var hasChanges: Bool { session.asksBeforeClosing(typed: [sites, exceptions]) }
+
+    /// Cancel, Escape or closing the window on a changed draft: discard it (then `discarded`), or keep editing.
+    func confirmDiscard(then discarded: (() -> Void)?) {
         let alert = adw_alert_dialog_new("Discard changes?", "What you changed in this block hasn't been saved.")!
         adw_alert_dialog_add_response(c(alert), "keep", "_Keep Editing")
         adw_alert_dialog_add_response(c(alert), "discard", "_Discard")
@@ -173,6 +175,7 @@ final class EditorDialog {
         adw_alert_dialog_set_close_response(c(alert), "keep")
         onPointer(alert, "response") { [weak self] response in
             guard let self, let response, String(cString: response.assumingMemoryBound(to: CChar.self)) == "discard" else { return }
+            discarded?()
             adw_dialog_force_close(c(widget))
         }
         adw_dialog_present(c(alert), widget)
@@ -196,7 +199,7 @@ final class EditorDialog {
         }
         adw_banner_set_revealed(banner, session.banner(state) == nil ? 0 : 1)
         sensitive(scroll, session.editable)
-        adw_dialog_set_can_close(c(widget), session.asksBeforeClosing(typed: [sites, exceptions]) ? 0 : 1)
+        adw_dialog_set_can_close(c(widget), hasChanges ? 0 : 1)
         for f in syncers { f() }
 
         removeChildren(problems)
@@ -231,14 +234,24 @@ final class EditorDialog {
         append(form, apps())
         append(form, schedule())
         append(form, lockGroup())
-        // At once, so a key pressed next goes into the new control; again once it is shown, should it not have
-        // taken the focus before.
-        restore(focus)
-        onMain { [weak self] in
-            guard let self else { return }
-            if let adjustment { gtk_adjustment_set_value(adjustment, position) }
-            restore(focus)
+        // At once, so a key pressed next goes into the new control. GTK drops the first grab after the focused
+        // control was removed (the window's focus stays empty), so it is grabbed twice; then again ahead of the input
+        // events already queued (a key handled first goes to whatever has the focus, here none), should it not have
+        // taken the focus or lost it since. Each miss is noted in the log.
+        if !restore(focus), let focus {
+            let state = keyed[focus.key].map(focusState) ?? ""
+            if restore(focus) {
+                note("focus: \(focus.key) dropped the first grab after the form was rebuilt (\(state)); the second took it")
+            } else {
+                note("focus: \(focus.key) didn't take the focus at once after the form was rebuilt (\(state))")
+            }
         }
+        onMain(aheadOfInput: true) { [weak self] in
+            guard let self, let focus, !holds(focus) else { return }
+            note("focus: \(focus.key) is put back ahead of input")
+            if !restore(focus) { note("focus: \(focus.key) didn't take the focus ahead of input either") }
+        }
+        onMain { if let adjustment { gtk_adjustment_set_value(adjustment, position) } }
     }
 
     /// The control holding the focus, by its key that survives a rebuild, and where the text cursor was in it.
@@ -255,10 +268,19 @@ final class EditorDialog {
         return Focus(key: key, cursor: cc_cursor(focus))
     }
 
-    /// Puts the focus back into the control `focus` names, unless it is there already.
-    private func restore(_ focus: Focus?) {
-        guard let focus, let target = keyed[focus.key], cc_focus_within(widget, target) == 0 else { return }
-        cc_focus(target, focus.cursor)
+    /// Puts the focus back into the control `focus` names, unless it is there already; returns whether it is there
+    /// (true when there is nothing to put back).
+    @discardableResult
+    private func restore(_ focus: Focus?) -> Bool {
+        guard let focus, let target = keyed[focus.key] else { return true }
+        if !holds(focus) { cc_focus(target, focus.cursor) }
+        return holds(focus)
+    }
+
+    /// Whether the control `focus` names has the focus (true when the form has no such control any more).
+    private func holds(_ focus: Focus) -> Bool {
+        guard let target = keyed[focus.key] else { return true }
+        return cc_focus_within(widget, target) != 0
     }
 
     /// Changes the draft from a control and redraws; `shape` rebuilds the form (the change shows other fields).
@@ -299,7 +321,7 @@ final class EditorDialog {
     private func loosens(_ part: BlockPart) -> Widget {
         let text = label("This loosens a locked block", ["error"])
         gtk_widget_set_hexpand(text, 1)
-        let unlock = button("Unlock…", name: "Unlock to loosen \(part.rawValue)") { [weak self] in self.map { $0.window.openUnlock($0.session.draft.id) } }
+        let unlock = button("Unlock…", name: "Unlock to loosen \(part.rawValue)") { [weak self] in self.map { $0.window.openUnlock(.block($0.session.draft.id)) } }
         let line = box(false, spacing: 12, [text, unlock])
         syncers.append { [unowned self] in show(line, session.loosened(state).contains(part)) }
         return line
@@ -420,10 +442,12 @@ final class EditorDialog {
             let file = folder ? gtk_file_dialog_select_folder_finish(c(source), result, &error)
                 : gtk_file_dialog_open_finish(c(source), result, &error)
             if let error { g_error_free(error) }
-            guard let file, let cPath = g_file_get_path(file) else { return }
+            guard let file else { return }
+            // Ours to release, with a local path or without one (a remote location).
+            defer { g_object_unref(c(file)) }
+            guard let cPath = g_file_get_path(file) else { return }
             let path = String(cString: cPath)
             g_free(cPath)
-            g_object_unref(c(file))
             let (rule, problem) = DesktopApps.rule(chosen: path, isFolder: folder, isExecutable: FileManager.default.isExecutableFile(atPath: path))
             added(rule, problem: problem)
         }
@@ -541,73 +565,15 @@ final class EditorDialog {
     }
 
     private func lockGroup() -> Widget {
-        let kind = ChoiceRow(name: "Lock", choices: [("None", LockDraft.Kind.none), ("Random text", .randomText), ("Delay", .delay)]) {
-            [weak self] k in self?.edit(shape: true) { $0.lock.kind = k }
-        }
-        keyed["lock.kind"] = kind.widget
-        syncers.append { [unowned self] in kind.update(selected: session.draft.lock.kind) { k in session.offersLock(state) { $0.kind = k } } }
-        var children: [Widget] = [box(false, spacing: 12, [label("Lock", wrap: false), kind.widget])]
-        switch session.draft.lock.kind {
-        case .none:
-            break
-        case .randomText:
-            let length = entry(session.draft.lock.textLength, name: "Text length", chars: 5) { [weak self] t in self?.edit { $0.lock.textLength = t } }
-            let textKind = Choice<TextKind>(name: "Length in", title: { $0 == .characters ? "characters" : "words" }) { [weak self] k in
-                guard let self else { return }
-                edit { $0.lock.textKind = k }
-            }
-            syncers.append { [unowned self] in textKind.update(session.textKindChoices(state), selected: session.draft.lock.textKind) }
-            let hidden = LabeledSwitch("Hide what I type") { [weak self] on in self?.edit { $0.lock.hidden = on } }
-            let clear = LabeledSwitch("Clear the input on a wrong entry") { [weak self] on in self?.edit { $0.lock.clearOnError = on } }
-            keyed["lock.hidden"] = hidden.toggle
-            keyed["lock.clear"] = clear.toggle
-            syncers.append { [unowned self] in
-                hidden.update(session.draft.lock.hidden, offered: session.offersLock(state) { $0.hidden.toggle() })
-                clear.update(session.draft.lock.clearOnError, offered: session.offersLock(state) { $0.clearOnError.toggle() })
-            }
-            children += [box(false, spacing: 8, [keep("lock.length", length), keep("lock.textKind", textKind.widget)]), hidden.widget, clear.widget]
-        case .delay:
-            let minutes = entry(session.draft.lock.delayMinutes, name: "Delay minutes", chars: 6) { [weak self] t in self?.edit { $0.lock.delayMinutes = t } }
-            children.append(box(false, spacing: 8, [label("Wait", wrap: false), keep("lock.delay", minutes),
-                                                     label("minutes after asking to unlock", wrap: false)]))
-        }
-        let window = LabeledSwitch("Lock window") { [weak self] on in self?.edit(shape: true) { $0.lock.hasLockWindow = on } }
-        keyed["lock.window"] = window.toggle
-        syncers.append { [unowned self] in
-            window.update(session.draft.lock.hasLockWindow, offered: session.offersLock(state) { $0.hasLockWindow.toggle() })
-        }
-        children.append(window.widget)
-        if session.draft.lock.hasLockWindow {
-            let windowKind = Choice<LockWindow.Kind>(name: "Unlocking is",
-                                                     title: { $0 == .lockedDuring ? "impossible during" : "only possible during" }) { [weak self] k in
-                guard let self else { return }
-                edit { $0.lock.window.kind = k }
-            }
-            syncers.append { [unowned self] in windowKind.update(session.windowKindChoices(state), selected: session.draft.lock.window.kind) }
-            let from = entry(session.draft.lock.window.from, name: "Lock window from", chars: 6) { [weak self] t in self?.edit { $0.lock.window.from = t } }
-            let to = entry(session.draft.lock.window.to, name: "Lock window to", chars: 6) { [weak self] t in self?.edit { $0.lock.window.to = t } }
-            let days = box(false, spacing: 0)
-            gtk_widget_add_css_class(days, "linked")
-            for d in 0 ..< 7 {
-                let toggle = gtk_toggle_button_new_with_label(Describe.dayNames[d])!
-                cc_accessible_label(toggle, "Lock window on \(DayNames.full[d])")
-                onPointer(toggle, "notify::active") { [weak self] _ in
-                    guard let self else { return }
-                    let on = gtk_toggle_button_get_active(c(toggle)) != 0
-                    edit { d0 in if on { d0.lock.window.days.insert(d) } else { d0.lock.window.days.remove(d) } }
-                }
-                syncers.append { [unowned self] in
-                    let on = session.draft.lock.window.days.contains(d)
-                    if (gtk_toggle_button_get_active(c(toggle)) != 0) != on { gtk_toggle_button_set_active(c(toggle), on ? 1 : 0) }
-                    sensitive(toggle, session.offersWindowDay(d, state))
-                }
-                append(days, keep("lock.window.day.\(d)", toggle))
-            }
-            children += [box(false, spacing: 8, [label("Unlocking is", wrap: false), keep("lock.window.kind", windowKind.widget)]),
-                         box(false, spacing: 8, [keep("lock.window.from", from), label("to", wrap: false), keep("lock.window.to", to)]),
-                         days]
-        }
-        children.append(loosens(.lock))
-        return group("Lock", [box(true, spacing: 10, children)])
+        let form = LockForm(
+            draft: { [unowned self] in session.draft.lock },
+            edit: { [weak self] shape, change in self?.edit(shape: shape) { change(&$0.lock) } },
+            offers: { [unowned self] change in session.offersLock(state, change) },
+            textKinds: { [unowned self] in session.textKindChoices(state) },
+            windowKinds: { [unowned self] in session.windowKindChoices(state) },
+            offersDay: { [unowned self] d in session.offersWindowDay(d, state) },
+            keep: { [unowned self] key, widget in keep(key, widget) },
+            sync: { [unowned self] f in syncers.append(f) })
+        return group("Lock", [box(true, spacing: 10, form.controls() + [loosens(.lock)])])
     }
 }

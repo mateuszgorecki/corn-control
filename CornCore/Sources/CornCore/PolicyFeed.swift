@@ -23,7 +23,10 @@ public final class PolicyFeed: @unchecked Sendable {
     private var anchor: TimeAnchor?
     /// Read the anchor again at the next use (a report was refused); the old one stays in use until then.
     private var anchorDoubted = false
+    /// The last fetch reached the daemon (`nil` before the first); every access holds `lock`.
     private var reachable: Bool?
+    /// The last status read (every 30 s, for the time anchor); every access holds `lock`.
+    private var lastStatus: StatusReport?
     private var reportsFailing = false
     private var timers: [DispatchSourceTimer] = []
     /// Bundle IDs of the browsers the agent knows, sent with every report once listed; every access holds `lock`.
@@ -118,6 +121,12 @@ public final class PolicyFeed: @unchecked Sendable {
         lock.withLock { account.tick(elapsed: elapsed, idle: idle, app: app, url: url, tabUnreadable: tabUnreadable, policy: policy) }
     }
 
+    /// Whether the last fetch reached the daemon (`nil` before the first one) and the last status read, for the
+    /// tray icon; reading them asks the daemon nothing.
+    public func health() -> (reachable: Bool?, status: StatusReport?) {
+        lock.withLock { (reachable, lastStatus) }
+    }
+
     /// Notes a stop the agent performed; it goes to the daemon with the next report.
     public func noteStop(_ stop: StopEvent) {
         lock.withLock { account.noteStop(stop) }
@@ -129,11 +138,11 @@ public final class PolicyFeed: @unchecked Sendable {
             try refreshAnchor()
             guard case let .snapshot(s) = try client.send(.snapshot) else { throw UnexpectedReply() }
             logIfChanged(lock.withLock { account.update(s) }, s)
-            if reachable != true { log("connected to \(client.serviceName)") }
-            reachable = true
+            if lock.withLock({ reachable }) != true { log("connected to \(client.serviceName)") }
+            lock.withLock { reachable = true }
         } catch {
-            if reachable != false { log("daemon unreachable, keeping the last policy: \(error)") }
-            reachable = false
+            if lock.withLock({ reachable }) != false { log("daemon unreachable, keeping the last policy: \(error)") }
+            lock.withLock { reachable = false }
         }
     }
 
@@ -145,6 +154,7 @@ public final class PolicyFeed: @unchecked Sendable {
         guard case let .status(report) = try client.send(.status) else { throw UnexpectedReply() }
         let next = TimeAnchor(time: report.at, monotonic: Self.monotonic())
         lock.withLock {
+            lastStatus = report
             anchor = next
             anchorDoubted = false
         }

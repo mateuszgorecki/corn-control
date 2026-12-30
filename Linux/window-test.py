@@ -1,6 +1,7 @@
 """Drives the real `corn-control` window over AT-SPI with real key presses and clicks (xdotool) against a dev daemon,
 and checks each change with `cornctl`. Run by `Linux/window-test.sh` inside its container; synthetic data only."""
 
+import datetime
 import json
 import os
 import signal
@@ -195,7 +196,14 @@ def labels():
     """Every showing text in the window."""
     root = application()
     root.clear_cache()
-    return [text(n) for n in walk(root) if n.get_role_name() == "label" and showing(n)]
+    found = []
+    for n in walk(root):
+        try:  # a widget the window rebuilds meanwhile is gone from the bus: skip it
+            if n.get_role_name() == "label" and showing(n):
+                found.append(text(n))
+        except Exception:
+            continue
+    return found
 
 
 def press(node):
@@ -262,10 +270,14 @@ def row_lines():
 # MARK: Steps
 
 
-def config(blocks):
+def config(blocks, filters=None):
+    """Imports `blocks` (and `filters`; without them the daemon keeps its filters)."""
     path = os.path.expanduser("~/config.json")
+    data = {"version": 1, "blocks": blocks}
+    if filters is not None:
+        data["filters"] = filters
     with open(path, "w") as f:
-        json.dump({"version": 1, "filters": [], "blocks": blocks}, f)
+        json.dump(data, f)
     out = cornctl("import", "--from", path)
     if out.returncode != 0:
         fail(f"import: {out.stdout}{out.stderr}")
@@ -276,6 +288,13 @@ def block_json(n, name, **fields):
              "web": [], "exceptions": [], "apps": [], "segments": [], "continuousBreak": {"none": {}}, "lock": {"none": {}}}
     block.update(fields)
     return block
+
+
+def filter_json(n, name, **fields):
+    f = {"id": f"00000000-0000-4000-9000-00000000000{n}", "name": name, "enabled": True, "sources": [], "allowlist": [],
+         "extraDomains": [], "lock": {"none": {}}}
+    f.update(fields)
+    return f
 
 
 def unlock_dialog(name):
@@ -448,6 +467,10 @@ def main():
     dialog, entry, challenge = unlock_dialog("Focus")
     focus(entry)
     type_text("zażółć")
+    # The last key may still be on its way on a busy machine.
+    end = time.time() + 5
+    while text(entry) != "zażółć" and time.time() < end:
+        time.sleep(0.1)
     if text(entry) != "zażółć":
         fail(f"typed Polish letters read {text(entry)!r}")
     key("Return")
@@ -529,6 +552,11 @@ def main():
     gone("Switch Focus")
     ok("the block is deleted after a confirmation, as cornctl shows")
 
+    not_browsers()
+    segment_focus()
+    filters()
+    statistics()
+
     # One instance: a second launch raises the first and ends.
     second = subprocess.Popen([f"{BIN}/corn-control", "--dev", DEV], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -542,22 +570,363 @@ def main():
 
     screenshots()
 
-    # Closing the window ends the process.
-    find("New Block", role="button")
+    # Closing the window with an editor's changes unsaved asks as Cancel does; Discard closes it and the process ends.
+    press(find("New Block", role="button"))
+    editor = find("New Block", role="dialog")
+    focus(control("Name", root=editor))
+    type_text("Unsaved")
     key("ctrl+w")
+    press(find("Keep Editing", role="button", root=find("Discard changes?", role="alert")))
+    until(lambda: not find_now(lambda n: n.get_role_name() == "alert" and showing(n)), "the question to go")
+    if window.poll() is not None or text(control("Name", root=editor)) != "Unsaved":
+        fail("Keep Editing didn't keep the window and the editor's draft")
+    key("ctrl+w")
+    press(find("Discard", role="button", root=find("Discard changes?", role="alert")))
     try:
         window.wait(10)
     except subprocess.TimeoutExpired:
         fail("the process kept running after its window closed")
-    ok("closing the window ends the process")
+    if "Unsaved" in cornctl("list").stdout:
+        fail("a discarded draft was saved")
+    ok("closing the window with unsaved changes asks first; Discard closes it and the process ends")
     stop_daemon()
+    print(f"note: the window's focus notes over the run: {focus_notes()}: {focus_lines()}", flush=True)
     print(f"window test: {passed} checks passed", flush=True)
+
+
+def focus_notes():
+    """How often the window noted a focus that didn't stay through a rebuild of an editor's form: the first grab
+    dropped, not taken at once at all, put back ahead of input, not taken then either."""
+    try:
+        with open(LOGS["window"]) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    kinds = {"first grab dropped": "dropped the first grab", "missed at once": "didn't take the focus at once",
+             "put back ahead of input": "is put back ahead of input",
+             "missed ahead of input": "ahead of input either"}
+    return {kind: sum(marker in line for line in lines) for kind, marker in kinds.items()}
+
+
+def focus_lines():
+    """The window's `focus:` notes, each with how often it came."""
+    try:
+        with open(LOGS["window"]) as f:
+            lines = [line.strip() for line in f if "corn-control: focus:" in line]
+    except OSError:
+        lines = []
+    return "; ".join(f"{lines.count(line)}× {line.removeprefix('corn-control: focus: ')}" for line in sorted(set(lines))) or "none"
+
+
+def flips(rounds):
+    """The editor's live lock-flip step (`editor_draft`) `rounds` times on a seeded locked block, each round's result
+    and the window's focus notes printed; a failed round starts the window anew. Exits 1 when any round failed."""
+    start_daemon()
+    config([block_json(1, "Focus", web=["example.test"],
+                       lock={"randomText": {"length": 8, "kind": "characters", "hidden": False, "clearOnError": True}})])
+    start_window()
+    find("Switch Focus")
+    failed = 0
+    for n in range(1, rounds + 1):
+        before = focus_notes()
+        started = time.time()
+        try:
+            editor_draft()
+            result = "passed"
+        except SystemExit:
+            failed += 1
+            result = "FAILED"
+            window.kill()
+            window.wait(10)
+            start_window()
+            if "unlocked" in cornctl("status").stdout:
+                cornctl("lock", "Focus")
+        after = focus_notes()
+        print(f"flip round {n}/{rounds}: {result} in {time.time() - started:.0f} s; focus notes "
+              f"{ {k: after[k] - before[k] for k in after} }", flush=True)
+    print(f"flip rounds: {rounds - failed} passed, {failed} failed; focus notes over all rounds: {focus_notes()}: {focus_lines()}",
+          flush=True)
+    stop_daemon()
+    sys.exit(1 if failed else 0)
+
+
+def section(n, name):
+    """Shows section `n` (Ctrl+1, Ctrl+2, Ctrl+3) and checks its tab is the one selected."""
+    key(f"ctrl+{n}")
+    until(lambda: find_now(lambda t: t.get_name() == name and t.get_role_name() in ("toggle button", "page tab", "radio button")
+                           and t.get_state_set().contains(Atspi.StateType.CHECKED if t.get_role_name() != "page tab" else Atspi.StateType.SELECTED)),
+          f"the {name} section")
+    time.sleep(0.3)
+
+
+def filters():
+    """Create, edit, lock, refuse, unlock and delete a filter in the Filters section, each step checked with cornctl."""
+    section(2, "Filters")
+    ok("Ctrl+2 shows the Filters section")
+    press(find("New Filter", role="button"))
+    editor = find("New Filter", role="dialog")
+    focus(control("Name", root=editor))
+    type_text("Ads")
+    focus(find("Extra domains to add", root=editor))
+    type_text("ads.test")
+    press(find("Add extra domains", root=editor))
+    find("Remove extra domain ads.test", root=editor)
+    time.sleep(0.5)
+    press(find("Create", root=editor))
+    until(no_dialog, "the filter editor to close")
+    listed = until(lambda: (lambda out: out if "Ads: on" in out else None)(cornctl("filters").stdout), "cornctl to list the new filter")
+    if "extra domains: ads.test" not in listed:
+        fail(f"cornctl filters: {listed}")
+    find("Switch Ads")
+    ok("a filter is created in the window, and cornctl lists it")
+
+    # Edit: an allowed domain and a random-text lock.
+    press(find("Edit Ads"))
+    editor = find("Edit Filter", role="dialog")
+    focus(find("Allowed domains to add", root=editor))
+    type_text("ok.test")
+    press(find("Add allowed domains", root=editor))
+    find("Remove allowed domain ok.test", root=editor)
+    time.sleep(0.5)
+    press(find("Lock: Random text", root=editor))
+    focus(find("Text length", root=editor))
+    key("ctrl+a")
+    type_text("12")
+    press(find("Save", root=editor))
+    until(no_dialog, "the filter editor to close")
+    until(lambda: "Ads: on · locked" in cornctl("filters").stdout, "cornctl to list the filter locked")
+    find("Unlock Ads")
+    # Allowing a domain loosens the filter: the daemon holds it back, and the row says when it applies.
+    waiting = until(lambda: says("Loosening change applies at"), "the row to show the waiting loosening change")
+    if "random text 12 characters" not in " ".join(says("0 lists · 1 allowed · 1 extra domain")):
+        fail(f"the filter's summary doesn't show the edit: {labels()}")
+    ok(f"the filter is edited and locked with random text, as cornctl lists it; the row says {waiting[0]!r}")
+
+    # Locked: the switch can't turn it off; the editor offers only stricter edits.
+    until(lambda: (lambda s: s if not enabled(s) else None)(find("Switch Ads")), "the filter's switch to lock")
+    press(find("Edit Ads"))
+    editor = find("Edit Filter", role="dialog")
+    if enabled(find("Remove extra domain ads.test", root=editor)):
+        fail("a locked filter offers removing an extra domain")
+    if not says("Locked — you can only make this filter stricter"):
+        fail("the filter editor doesn't say the filter is locked")
+    if enabled(find("Allowed domains to add", root=editor)):
+        fail("a locked filter takes a new allowed domain")
+    key("Escape")
+    until(no_dialog, "the filter editor to close")
+    ok("a locked filter can't be switched off or loosened in the window")
+
+    # A wrong text is refused; the right one unlocks.
+    dialog, entry, challenge = unlock_dialog("Ads")
+    focus(entry)
+    type_text("wrong text")
+    key("Return")
+    refused = until(lambda: (lambda said: said if said.startswith("Refused") else None)(answer(dialog)), "the filter unlock's refusal")
+    if "unlocked" in cornctl("filters").stdout:
+        fail("a wrong text unlocked the filter")
+    ok(f"a wrong text is refused for the filter ({refused})")
+    challenge = text(described("Text to type", root=dialog)).strip()
+    focus(entry)
+    type_text(challenge)
+    key("Return")
+    until(lambda: "unlocked" in cornctl("filters").stdout, "cornctl to show the filter unlocked")
+    close_dialog(dialog)
+    find("Lock Ads again")
+    ok("the filter is unlocked by typing the text, as cornctl shows")
+
+    # Off, then deleted after a confirmation.
+    press(until(lambda: (lambda s: s if enabled(s) else None)(find("Switch Ads")), "the filter's switch to be offered"))
+    until(lambda: "Ads: off" in cornctl("filters").stdout, "cornctl to show the filter off")
+    press(find("Edit Ads"))
+    editor = find("Edit Filter", role="dialog")
+    press(until(lambda: (lambda d: d if enabled(d) else None)(find("Delete Filter", root=editor)), "Delete Filter to be offered"))
+    press(find("Delete", role="button", root=find("Delete Ads?", role="alert")))
+    until(lambda: "Ads:" not in cornctl("filters").stdout, "cornctl to list no Ads")
+    gone("Switch Ads")
+    ok("the filter is switched off and deleted after a confirmation, as cornctl shows")
+    section(1, "Blocks")
+
+
+def not_browsers():
+    """Add a typed entry and an app chosen from the installed ones to the not-a-browser list, then remove them."""
+    apps = os.path.expanduser("~/.local/share/applications")
+    os.makedirs(apps, exist_ok=True)
+    with open(f"{apps}/example-viewer.desktop", "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=Example Viewer\nExec=/usr/bin/true %U\nIcon=image-x-generic\n")
+    press(find("Not Browsers", role="button"))
+    dialog = find("Not Browsers", role="dialog")
+    focus(find("App to add", root=dialog))
+    type_text("/opt/example/tool")
+    press(find("Add typed app", root=dialog))
+    until(lambda: "/opt/example/tool" in cornctl("not-browsers").stdout, "cornctl to list the typed entry")
+    find("Remove /opt/example/tool", root=dialog)
+    if text(find("App to add", root=dialog)):
+        fail("the field kept the entry that was added")
+    ok("a typed app is added to the not-a-browser list, as cornctl lists it")
+
+    press(find("Choose an installed app", root=dialog))
+    chooser = find("Choose App", role="dialog")
+    focus(find("Search apps", root=chooser))
+    type_text("Example Viewer")
+    row = find("Example Viewer", role="list item", root=chooser)
+    click(row)
+    real = os.path.realpath("/usr/bin/true")
+    until(lambda: real in cornctl("not-browsers").stdout, "cornctl to list the chosen app's executable")
+    item = find(f"Remove {real}", root=dialog)
+    if not [line for line in labels() if line == "Example Viewer"]:
+        fail("the chosen app's entry doesn't name the app")
+    ok(f"an installed app is chosen and stored as its executable ({real}), as cornctl lists it")
+
+    press(item)
+    until(lambda: real not in cornctl("not-browsers").stdout, "cornctl to drop the chosen app")
+    press(find("Remove /opt/example/tool", root=dialog))
+    until(lambda: "no apps are marked" in cornctl("not-browsers").stdout, "cornctl to list no not-browsers")
+    find("No apps are on the list.", root=dialog)
+    close_dialog(dialog)
+    ok("both entries are removed from the not-a-browser list, as cornctl shows")
+
+
+def segment_focus():
+    """A segment's time field keeps the focus and the cursor through a lock flip that rebuilds the form."""
+    config([
+        block_json(1, "Gęś żółć"),
+        block_json(5, "Evening", mode="scheduled", web=["late.test"],
+                   segments=[{"start": 18 * 60, "end": 22 * 60, "breakRule": {"none": {}}}],
+                   lock={"randomText": {"length": 8, "kind": "characters", "hidden": False, "clearOnError": True}}),
+    ])
+    find("Switch Evening")
+    dialog, entry, challenge = unlock_dialog("Evening")
+    focus(entry)
+    type_text(challenge)
+    key("Return")
+    until(lambda: "unlocked" in cornctl("status").stdout, "Evening to unlock")
+    close_dialog(dialog)
+    press(find("Edit Evening"))
+    editor = find("Edit Block", role="dialog")
+    until(lambda: says("Unlocked — you can loosen"), "the editor to say Evening is unlocked")
+    field = find("Segment 1 to", root=editor)
+    focus(field)
+    key("ctrl+a")
+    type_text("23:0")
+    out = cornctl("lock", "Evening")
+    if out.returncode != 0:
+        fail(f"cornctl lock Evening: {out.stdout}{out.stderr}")
+    until(lambda: says("Locked — you can only make this block stricter"), "the editor to follow the lock")
+    time.sleep(0.5)
+    type_text("0")
+    got = text(find("Segment 1 to", root=editor))
+    if got != "23:00":
+        fail(f"the segment's time field reads {got!r} after the lock flip, not '23:00'")
+    press(find("Save", root=editor))
+    until(no_dialog, "the editor to close")
+    until(lambda: "23:00" in cornctl("list").stdout, "cornctl to list the longer segment")
+    ok("a segment's time field keeps the focus through a lock flip, and the stricter edit is saved")
+    # Unlocked again, so the next import may replace it.
+    dialog, entry, challenge = unlock_dialog("Evening")
+    focus(entry)
+    type_text(challenge)
+    key("Return")
+    until(lambda: "unlocked" in cornctl("status").stdout, "Evening to unlock again")
+    close_dialog(dialog)
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def stats_file(today):
+    """Synthetic statistics: Social 3 site stops today (two at 09, one at 14, 12 min of allowance), Evenings 2 app
+    stops yesterday at 19."""
+    yesterday = today - datetime.timedelta(days=1)
+    social, evenings = "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"
+
+    def hours(**at):
+        return [at.get(f"h{h}", 0) for h in range(24)]
+
+    def at(day, h, m):
+        return datetime.datetime(day.year, day.month, day.day, h, m, tzinfo=datetime.timezone.utc).timestamp()
+
+    days = [
+        {"day": yesterday.strftime("%Y-%m-%d"), "block": evenings, "siteStops": 0, "appStops": 2, "allowanceSeconds": 0,
+         "hours": hours(h19=2), "sites": {}, "apps": {"/usr/lib/example/game": 2}},
+        {"day": today.strftime("%Y-%m-%d"), "block": social, "siteStops": 3, "appStops": 0, "allowanceSeconds": 720,
+         "hours": hours(h9=2, h14=1), "sites": {"social.test": 2, "video.test": 1}, "apps": {}},
+    ]
+    recent = [
+        {"id": "00000000-0000-4000-a000-000000000001", "at": at(yesterday, 19, 5), "block": evenings, "kind": "app", "target": "/usr/lib/example/game"},
+        {"id": "00000000-0000-4000-a000-000000000002", "at": at(yesterday, 19, 40), "block": evenings, "kind": "app", "target": "/usr/lib/example/game"},
+        {"id": "00000000-0000-4000-a000-000000000003", "at": at(today, 9, 10), "block": social, "kind": "site", "target": "social.test"},
+        {"id": "00000000-0000-4000-a000-000000000004", "at": at(today, 9, 40), "block": social, "kind": "site", "target": "video.test"},
+        {"id": "00000000-0000-4000-a000-000000000005", "at": at(today, 14, 5), "block": social, "kind": "site", "target": "social.test"},
+    ]
+    return {"days": days, "recent": recent, "seen": [r["id"] for r in recent]}
+
+
+def synthetic():
+    """The blocks and filters of the statistics check and the screenshots."""
+    config([
+        block_json(1, "Social", web=["social.test", "video.test", "news.test"], lock={"randomText": {"length": 24, "kind": "characters", "hidden": False, "clearOnError": True}}),
+        block_json(2, "Evenings", mode="scheduled", web=["games.test"], apps=[{"binary": {"path": "/usr/lib/example/game"}}],
+                   segments=[{"start": d * 1440 + 18 * 60, "end": d * 1440 + 23 * 60, "breakRule": {"allowance": {"minutes": 30, "reset": "day"}}} for d in range(5)],
+                   lock={"delay": {"minutes": 15}}),
+        block_json(3, "Shopping", enabled=False, web=["shop.test"]),
+        block_json(4, "Nights", mode="scheduled", web=["*.test"], segments=[{"start": 6 * 1440 + 23 * 60, "end": 7 * 60, "breakRule": {"none": {}}}],
+                   lockWindow={"kind": "lockedDuring", "startMinute": 22 * 60, "endMinute": 6 * 60, "days": list(range(7))}),
+    ], [
+        filter_json(1, "Ads", sources=[{"url": "https://lists.example/ads.txt", "format": "hosts"}], allowlist=["ok.test"],
+                    extraDomains=["tracker.test"], lock={"randomText": {"length": 16, "kind": "characters", "hidden": False, "clearOnError": True}}),
+        filter_json(2, "Gambling", sources=[{"url": "https://lists.example/gambling.txt", "format": "domains"}], lock={"delay": {"minutes": 30}}),
+        filter_json(3, "Social media", enabled=False, extraDomains=["social.test", "video.test"]),
+    ])
+
+
+def statistics():
+    """Statistics of synthetic numbers show the expected values as text, for 7 days and for today."""
+    stop_daemon()
+    with open(os.path.join(DEV, "stats.json"), "w") as f:
+        json.dump(stats_file(utc_now()), f)
+    start_daemon()
+    synthetic()
+    until(lambda: find_now(lambda n: n.get_name() == "Switch Social" and showing(n)), "the synthetic blocks")
+    section(3, "Statistics")
+    ok("Ctrl+3 shows the Statistics section")
+    today = utc_now()
+    yesterday = today - datetime.timedelta(days=1)
+    name = lambda d: f"{d.strftime('%a')} {d.day} {d.strftime('%b')}"
+    chart = find("Stopped attempts per day", role="image", timeout=15)
+    wanted = f"{name(yesterday)}: 2 stops (Evenings 2); {name(today)}: 3 stops (Social 3)"
+    if chart.get_description() != wanted:
+        fail(f"the daily chart reads {chart.get_description()!r}, not {wanted!r}")
+    hourly = find("Stopped attempts by hour of the day", role="image")
+    wanted = "09:00–09:59: 2 stops (Social 2); 14:00–14:59: 1 stop (Social 1); 19:00–19:59: 2 stops (Evenings 2)"
+    if hourly.get_description() != wanted:
+        fail(f"the hourly chart reads {hourly.get_description()!r}, not {wanted!r}")
+    for line in ["3 stops · 3 sites · 0 apps · 12 min of allowance", "2 stops · 0 sites · 2 apps", "Top sites: social.test 2, video.test 1",
+                 "Top apps: /usr/lib/example/game 2"]:
+        until(lambda: line in labels(), f"the statistics to say {line!r}")
+    ok("the 7-day statistics of synthetic numbers show the expected values, as text too")
+
+    press(find("Period: Today", role="toggle button"))
+    until(lambda: "0 stops · 0 sites · 0 apps" in labels() and "Today's stops" in labels(), "the statistics for today")
+    hourly = find("Stopped attempts by hour of the day", role="image")
+    wanted = "09:00–09:59: 2 stops (Social 2); 14:00–14:59: 1 stop (Social 1)"
+    if hourly.get_description() != wanted:
+        fail(f"today's hourly chart reads {hourly.get_description()!r}, not {wanted!r}")
+    group = find_now(lambda n: (n.get_name() or "").startswith("Social · 3") and showing(n))
+    if group is None:
+        fail(f"today's stops have no group 'Social · 3 · …': {labels()}")
+    press(find("Period: 7 days", role="toggle button"))
+    find("Stopped attempts per day", role="image")
+    section(1, "Blocks")
+    ok("today's statistics show today's numbers and the stops grouped by block")
 
 
 def editor_draft():
     """An open editor keeps its draft: typed for longer than two refreshes while cornctl locks the block, through
     the banner's "Unlock…" and "Lock again", with the focus and the text cursor where they were after each lock flip
-    rebuilds the form; Cancel and Escape ask before throwing it away."""
+    rebuilds the form; Cancel and Escape ask before throwing it away. Each lock flip must give the focus back at once,
+    as the window's notes show."""
+    notes_before = focus_notes()
     dialog, entry, challenge = unlock_dialog("Focus")
     focus(entry)
     type_text(challenge)
@@ -623,6 +992,10 @@ def editor_draft():
     if text(control("Name", root=editor)) != "Focus deep work block":
         fail(f"Lock again lost the draft: {text(control('Name', root=editor))!r}")
     ok("the banner's Lock again locks the block, as cornctl shows; the draft and the lock window field's focus stay")
+    notes = focus_notes()
+    if any(notes[k] > notes_before[k] for k in ("missed at once", "put back ahead of input", "missed ahead of input")):
+        fail(f"a lock flip left the focus out of its control after the rebuild: {focus_lines()}")
+    ok("each lock flip gave the focus back in the same turn of the main loop that rebuilt the form")
 
     # Escape asks: Keep Editing keeps the draft; Cancel asks again and Discard throws it away.
     key("Escape")
@@ -639,25 +1012,15 @@ def editor_draft():
 
 
 def screenshots():
-    """The list, the editor and the unlock dialog at 1366×768, light and dark, with synthetic blocks."""
+    """The lists, the editors, the unlock dialog and the statistics at 1366×768, light and dark, with synthetic
+    blocks, filters and numbers; each scheme from a window opened anew, so no earlier answer is left on screen."""
     if not SHOTS:
         return
-    week = 7 * 24 * 60
-    config([
-        block_json(1, "Social", web=["social.test", "video.test", "news.test"], lock={"randomText": {"length": 24, "kind": "characters", "hidden": False, "clearOnError": True}}),
-        block_json(2, "Evenings", mode="scheduled", web=["games.test"], apps=[{"binary": {"path": "/usr/lib/example/game"}}],
-                   segments=[{"start": d * 1440 + 18 * 60, "end": d * 1440 + 23 * 60, "breakRule": {"allowance": {"minutes": 30, "reset": "day"}}} for d in range(5)],
-                   lock={"delay": {"minutes": 15}}),
-        block_json(3, "Shopping", enabled=False, web=["shop.test"]),
-        block_json(4, "Nights", mode="scheduled", web=["*.test"], segments=[{"start": 6 * 1440 + 23 * 60, "end": 7 * 60, "breakRule": {"none": {}}}],
-                   lockWindow={"kind": "lockedDuring", "startMinute": 22 * 60, "endMinute": 6 * 60, "days": list(range(7))}),
-    ])
+    global window
     for scheme in ["light", "dark"]:
-        global window
-        if scheme == "dark":
-            key("ctrl+w")
-            window.wait(10)
-            start_window(ADW_DEBUG_COLOR_SCHEME="prefer-dark")
+        key("ctrl+w")
+        window.wait(10)
+        start_window(**({"ADW_DEBUG_COLOR_SCHEME": "prefer-dark"} if scheme == "dark" else {}))
         until(lambda: find_now(lambda n: n.get_name() == "Switch Social" and showing(n)), "the synthetic blocks")
         time.sleep(1)
         shot(f"list-{scheme}")
@@ -666,19 +1029,38 @@ def screenshots():
         time.sleep(1)
         shot(f"editor-{scheme}")
         key("Escape")
-        time.sleep(0.5)
+        until(no_dialog, "the editor to close")
         dialog, entry, challenge = unlock_dialog("Social")
         focus(entry)
         type_text(challenge[:9])
         time.sleep(0.5)
         shot(f"unlock-{scheme}")
         close_dialog(dialog)
-    ok("screenshots of the list, the editor and the unlock dialog, light and dark")
+        section(2, "Filters")
+        find("Switch Gambling")
+        time.sleep(1)
+        shot(f"filters-{scheme}")
+        press(find("Edit Ads"))
+        find("Edit Filter", role="dialog")
+        time.sleep(1)
+        shot(f"filter-editor-{scheme}")
+        key("Escape")
+        until(no_dialog, "the filter editor to close")
+        section(3, "Statistics")
+        find("Stopped attempts per day", role="image", timeout=15)
+        time.sleep(1)
+        shot(f"statistics-{scheme}")
+        section(1, "Blocks")
+    ok("screenshots of the lists, the editors, the unlock dialog and the statistics, light and dark")
 
 
 if __name__ == "__main__":
     try:
-        main()
+        flips(int(os.environ["FLIPS"])) if os.environ.get("FLIPS") else main()
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        fail(f"an exception; the window {'runs' if window is None or window.poll() is None else f'ended with {window.returncode}'}")
     finally:
         for p in [window, daemon]:
             if p is not None and p.poll() is None:

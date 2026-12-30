@@ -3,8 +3,19 @@ import CornCore
 import CornWindow
 import Foundation
 
-/// The block list window: draws `WindowState`, sends what the user does to the daemon through `DaemonLink`, and opens
-/// the editor and the unlock dialog. It decides nothing itself.
+/// An open editor of a block or a filter, as the window sees it: whether closing it throws work away, and how to ask.
+protocol OpenEditor: AnyObject {
+    var widget: Widget { get }
+    func render()
+    /// Closing would throw a changed draft (or typed text) away.
+    var hasChanges: Bool { get }
+    /// Asks as Cancel does; `discarded` runs once the user threw the changes away and the editor closed.
+    func confirmDiscard(then discarded: (() -> Void)?)
+}
+
+/// The main window: Blocks, Filters and Statistics, switched in the header as on macOS (Ctrl+1, Ctrl+2, Ctrl+3).
+/// It draws `WindowState`, sends what the user does to the daemon through `DaemonLink`, and opens the editors, the
+/// unlock dialog and the not-a-browser list. It decides nothing itself.
 final class MainWindow {
     let window: Widget
     private let link: DaemonLink
@@ -14,17 +25,20 @@ final class MainWindow {
 
     private let daemonBanner: OpaquePointer
     private let agentBanner: OpaquePointer
-    private let stack: Widget
-    private let list: Widget
-    private var rows: [UUID: RowWidgets] = [:]
-    private var order: [UUID] = []
-    private let noticeBar: Widget
-    private let noticeLabel: Widget
-    private let noticeUnlock: Widget
+    private let sections: OpaquePointer
     private let newButton: Widget
+    private let refreshLists: Widget
+    private let blocks: BlocksPage
+    private let filters: FiltersPage
+    private let statistics: StatsPage
 
-    private var editor: EditorDialog?
+    private var editor: OpenEditor?
+    private var closeAfterEditor = false
+    /// The window's `close-request` is being emitted (Ctrl+W, the title bar's close button, the window manager).
+    private var closing = false
+    private var dialogOpen: Bool { editor != nil || unlock != nil || notBrowsers != nil }
     private var unlock: UnlockDialog?
+    private var notBrowsers: NotBrowsersDialog?
 
     init(application: Ptr, link: DaemonLink) {
         self.link = link
@@ -38,69 +52,72 @@ final class MainWindow {
         cc_accessible_label(newButton, "New Block")
         gtk_widget_set_tooltip_text(newButton, "New Block (Ctrl+N)")
         adw_header_bar_pack_start(c(header), newButton)
+        refreshLists = gtk_button_new_with_mnemonic("_Refresh Lists")
+        cc_accessible_label(refreshLists, "Refresh Lists")
+        gtk_widget_set_tooltip_text(refreshLists, "Fetch the lists of every filter that is on now")
+        adw_header_bar_pack_start(c(header), refreshLists)
+        let notBrowsersButton = gtk_button_new_with_mnemonic("N_ot Browsers…")!
+        cc_accessible_label(notBrowsersButton, "Not Browsers")
+        gtk_widget_set_tooltip_text(notBrowsersButton, "Apps that are never treated as browsers")
+        adw_header_bar_pack_end(c(header), notBrowsersButton)
 
         daemonBanner = c(adw_banner_new("")!)
         adw_banner_set_use_markup(daemonBanner, 0)
         agentBanner = c(adw_banner_new("")!)
         adw_banner_set_use_markup(agentBanner, 0)
 
-        list = gtk_list_box_new()
-        gtk_list_box_set_selection_mode(c(list), GTK_SELECTION_NONE)
-        gtk_widget_add_css_class(list, "boxed-list")
-        cc_accessible_label(list, "Blocks")
-        let clamp = adw_clamp_new()!
-        adw_clamp_set_maximum_size(c(clamp), 1100)
-        adw_clamp_set_child(c(clamp), list)
-        for side in [gtk_widget_set_margin_top, gtk_widget_set_margin_bottom, gtk_widget_set_margin_start, gtk_widget_set_margin_end] {
-            side(clamp, 12)
+        sections = c(adw_view_stack_new()!)
+        let switcher = adw_view_switcher_new()!
+        adw_view_switcher_set_stack(c(switcher), c(sections))
+        adw_view_switcher_set_policy(c(switcher), ADW_VIEW_SWITCHER_POLICY_WIDE)
+        cc_accessible_label(switcher, "Show")
+        adw_header_bar_set_title_widget(c(header), switcher)
+
+        blocks = BlocksPage()
+        filters = FiltersPage()
+        statistics = StatsPage()
+        let icons = [WindowSection.blocks: "action-unavailable-symbolic", .filters: "view-list-symbolic", .statistics: "power-profile-balanced-symbolic"]
+        for (section, page) in [(WindowSection.blocks, blocks.widget), (.filters, filters.widget), (.statistics, statistics.widget)] {
+            let p = adw_view_stack_add_titled(c(sections), page, section.page, section.rawValue)
+            adw_view_stack_page_set_icon_name(p, icons[section])
+            adw_view_stack_page_set_use_underline(p, 0)
         }
-        let scroll = gtk_scrolled_window_new()!
-        gtk_scrolled_window_set_child(c(scroll), clamp)
-        gtk_scrolled_window_set_policy(c(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC)
+        gtk_widget_set_vexpand(w(sections), 1)
 
-        let empty = adw_status_page_new()!
-        adw_status_page_set_title(c(empty), "No blocks")
-        adw_status_page_set_description(c(empty), "Add a block to start.")
-        adw_status_page_set_icon_name(c(empty), "action-unavailable-symbolic")
-        let waiting = adw_status_page_new()!
-        adw_status_page_set_title(c(waiting), "corn-controld")
-        adw_status_page_set_icon_name(c(waiting), "network-offline-symbolic")
-
-        stack = gtk_stack_new()
-        gtk_stack_add_named(c(stack), scroll, "list")
-        gtk_stack_add_named(c(stack), empty, "empty")
-        gtk_stack_add_named(c(stack), waiting, "waiting")
-        gtk_widget_set_vexpand(stack, 1)
-
-        noticeLabel = label("", ["notice"])
-        gtk_widget_set_hexpand(noticeLabel, 1)
-        gtk_label_set_selectable(c(noticeLabel), 1)
-        cc_accessible_description(noticeLabel, "The daemon's answer")
-        noticeUnlock = gtk_button_new_with_label("Unlock…")
-        noticeBar = box(false, spacing: 12, [noticeLabel, noticeUnlock])
-        for side in [gtk_widget_set_margin_top, gtk_widget_set_margin_bottom, gtk_widget_set_margin_start, gtk_widget_set_margin_end] {
-            side(noticeBar, 12)
-        }
-
-        let content = box(true, spacing: 0, [w(daemonBanner), w(agentBanner), stack, noticeBar])
+        let content = box(true, spacing: 0, [w(daemonBanner), w(agentBanner), w(sections)])
         let toolbar = adw_toolbar_view_new()!
         adw_toolbar_view_add_top_bar(c(toolbar), header)
         adw_toolbar_view_set_content(c(toolbar), content)
         adw_application_window_set_content(c(window), toolbar)
 
-        on(newButton, "clicked") { [unowned self] in openEditor(nil) }
-        on(noticeUnlock, "clicked") { [unowned self] in
-            if let id = state.unlockOffer { openUnlock(id) }
+        blocks.window = self
+        filters.window = self
+        statistics.window = self
+        on(newButton, "clicked") { [unowned self] in newInSection() }
+        on(refreshLists, "clicked") { [unowned self] in refreshFilterLists() }
+        on(notBrowsersButton, "clicked") { [unowned self] in openNotBrowsers() }
+        onPointer(sections, "notify::visible-child-name") { [unowned self] _ in sectionChanged() }
+        for section in WindowSection.allCases {
+            shortcut(section.shortcut) { [unowned self] in if !dialogOpen { showSection(section) } }
         }
-        shortcut("<Control>n") { [unowned self] in openEditor(nil) }
+        shortcut("<Control>n") { [unowned self] in if !dialogOpen { newInSection() } }
         shortcut("<Control>w") { [unowned self] in gtk_window_close(c(window)) }
         shortcut("<Control>r") { [unowned self] in refresh() }
         onBool(window, "close-request") { [unowned self] in
+            // libadwaita answers first while a dialog is open (an editor then asks through `close-attempt`, see
+            // `afterDiscard`); this is the fallback should the window's handler run with an editor still open.
+            if let editor, editor.hasChanges {
+                editor.confirmDiscard(then: afterDiscard)
+                return true
+            }
             // Closing the window ends the process; nothing polls once it is gone.
             plan.windowOpen = false
             if timer != 0 { g_source_remove(timer); timer = 0 }
+            statistics.stop()
             return false
         }
+        watchClosing()
+        sectionChanged()
         render()
     }
 
@@ -115,18 +132,58 @@ final class MainWindow {
             tick()
             return plan.windowOpen
         }
+        sectionChanged()
     }
 
-    private func shortcut(_ trigger: String, _ f: @escaping () -> Void) {
+    private func shortcut(_ trigger: String, on target: Widget? = nil, _ f: @escaping () -> Void) {
         let controller = gtk_shortcut_controller_new()!
-        gtk_shortcut_controller_set_scope(c(controller), GTK_SHORTCUT_SCOPE_GLOBAL)
+        if target == nil {
+            gtk_shortcut_controller_set_scope(c(controller), GTK_SHORTCUT_SCOPE_GLOBAL)
+        } else {
+            // On a dialog: taken before its text fields see the key.
+            gtk_shortcut_controller_set_scope(c(controller), GTK_SHORTCUT_SCOPE_LOCAL)
+            gtk_event_controller_set_propagation_phase(c(controller), GTK_PHASE_CAPTURE)
+        }
         let data = Unmanaged.passRetained(ShortcutBox(f)).toOpaque()
         let action = gtk_callback_action_new({ _, _, data in
             Unmanaged<ShortcutBox>.fromOpaque(data!).takeUnretainedValue().f()
             return 1
         }, data, { data in Unmanaged<ShortcutBox>.fromOpaque(data!).release() })
         gtk_shortcut_controller_add_shortcut(c(controller), gtk_shortcut_new(gtk_shortcut_trigger_parse_string(trigger), action))
-        gtk_widget_add_controller(window, c(controller))
+        gtk_widget_add_controller(target ?? window, c(controller))
+    }
+
+    // MARK: Sections
+
+    var section: WindowSection {
+        let name = adw_view_stack_get_visible_child_name(sections).map { String(cString: $0) } ?? ""
+        return WindowSection.allCases.first { $0.page == name } ?? .blocks
+    }
+
+    func showSection(_ section: WindowSection) {
+        guard self.section != section else { return }
+        adw_view_stack_set_visible_child_name(sections, section.page)
+    }
+
+    /// The header follows the section shown; statistics are asked for only while they are shown.
+    private func sectionChanged() {
+        let section = self.section
+        if let title = section.newTitle {
+            gtk_button_set_label(c(newButton), "_" + title)
+            cc_accessible_label(newButton, title)
+            gtk_widget_set_tooltip_text(newButton, "\(title) (Ctrl+N)")
+        }
+        show(newButton, section.newTitle != nil)
+        show(refreshLists, section == .filters)
+        if section == .statistics && plan.windowOpen { statistics.start() } else { statistics.stop() }
+    }
+
+    private func newInSection() {
+        switch section {
+        case .blocks: openEditor(nil)
+        case .filters: openFilterEditor(nil)
+        case .statistics: break
+        }
     }
 
     // MARK: The daemon
@@ -142,10 +199,20 @@ final class MainWindow {
         }
     }
 
-    /// Sends a change from the list and shows the daemon's answer under it.
-    private func change(_ request: DaemonRequest, block: UUID) {
+    /// Sends a change from a list and shows the daemon's answer under that list.
+    func change(_ request: DaemonRequest, target: LockTarget) {
         link.send(request) { [unowned self] outcome in
-            state.answered(outcome, block: block)
+            state.answered(outcome, target: target)
+            render()
+            refresh()
+        }
+    }
+
+    private func refreshFilterLists() {
+        sensitive(refreshLists, false)
+        link.send(.refreshFilters) { [unowned self] outcome in
+            sensitive(refreshLists, true)
+            state.listsRefreshed(outcome)
             render()
             refresh()
         }
@@ -154,10 +221,15 @@ final class MainWindow {
     /// Sends a request for a dialog; its answer comes to `then`, then the window refreshes.
     func send(_ request: DaemonRequest, then: @escaping (Outcome) -> Void) {
         link.send(request) { [unowned self] outcome in
-            if case .unreachable = outcome { state.answered(outcome, block: UUID()) }
+            if case .unreachable = outcome { state.answered(outcome, target: nil) }
             then(outcome)
             refresh()
         }
+    }
+
+    /// Asks the daemon something that changes nothing (statistics); no refresh follows.
+    func query(_ request: DaemonRequest, then: @escaping (Outcome) -> Void) {
+        link.send(request) { outcome in then(outcome) }
     }
 
     var now: Date { state.now(monotonic: DaemonTimeAnchor.monotonicNow(), fallback: Date()) }
@@ -166,7 +238,8 @@ final class MainWindow {
 
     /// Once a second: countdowns move without a new status.
     private func tick() {
-        renderRows()
+        blocks.renderRows(state, now: now)
+        filters.renderRows(state, now: now)
         unlock?.render()
     }
 
@@ -177,56 +250,14 @@ final class MainWindow {
         let agent = state.agentLine
         adw_banner_set_title(agentBanner, agent ?? "")
         adw_banner_set_revealed(agentBanner, agent == nil ? 0 : 1)
-
-        let page = state.isEmpty ? "empty" : state.configuration.blocks.isEmpty && state.reach != .answering ? "waiting" : "list"
-        if String(cString: gtk_stack_get_visible_child_name(c(stack))) != page { gtk_stack_set_visible_child_name(c(stack), page) }
-        renderRows()
-
-        if let notice = state.notice {
-            setText(noticeLabel, notice.text)
-            if notice.isError { gtk_widget_add_css_class(noticeLabel, "error") } else { gtk_widget_remove_css_class(noticeLabel, "error") }
-        }
-        show(noticeBar, state.notice != nil)
-        let offer = state.unlockOffer
-        show(noticeUnlock, offer != nil)
-        if let offer { cc_accessible_label(noticeUnlock, "Unlock \(state.block(offer)?.name ?? "the block")") }
-
+        blocks.render(state, now: now)
+        filters.render(state, now: now)
         editor?.render()
         unlock?.render()
+        notBrowsers?.render()
     }
 
-    private func renderRows() {
-        let rowsNow = state.rows(now: now)
-        let ids = rowsNow.map(\.id)
-        if ids != order {
-            // The set of blocks changed: rows are rebuilt (keeping those that stay, so focus survives).
-            var keep: [UUID: RowWidgets] = [:]
-            while let child = gtk_widget_get_first_child(list) { gtk_list_box_remove(c(list), child) }
-            for row in rowsNow {
-                let widgets = rows[row.id] ?? RowWidgets(id: row.id, window: self)
-                keep[row.id] = widgets
-                gtk_list_box_append(c(list), widgets.row)
-            }
-            rows = keep
-            order = ids
-        }
-        for row in rowsNow { rows[row.id]?.update(row) }
-    }
-
-    // MARK: Actions
-
-    fileprivate func toggled(_ id: UUID, _ on: Bool) {
-        guard let row = state.rows(now: now).first(where: { $0.id == id }) else { return }
-        change(row.switchRequest(on), block: id)
-    }
-
-    fileprivate func lockAction(_ id: UUID) {
-        guard let row = state.rows(now: now).first(where: { $0.id == id }), let action = row.lockAction else { return }
-        switch action {
-        case .unlock: openUnlock(id)
-        case .lockAgain: change(row.lockAgainRequest, block: id)
-        }
-    }
+    // MARK: Dialogs
 
     /// Opens the editor for block `id`, or for a new block.
     func openEditor(_ id: UUID?) {
@@ -240,95 +271,79 @@ final class MainWindow {
         }
         let dialog = EditorDialog(session: session, window: self)
         editor = dialog
-        dialog.present(over: window) { [unowned self] in editor = nil }
+        closesWindow(dialog.widget)
+        dialog.present(over: window) { [unowned self] in editorClosed() }
     }
 
-    /// Opens the unlock dialog for block `id` (over the editor when one is open).
-    func openUnlock(_ id: UUID) {
+    /// Opens the editor for filter `id`, or for a new filter.
+    func openFilterEditor(_ id: UUID?) {
+        guard editor == nil else { return }
+        let session: FilterEditorSession
+        if let id {
+            guard let filter = state.filter(id) else { return }
+            session = FilterEditorSession(editing: filter)
+        } else {
+            session = FilterEditorSession()
+        }
+        let dialog = FilterEditorDialog(session: session, window: self)
+        editor = dialog
+        closesWindow(dialog.widget)
+        dialog.present(over: window) { [unowned self] in editorClosed() }
+    }
+
+    /// What an editor's Discard does past closing itself: when the window's close asked (libadwaita turns a window
+    /// close into the open dialog's `close-attempt`), the window closes once the editor has gone, at the next turn
+    /// of the main loop, since libadwaita keeps a window open while a dialog in it is still closing.
+    var afterDiscard: (() -> Void)? {
+        closing ? { [weak self] in self?.closeAfterEditor = true } : nil
+    }
+
+    /// Notes each emission of the window's `close-request` before any handler runs: libadwaita's handler, connected
+    /// before ours, stops the emission while a dialog is open, so ours never sees it.
+    private func watchClosing() {
+        let hook: GSignalEmissionHook = { _, count, values, data in
+            guard count > 0, let values, let data else { return 1 }
+            let me = Unmanaged<MainWindow>.fromOpaque(data).takeUnretainedValue()
+            if g_value_get_object(values) == UnsafeMutableRawPointer(me.window) {
+                me.closing = true
+                onMain { me.closing = false }
+            }
+            return 1
+        }
+        // The window lives as long as the process.
+        g_signal_add_emission_hook(g_signal_lookup("close-request", gtk_window_get_type()), 0, hook,
+                                   Unmanaged.passUnretained(self).toOpaque(), nil)
+    }
+
+    private func editorClosed() {
+        editor = nil
+        // At the next turn of the main loop: `closed` comes while the dialog still sits in the window.
+        if closeAfterEditor { onMain { [weak self] in if let self { gtk_window_close(c(window)) } } }
+    }
+
+    /// Ctrl+W in an editor closes the window as it does elsewhere (asking about the editor's changes first): a
+    /// dialog takes the keys before the window's own shortcuts see them.
+    private func closesWindow(_ dialog: Widget) {
+        shortcut("<Control>w", on: dialog) { [unowned self] in gtk_window_close(c(window)) }
+    }
+
+    /// Opens the unlock dialog for a block or filter (over the editor when one is open).
+    func openUnlock(_ target: LockTarget) {
         guard unlock == nil else { return }
-        let dialog = UnlockDialog(block: id, window: self)
+        let dialog = UnlockDialog(target: target, window: self)
         unlock = dialog
         dialog.present(over: editor?.widget ?? window) { [unowned self] in unlock = nil }
+    }
+
+    func openNotBrowsers() {
+        guard notBrowsers == nil else { return }
+        let dialog = NotBrowsersDialog(window: self)
+        notBrowsers = dialog
+        dialog.present(over: window) { [unowned self] in notBrowsers = nil }
     }
 }
 
 private final class ShortcutBox {
     let f: () -> Void
     init(_ f: @escaping () -> Void) { self.f = f }
-}
-
-/// The widgets of one block's row.
-private final class RowWidgets {
-    let row: Widget
-    private let toggle: Widget
-    private let name: Widget
-    private let summary: Widget
-    private let activity: Widget
-    private let lock: Widget
-    private let edit: Widget
-    private let lockButton: Widget
-    private var quiet = false
-
-    init(id: UUID, window: MainWindow) {
-        toggle = gtk_switch_new()
-        gtk_widget_set_valign(toggle, GTK_ALIGN_CENTER)
-        name = label("", ["heading"])
-        summary = label("", ["dim-label", "caption"])
-        let left = box(true, spacing: 2, [name, summary])
-        gtk_widget_set_hexpand(left, 1)
-        gtk_widget_set_valign(left, GTK_ALIGN_CENTER)
-        activity = label("", [], xalign: 1)
-        gtk_label_set_justify(c(activity), GTK_JUSTIFY_RIGHT)
-        lock = label("", ["dim-label", "caption"], xalign: 1)
-        let right = box(true, spacing: 2, [activity, lock])
-        gtk_widget_set_valign(right, GTK_ALIGN_CENTER)
-        edit = button("Edit…") { [unowned window] in window.openEditor(id) }
-        gtk_widget_set_valign(edit, GTK_ALIGN_CENTER)
-        lockButton = button("Unlock…") { [unowned window] in window.lockAction(id) }
-        gtk_widget_set_valign(lockButton, GTK_ALIGN_CENTER)
-        let content = box(false, spacing: 12, [toggle, left, right, edit, lockButton])
-        for side in [gtk_widget_set_margin_top, gtk_widget_set_margin_bottom, gtk_widget_set_margin_start, gtk_widget_set_margin_end] {
-            side(content, 10)
-        }
-        row = gtk_list_box_row_new()
-        gtk_list_box_row_set_activatable(c(row), 0)
-        gtk_list_box_row_set_child(c(row), content)
-        // Held while the row is out of the list (the list is refilled when the blocks change); `deinit` lets it go.
-        g_object_ref_sink(c(row))
-        onStateSet(toggle) { [weak self, unowned window] on in
-            guard let self, !quiet else { return false }
-            // The switch shows the daemon's word: it moves when the refresh after the answer says so.
-            window.toggled(id, on)
-            return true
-        }
-    }
-
-    deinit { g_object_unref(c(row)) }
-
-    func update(_ r: BlockRow) {
-        quiet = true
-        defer { quiet = false }
-        if (gtk_switch_get_active(c(toggle)) != 0) != r.enabled { gtk_switch_set_active(c(toggle), r.enabled ? 1 : 0) }
-        if (gtk_switch_get_state(c(toggle)) != 0) != r.enabled { gtk_switch_set_state(c(toggle), r.enabled ? 1 : 0) }
-        sensitive(toggle, r.switchable)
-        cc_accessible_label(toggle, "Switch \(r.name)")
-        cc_accessible_description(toggle, r.switchable ? (r.enabled ? "on" : "off") : "on, locked: unlock to switch it off")
-        gtk_widget_set_tooltip_text(toggle, r.switchable ? nil : "Locked: unlock the block to switch it off")
-        setText(name, r.name)
-        setText(summary, r.summary)
-        setText(activity, r.activity)
-        setText(lock, r.lock)
-        cc_accessible_label(edit, "Edit \(r.name)")
-        switch r.lockAction {
-        case .unlock?:
-            gtk_button_set_label(c(lockButton), "Unlock…")
-            cc_accessible_label(lockButton, "Unlock \(r.name)")
-        case .lockAgain?:
-            gtk_button_set_label(c(lockButton), "Lock again")
-            cc_accessible_label(lockButton, "Lock \(r.name) again")
-        case nil:
-            break
-        }
-        show(lockButton, r.lockAction != nil)
-    }
 }

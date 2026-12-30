@@ -14,7 +14,8 @@
 #                                       rendering, GTK 4 and libadwaita from the guest's packages; builds corn-control
 #                                       (Release, in CORN_GTK_IMAGE, default corn-control-swift:6.4-gtk from
 #                                       Linux/gtk.Dockerfile), opens it once with synthetic blocks and prints its
-#                                       start time and memory use
+#                                       start time and memory use; then the agent's tray icon on waybar, and
+#                                       shorter on Noctalia (Linux/vm-tray.py), with screenshots of the menu in OUT
 #
 # Needs Docker, /dev/kvm and a container image with QEMU, named in CORN_QEMU_IMAGE: Arch-based, with qemu-system-x86,
 # edk2-ovmf (OVMF in /usr/share/edk2/x64), e2fsprogs and python. The VM gets 4 GB and 4 CPUs, user-mode networking
@@ -53,7 +54,7 @@ if [ "${CORN_VM_NO_BUILD:-}" != 1 ]; then
   docker run --rm --name "$name-build" --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$top:$top" -w "$top/CornCore" \
     "$swift_image" bash -c 'swift build --scratch-path .build/vm --static-swift-stdlib --product corn-controld &&
                             swift build --scratch-path .build/vm --static-swift-stdlib --product cornctl' | tail -2
-  if [ "$mode" = agent ]; then
+  if [ "$mode" = agent ] || [ "$mode" = window ]; then
     docker run --rm --name "$name-build" --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$top:$top" -w "$top/CornCore" \
       "$swift_image" swift build -c release --scratch-path .build/vm --static-swift-stdlib --product corn-control-agent | tail -1
     if [ -n "${CORN_VM_BEFORE:-}" ]; then
@@ -78,7 +79,7 @@ if [ "$mode" = window ]; then
     "$gtk_image" swift build -c release --scratch-path .build/vm-gtk --show-bin-path)
   case "$window_bin" in "$top"/*) ;; *) echo "vm-test: unexpected build folder $window_bin" >&2; exit 1 ;; esac
 fi
-if [ "$mode" = agent ]; then
+if [ "$mode" = agent ] || [ "$mode" = window ]; then
   # The agent as users build it (Linux/README.md), so its CPU is what they get.
   release=$(docker run --rm --name "$name-build" --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$top:$top" -w "$top/CornCore" \
     "$swift_image" swift build -c release --scratch-path .build/vm --show-bin-path)
@@ -94,11 +95,14 @@ if [ "$mode" = agent ]; then
   if [ -n "${CORN_VM_BEFORE:-}" ]; then cp "$work/before/corn-control-agent-before" "$work/payload/"; fi
 fi
 if [ "$mode" = window ]; then
-  cp "$window_bin/corn-control" "$here/vm-window.sh" "$here/pl.mateusz.corncontrol.desktop" "$here/pl.mateusz.corncontrol.svg" "$work/payload/"
+  cp "$window_bin/corn-control" "$here/vm-window.sh" "$here/pl.mateusz.corncontrol.desktop" "$here/pl.mateusz.corncontrol.svg" \
+    "$here/pl.mateusz.corncontrol-offline.svg" "$release/corn-control-agent" "$here/corn-control-agent.service" \
+    "$here/60-corn-control.conf" "$here/vm-tray.py" "$work/payload/"
 fi
 # The persistent overlay of the live session (sparse; archiso finds it by its label). The agent's test installs
 # Hyprland and two browsers into it.
 truncate -s "$([ "$mode" = dns ] && echo 6G || echo 10G)" "$work/overlay.img"
 docker run --rm --name "$name" --device /dev/kvm --cpus 4 --memory 5g \
   -v "$here:/test:ro" -v "$(dirname "$iso"):/iso:ro" -v "$work:/work" -v "$out:/out" "$image" \
-  bash -c "mkfs.ext4 -q -L CORNVM /work/overlay.img && python3 /test/vm-test.py '/iso/$(basename "$iso")' /work /out $mode"
+  bash -c "mkfs.ext4 -q -L CORNVM /work/overlay.img && python3 /test/vm-test.py '/iso/$(basename "$iso")' /work /out $mode;
+           status=\$?; chown -R $(id -u):$(id -g) /work /out; exit \$status"

@@ -46,7 +46,8 @@ private let release: @convention(c) (Ptr?, UnsafeMutablePointer<GClosure>?) -> V
 }
 
 @discardableResult
-private func connect<F>(_ object: some GPointer, _ signal: String, _ f: F, _ callback: GCallback) -> UInt {
+private func connect<F>(_ object: some GPointer, _ signal: String, _ f: F, _ callback: GCallback, shape: String) -> UInt {
+    cc_log_signal(object.raw, signal, shape)
     let data = Unmanaged.passRetained(Box(f) as AnyObject).toOpaque()
     return g_signal_connect_data(c(object), signal, callback, data, release, GConnectFlags(rawValue: 0))
 }
@@ -57,28 +58,28 @@ private func box<F>(_ data: Ptr?) -> F { (Unmanaged<AnyObject>.fromOpaque(data!)
 @discardableResult
 func on(_ object: some GPointer, _ signal: String, _ f: @escaping () -> Void) -> UInt {
     let cb: @convention(c) (Ptr?, Ptr?) -> Void = { _, data in (box(data) as () -> Void)() }
-    return connect(object, signal, f, unsafeBitCast(cb, to: GCallback.self))
+    return connect(object, signal, f, unsafeBitCast(cb, to: GCallback.self), shape: "on")
 }
 
 /// A signal with no arguments that returns a boolean (`close-request`: true stops the window closing).
 @discardableResult
 func onBool(_ object: some GPointer, _ signal: String, _ f: @escaping () -> Bool) -> UInt {
     let cb: @convention(c) (Ptr?, Ptr?) -> gboolean = { _, data in (box(data) as () -> Bool)() ? 1 : 0 }
-    return connect(object, signal, f, unsafeBitCast(cb, to: GCallback.self))
+    return connect(object, signal, f, unsafeBitCast(cb, to: GCallback.self), shape: "onBool")
 }
 
 /// A signal with one pointer argument (`notify::…`, `row-activated`, `response`, `pressed` of a gesture's sequence…).
 @discardableResult
 func onPointer(_ object: some GPointer, _ signal: String, _ f: @escaping (Ptr?) -> Void) -> UInt {
     let cb: @convention(c) (Ptr?, Ptr?, Ptr?) -> Void = { _, argument, data in (box(data) as (Ptr?) -> Void)(argument) }
-    return connect(object, signal, f, unsafeBitCast(cb, to: GCallback.self))
+    return connect(object, signal, f, unsafeBitCast(cb, to: GCallback.self), shape: "onPointer")
 }
 
 /// GtkSwitch's `state-set`: the new state; return true to keep the old state shown until the daemon answers.
 @discardableResult
 func onStateSet(_ object: some GPointer, _ f: @escaping (Bool) -> Bool) -> UInt {
     let cb: @convention(c) (Ptr?, gboolean, Ptr?) -> gboolean = { _, state, data in (box(data) as (Bool) -> Bool)(state != 0) ? 1 : 0 }
-    return connect(object, "state-set", f, unsafeBitCast(cb, to: GCallback.self))
+    return connect(object, "state-set", f, unsafeBitCast(cb, to: GCallback.self), shape: "onStateSet")
 }
 
 /// GtkGestureClick's `pressed`: the gesture itself.
@@ -87,14 +88,36 @@ func onPressed(_ gesture: some GPointer, _ f: @escaping (Ptr) -> Void) -> UInt {
     let cb: @convention(c) (Ptr?, Int32, Double, Double, Ptr?) -> Void = { gesture, _, _, _, data in
         (box(data) as (Ptr) -> Void)(gesture!)
     }
-    return connect(gesture, "pressed", f, unsafeBitCast(cb, to: GCallback.self))
+    return connect(gesture, "pressed", f, unsafeBitCast(cb, to: GCallback.self), shape: "onPressed")
 }
 
 /// GtkDropTarget's `drop`: return whether the drop was taken.
 @discardableResult
 func onDrop(_ target: some GPointer, _ f: @escaping () -> Bool) -> UInt {
     let cb: @convention(c) (Ptr?, Ptr?, Double, Double, Ptr?) -> gboolean = { _, _, _, _, data in (box(data) as () -> Bool)() ? 1 : 0 }
-    return connect(target, "drop", f, unsafeBitCast(cb, to: GCallback.self))
+    return connect(target, "drop", f, unsafeBitCast(cb, to: GCallback.self), shape: "onDrop")
+}
+
+/// A widget's `query-tooltip`: where the pointer is (or whether the keyboard asks), and the tooltip to fill; return
+/// whether to show it.
+@discardableResult
+func onQueryTooltip(_ widget: some GPointer, _ f: @escaping (Int32, Int32, Bool, OpaquePointer) -> Bool) -> UInt {
+    let cb: @convention(c) (Ptr?, Int32, Int32, gboolean, OpaquePointer?, Ptr?) -> gboolean = { _, x, y, keyboard, tooltip, data in
+        guard let tooltip else { return 0 }
+        return (box(data) as (Int32, Int32, Bool, OpaquePointer) -> Bool)(x, y, keyboard != 0, tooltip) ? 1 : 0
+    }
+    return connect(widget, "query-tooltip", f, unsafeBitCast(cb, to: GCallback.self), shape: "onQueryTooltip")
+}
+
+/// A drawing area's draw function: the cairo context, the width and the height.
+func drawWith(_ area: Widget, _ f: @escaping (OpaquePointer, Int32, Int32) -> Void) {
+    let data = Unmanaged.passRetained(Box(f) as AnyObject).toOpaque()
+    let cb: @convention(c) (UnsafeMutablePointer<GtkDrawingArea>?, OpaquePointer?, Int32, Int32, Ptr?) -> Void = { _, cr, width, height, data in
+        guard let cr else { return }
+        (box(data) as (OpaquePointer, Int32, Int32) -> Void)(cr, width, height)
+    }
+    let destroy: @convention(c) (Ptr?) -> Void = { data in Unmanaged<AnyObject>.fromOpaque(data!).release() }
+    gtk_drawing_area_set_draw_func(c(area), cb, data, destroy)
 }
 
 /// Stops the emission of `signal` on `object` from inside its handler (the default handler doesn't run).
@@ -102,15 +125,29 @@ func stopEmission(_ object: some GPointer, _ signal: String) { g_signal_stop_emi
 
 // MARK: Main loop
 
-/// Runs `f` on GTK's main thread at the next turn of its main loop (from any thread).
-func onMain(_ f: @escaping () -> Void) {
+/// Runs `f` on GTK's main thread at the next turn of its main loop (from any thread). `aheadOfInput` runs it before
+/// the input events already queued (`G_PRIORITY_HIGH`; GDK's events have the default priority).
+func onMain(aheadOfInput: Bool = false, _ f: @escaping () -> Void) {
     let data = Unmanaged.passRetained(Box(f) as AnyObject).toOpaque()
     let cb: @convention(c) (Ptr?) -> gboolean = { data in
         (box(data) as () -> Void)()
         return 0
     }
     let destroy: @convention(c) (Ptr?) -> Void = { data in Unmanaged<AnyObject>.fromOpaque(data!).release() }
-    g_idle_add_full(0, cb, data, destroy)
+    g_idle_add_full(aheadOfInput ? -100 : 0, cb, data, destroy)
+}
+
+/// What decides whether `widget` can take the focus now, for the log.
+func focusState(_ widget: Widget) -> String {
+    let yes = { (b: gboolean) in b != 0 ? "yes" : "no" }
+    return "mapped \(yes(gtk_widget_get_mapped(widget))), visible \(yes(gtk_widget_is_visible(widget))), "
+        + "sensitive \(yes(gtk_widget_is_sensitive(widget))), rooted \(gtk_widget_get_root(widget) != nil ? "yes" : "no"); "
+        + "the focus is on \(gtk_widget_get_root(widget).flatMap { gtk_root_get_focus($0) }.map { String(cString: gtk_widget_get_name($0)) } ?? "nothing")"
+}
+
+/// A line for the window's log (standard error).
+func note(_ line: String) {
+    FileHandle.standardError.write(Data("corn-control: \(line)\n".utf8))
 }
 
 /// Calls `f` every `milliseconds` on the main loop while it returns true; returns the source's id.
