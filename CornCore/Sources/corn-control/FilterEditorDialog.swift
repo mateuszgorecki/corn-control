@@ -219,12 +219,24 @@ final class FilterEditorDialog: OpenEditor {
         append(form, domains(allowlist: true))
         append(form, domains(allowlist: false))
         append(form, lockGroup())
-        restore(focus)
-        onMain { [weak self] in
-            guard let self else { return }
-            if let adjustment { gtk_adjustment_set_value(adjustment, position) }
-            restore(focus)
+        // At once, so a key pressed next goes into the new control. GTK drops the first grab after the focused
+        // control was removed (the window's focus stays empty), so it is grabbed twice; then again ahead of the input
+        // events already queued (a key handled first goes to whatever has the focus, here none), should it not have
+        // taken the focus or lost it since. Each miss is noted in the log.
+        if !restore(focus), let focus {
+            let state = keyed[focus.key].map(focusState) ?? ""
+            if restore(focus) {
+                note("focus: \(focus.key) dropped the first grab after the form was rebuilt (\(state)); the second took it")
+            } else {
+                note("focus: \(focus.key) didn't take the focus at once after the form was rebuilt (\(state))")
+            }
         }
+        onMain(aheadOfInput: true) { [weak self] in
+            guard let self, let focus, !holds(focus) else { return }
+            note("focus: \(focus.key) is put back ahead of input")
+            if !restore(focus) { note("focus: \(focus.key) didn't take the focus ahead of input either") }
+        }
+        onMain { if let adjustment { gtk_adjustment_set_value(adjustment, position) } }
     }
 
     private struct Focus {
@@ -239,9 +251,17 @@ final class FilterEditorDialog: OpenEditor {
         return Focus(key: key, cursor: cc_cursor(focus))
     }
 
-    private func restore(_ focus: Focus?) {
-        guard let focus, let target = keyed[focus.key], cc_focus_within(widget, target) == 0 else { return }
-        cc_focus(target, focus.cursor)
+    @discardableResult
+    private func restore(_ focus: Focus?) -> Bool {
+        guard let focus, let target = keyed[focus.key] else { return true }
+        if !holds(focus) { cc_focus(target, focus.cursor) }
+        return holds(focus)
+    }
+
+    /// Whether the control `focus` names has the focus (true when the form has no such control any more).
+    private func holds(_ focus: Focus) -> Bool {
+        guard let target = keyed[focus.key] else { return true }
+        return cc_focus_within(widget, target) != 0
     }
 
     private func edit(shape: Bool = false, _ change: (inout FilterDraft) -> Void) {

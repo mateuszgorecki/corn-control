@@ -125,15 +125,29 @@ func stopEmission(_ object: some GPointer, _ signal: String) { g_signal_stop_emi
 
 // MARK: Main loop
 
-/// Runs `f` on GTK's main thread at the next turn of its main loop (from any thread).
-func onMain(_ f: @escaping () -> Void) {
+/// Runs `f` on GTK's main thread at the next turn of its main loop (from any thread). `aheadOfInput` runs it before
+/// the input events already queued (`G_PRIORITY_HIGH`; GDK's events have the default priority).
+func onMain(aheadOfInput: Bool = false, _ f: @escaping () -> Void) {
     let data = Unmanaged.passRetained(Box(f) as AnyObject).toOpaque()
     let cb: @convention(c) (Ptr?) -> gboolean = { data in
         (box(data) as () -> Void)()
         return 0
     }
     let destroy: @convention(c) (Ptr?) -> Void = { data in Unmanaged<AnyObject>.fromOpaque(data!).release() }
-    g_idle_add_full(0, cb, data, destroy)
+    g_idle_add_full(aheadOfInput ? -100 : 0, cb, data, destroy)
+}
+
+/// What decides whether `widget` can take the focus now, for the log.
+func focusState(_ widget: Widget) -> String {
+    let yes = { (b: gboolean) in b != 0 ? "yes" : "no" }
+    return "mapped \(yes(gtk_widget_get_mapped(widget))), visible \(yes(gtk_widget_is_visible(widget))), "
+        + "sensitive \(yes(gtk_widget_is_sensitive(widget))), rooted \(gtk_widget_get_root(widget) != nil ? "yes" : "no"); "
+        + "the focus is on \(gtk_widget_get_root(widget).flatMap { gtk_root_get_focus($0) }.map { String(cString: gtk_widget_get_name($0)) } ?? "nothing")"
+}
+
+/// A line for the window's log (standard error).
+func note(_ line: String) {
+    FileHandle.standardError.write(Data("corn-control: \(line)\n".utf8))
 }
 
 /// Calls `f` every `milliseconds` on the main loop while it returns true; returns the source's id.

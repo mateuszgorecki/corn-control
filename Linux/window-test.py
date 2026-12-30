@@ -590,7 +590,64 @@ def main():
         fail("a discarded draft was saved")
     ok("closing the window with unsaved changes asks first; Discard closes it and the process ends")
     stop_daemon()
+    print(f"note: the window's focus notes over the run: {focus_notes()}: {focus_lines()}", flush=True)
     print(f"window test: {passed} checks passed", flush=True)
+
+
+def focus_notes():
+    """How often the window noted a focus that didn't stay through a rebuild of an editor's form: the first grab
+    dropped, not taken at once at all, put back ahead of input, not taken then either."""
+    try:
+        with open(LOGS["window"]) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    kinds = {"first grab dropped": "dropped the first grab", "missed at once": "didn't take the focus at once",
+             "put back ahead of input": "is put back ahead of input",
+             "missed ahead of input": "ahead of input either"}
+    return {kind: sum(marker in line for line in lines) for kind, marker in kinds.items()}
+
+
+def focus_lines():
+    """The window's `focus:` notes, each with how often it came."""
+    try:
+        with open(LOGS["window"]) as f:
+            lines = [line.strip() for line in f if "corn-control: focus:" in line]
+    except OSError:
+        lines = []
+    return "; ".join(f"{lines.count(line)}× {line.removeprefix('corn-control: focus: ')}" for line in sorted(set(lines))) or "none"
+
+
+def flips(rounds):
+    """The editor's live lock-flip step (`editor_draft`) `rounds` times on a seeded locked block, each round's result
+    and the window's focus notes printed; a failed round starts the window anew. Exits 1 when any round failed."""
+    start_daemon()
+    config([block_json(1, "Focus", web=["example.test"],
+                       lock={"randomText": {"length": 8, "kind": "characters", "hidden": False, "clearOnError": True}})])
+    start_window()
+    find("Switch Focus")
+    failed = 0
+    for n in range(1, rounds + 1):
+        before = focus_notes()
+        started = time.time()
+        try:
+            editor_draft()
+            result = "passed"
+        except SystemExit:
+            failed += 1
+            result = "FAILED"
+            window.kill()
+            window.wait(10)
+            start_window()
+            if "unlocked" in cornctl("status").stdout:
+                cornctl("lock", "Focus")
+        after = focus_notes()
+        print(f"flip round {n}/{rounds}: {result} in {time.time() - started:.0f} s; focus notes "
+              f"{ {k: after[k] - before[k] for k in after} }", flush=True)
+    print(f"flip rounds: {rounds - failed} passed, {failed} failed; focus notes over all rounds: {focus_notes()}: {focus_lines()}",
+          flush=True)
+    stop_daemon()
+    sys.exit(1 if failed else 0)
 
 
 def section(n, name):
@@ -867,7 +924,9 @@ def statistics():
 def editor_draft():
     """An open editor keeps its draft: typed for longer than two refreshes while cornctl locks the block, through
     the banner's "Unlock…" and "Lock again", with the focus and the text cursor where they were after each lock flip
-    rebuilds the form; Cancel and Escape ask before throwing it away."""
+    rebuilds the form; Cancel and Escape ask before throwing it away. Each lock flip must give the focus back at once,
+    as the window's notes show."""
+    notes_before = focus_notes()
     dialog, entry, challenge = unlock_dialog("Focus")
     focus(entry)
     type_text(challenge)
@@ -933,6 +992,10 @@ def editor_draft():
     if text(control("Name", root=editor)) != "Focus deep work block":
         fail(f"Lock again lost the draft: {text(control('Name', root=editor))!r}")
     ok("the banner's Lock again locks the block, as cornctl shows; the draft and the lock window field's focus stay")
+    notes = focus_notes()
+    if any(notes[k] > notes_before[k] for k in ("missed at once", "put back ahead of input", "missed ahead of input")):
+        fail(f"a lock flip left the focus out of its control after the rebuild: {focus_lines()}")
+    ok("each lock flip gave the focus back in the same turn of the main loop that rebuilt the form")
 
     # Escape asks: Keep Editing keeps the draft; Cancel asks again and Discard throws it away.
     key("Escape")
@@ -993,7 +1056,7 @@ def screenshots():
 
 if __name__ == "__main__":
     try:
-        main()
+        flips(int(os.environ["FLIPS"])) if os.environ.get("FLIPS") else main()
     except Exception:
         import traceback
         traceback.print_exc()

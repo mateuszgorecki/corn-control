@@ -23,7 +23,10 @@
 #     helper's callback must take the signal's arguments and return its value, and every connection in the sources
 #     must have been made
 #
-#   Linux/window-test.sh [--no-build] [--shots DIR]
+#   Linux/window-test.sh [--no-build] [--shots DIR] [--flips N]
+#
+# `--flips N` runs only the editor's live lock-flip step, N times on a seeded locked block, and prints each round's
+# result and how often the window had to put the focus back after a rebuild (its `focus:` notes).
 #
 # Needs Docker and the image `corn-control-swift:6.4-gtk` (or CORN_SWIFT_IMAGE). The container is removed afterwards;
 # screenshots go to DIR (default: none are kept).
@@ -35,11 +38,13 @@ if [ "${1:-}" != "--inside" ]; then
   name=corn-control-window-$$
   build=1
   shots=
+  flips=
   while [ $# -gt 0 ]; do
     case "$1" in
       --no-build) build=0 ;;
       --shots) shots=$(readlink -f "$2"); shift ;;
-      *) echo "usage: Linux/window-test.sh [--no-build] [--shots DIR]" >&2; exit 2 ;;
+      --flips) flips=$2; shift ;;
+      *) echo "usage: Linux/window-test.sh [--no-build] [--shots DIR] [--flips N]" >&2; exit 2 ;;
     esac
     shift
   done
@@ -55,7 +60,7 @@ if [ "${1:-}" != "--inside" ]; then
   mounts=(-v "$top:/src:ro")
   if [ -n "$shots" ]; then mkdir -p "$shots"; mounts+=(-v "$shots:/shots"); fi
   trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-  docker run --rm --init --name "$name" "${mounts[@]}" -e "BIN=/src${bin#"$top"}" -e "HOST_UID=$(id -u)" \
+  docker run --rm --init --name "$name" "${mounts[@]}" -e "BIN=/src${bin#"$top"}" -e "HOST_UID=$(id -u)" -e "FLIPS=$flips" \
     "$image" bash /src/Linux/window-test.sh --inside
   exit
 fi
@@ -63,7 +68,7 @@ fi
 # Inside the container, as root: an ordinary user runs everything (the session bus wants one in the password file).
 useradd -m -u "${HOST_UID:-1000}" -o tester
 chown tester /shots 2>/dev/null || true
-exec setpriv --reuid=tester --regid=tester --init-groups -- env HOME=/home/tester BIN="$BIN" bash -c '
+exec setpriv --reuid=tester --regid=tester --init-groups -- env HOME=/home/tester BIN="$BIN" FLIPS="${FLIPS:-}" bash -c '
 set -euo pipefail
 cd /home/tester
 export DISPLAY=:9 GDK_BACKEND=x11 GSETTINGS_BACKEND=memory LANG=C.UTF-8
@@ -75,6 +80,7 @@ export DBUS_SESSION_BUS_ADDRESS
 /usr/libexec/at-spi-bus-launcher --launch-immediately >/tmp/atspi.log 2>&1 &
 sleep 1
 export CORN_SIGNAL_LOG=/tmp/signals.log
+if [ -n "$FLIPS" ]; then exec python3 -I /src/Linux/window-test.py; fi
 python3 -I /src/Linux/window-test.py
 exec python3 -I /src/Linux/check-signals.py /tmp/signals.log /usr/share/gir-1.0 /src/CornCore/Sources/corn-control
 '
