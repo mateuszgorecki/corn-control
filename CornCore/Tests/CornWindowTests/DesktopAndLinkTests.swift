@@ -118,11 +118,40 @@ struct Gone: Error, CustomStringConvertible { var description: String { "can't r
         plan.windowOpen = true
         got += [plan.want(), plan.want(), plan.want()]
         // One more follows the one on its way, not two.
-        got += [plan.finished(), plan.finished(), plan.want()]
+        got += [plan.finished(), plan.want(), plan.finished(), plan.want()]
         plan.windowOpen = false
         got += [plan.want(), plan.finished()]
-        #expect(got == [false, true, false, false, true, false, true, false, false])
+        #expect(got == [false, true, false, false, true, true, false, true, false, false])
         #expect(RefreshPlan.requests == [.status, .snapshot])
+    }
+
+    /// The window's loop: a refresh asked for while one is on its way is sent when that one comes back, and the timer
+    /// keeps refreshing after it.
+    @Test func aRefreshAskedForMeanwhileIsSentAndTheTimerGoesOn() {
+        var plan = RefreshPlan()
+        plan.windowOpen = true
+        var sent = 0
+        var waiting = 0
+        func refresh() {
+            if plan.want() {
+                sent += 1
+                waiting += 1
+            }
+        }
+        func answer() {
+            waiting -= 1
+            if plan.finished() { refresh() }
+        }
+        refresh()
+        refresh()  // a change was answered while the refresh is on its way
+        answer()
+        #expect(sent == 2 && waiting == 1)
+        answer()
+        for _ in 0..<3 {
+            refresh()  // the timer
+            answer()
+        }
+        #expect(sent == 5 && waiting == 0)
     }
 
     @Test func devArgumentsReachADevDaemon() {

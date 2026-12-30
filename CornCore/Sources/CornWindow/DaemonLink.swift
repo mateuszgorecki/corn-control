@@ -92,16 +92,11 @@ public struct RefreshPlan: Sendable {
         return true
     }
 
-    /// The refresh came back: whether to start another one now (one was asked for meanwhile).
+    /// The refresh came back: whether one was asked for meanwhile, so the caller asks again now (`want()`).
     public mutating func finished() -> Bool {
         inFlight = false
-        if again, windowOpen {
-            again = false
-            inFlight = true
-            return true
-        }
-        again = false
-        return false
+        defer { again = false }
+        return again && windowOpen
     }
 
     /// The requests of one refresh.
