@@ -146,7 +146,7 @@ public struct DBusSignal: Hashable, Sendable {
 /// One private connection to a D-Bus bus (libdbus, safe to use from any thread, but each connection here is used
 /// from one queue). Every call blocks for at most its time limit.
 public final class DBusConnection: DBusLink, DBusSignalSource, @unchecked Sendable {
-    private let raw: OpaquePointer
+    let raw: OpaquePointer
     private static let threads: Void = { _ = dbus_threads_init_default() }()
 
     private init(raw: OpaquePointer) {
@@ -322,11 +322,11 @@ public final class DBusConnection: DBusLink, DBusSignalSource, @unchecked Sendab
         }
     }
 
-    private static func text(_ error: DBusError, _ fallback: String) -> String {
+    static func text(_ error: DBusError, _ fallback: String) -> String {
         error.message.map { String(cString: $0) } ?? fallback
     }
 
-    private static func type(_ c: Character) -> Int32 { Int32(c.asciiValue!) }
+    static func type(_ c: Character) -> Int32 { Int32(c.asciiValue!) }
 
     private static func append(_ argument: DBusArgument, to iter: inout DBusMessageIter) {
         switch argument {
@@ -383,7 +383,7 @@ public final class DBusConnection: DBusLink, DBusSignalSource, @unchecked Sendab
         _ = dbus_message_iter_close_container(&iter, &array)
     }
 
-    private static func read(_ iter: inout DBusMessageIter) -> DBusValue {
+    static func read(_ iter: inout DBusMessageIter) -> DBusValue {
         let t = dbus_message_iter_get_arg_type(&iter)
         switch t {
         case type("s"), type("o"), type("g"):
