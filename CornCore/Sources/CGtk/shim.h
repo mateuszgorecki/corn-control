@@ -2,8 +2,10 @@
 // functions and the type-check macros.
 #include <adwaita.h>
 
-/// The accessible name of a widget (what a screen reader says and AT-SPI's `name`).
+/// The accessible name of a widget (what a screen reader says and AT-SPI's `name`). A button names itself after its
+/// label through `labelled-by`, which would win over the name, so that relation goes.
 static inline void cc_accessible_label(GtkWidget *widget, const char *label) {
+    gtk_accessible_reset_relation(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_RELATION_LABELLED_BY);
     gtk_accessible_update_property(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
 }
 

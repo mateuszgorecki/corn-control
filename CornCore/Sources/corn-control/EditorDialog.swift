@@ -63,7 +63,7 @@ final class EditorDialog {
         problems = box(true, spacing: 4)
         errorLabel = label("", ["error"])
         gtk_widget_set_hexpand(errorLabel, 1)
-        cc_accessible_label(errorLabel, "The daemon's answer")
+        cc_accessible_description(errorLabel, "The daemon's answer")
         errorUnlock = gtk_button_new_with_label("Unlock…")
         cc_accessible_label(errorUnlock, "Unlock this block")
         errorRow = box(false, spacing: 12, [errorLabel, errorUnlock])
@@ -176,7 +176,7 @@ final class EditorDialog {
         if session.vanished(state) { lines.append("This block no longer exists in corn-controld; saving creates it again.") }
         for p in lines {
             let l = label(p, ["warning"])
-            cc_accessible_label(l, "Problem: \(p)")
+            cc_accessible_description(l, "Problem")
             append(problems, l)
         }
         show(problems, !lines.isEmpty)

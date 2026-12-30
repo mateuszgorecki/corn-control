@@ -75,7 +75,7 @@ final class MainWindow {
         noticeLabel = label("", ["notice"])
         gtk_widget_set_hexpand(noticeLabel, 1)
         gtk_label_set_selectable(c(noticeLabel), 1)
-        cc_accessible_label(noticeLabel, "The daemon's answer")
+        cc_accessible_description(noticeLabel, "The daemon's answer")
         noticeUnlock = gtk_button_new_with_label("Unlock…")
         noticeBar = box(false, spacing: 12, [noticeLabel, noticeUnlock])
         for side in [gtk_widget_set_margin_top, gtk_widget_set_margin_bottom, gtk_widget_set_margin_start, gtk_widget_set_margin_end] {

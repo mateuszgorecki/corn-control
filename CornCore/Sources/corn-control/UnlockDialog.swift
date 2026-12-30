@@ -42,7 +42,8 @@ final class UnlockDialog {
         // The challenge can't be selected, so it can't be copied either.
         gtk_label_set_selectable(c(challenge), 0)
         gtk_label_set_wrap_mode(c(challenge), PANGO_WRAP_WORD_CHAR)
-        cc_accessible_label(challenge, "Text to type")
+        // A label is named by its own text (what a screen reader should read); the description says what it is.
+        cc_accessible_description(challenge, "Text to type")
         for side in [gtk_widget_set_margin_top, gtk_widget_set_margin_bottom, gtk_widget_set_margin_start, gtk_widget_set_margin_end] {
             side(challenge, 10)
         }
@@ -66,7 +67,7 @@ final class UnlockDialog {
 
         stateLine = label("", ["title-4", "numeric"])
         answer = label("")
-        cc_accessible_label(answer, "Answer")
+        cc_accessible_description(answer, "Answer")
         let close = button("_Close", name: "Close") { [unowned self] in adw_dialog_close(c(widget)) }
         gtk_widget_set_halign(close, GTK_ALIGN_END)
 
