@@ -129,8 +129,11 @@ extension Filter {
 
     /// The built-in filters `configuration` lacks: all of them for a store without filters, else the
     /// Protection filter if none holds resolver settings (it can't be deleted, so it was never installed).
-    public static func missingPresets(in configuration: Configuration) -> [Filter] {
-        if configuration.filters.isEmpty { return presets }
+    /// `freshOn` false adds those of a store without filters switched off (Linux: a first start changes no DNS).
+    public static func missingPresets(in configuration: Configuration, freshOn: Bool = true) -> [Filter] {
+        if configuration.filters.isEmpty {
+            return freshOn ? presets : presets.map { var f = $0; f.enabled = false; return f }
+        }
         if !configuration.filters.contains(where: { $0.resolver != nil || $0.id == protectionID }) { return [protection] }
         return []
     }

@@ -113,8 +113,11 @@ extension DaemonController {
     }
 
     /// The built-in filters a start adds: none to a tombstone, so an uninstalled daemon sets nothing up.
-    public var presetsToAdd: [Filter] {
-        state.uninstall == nil ? Filter.missingPresets(in: state.configuration) : []
+    public var presetsToAdd: [Filter] { presetsToAdd(freshOn: true) }
+
+    /// The built-in filters a start adds; `freshOn` false adds those of a store without filters switched off.
+    public func presetsToAdd(freshOn: Bool) -> [Filter] {
+        state.uninstall == nil ? Filter.missingPresets(in: state.configuration, freshOn: freshOn) : []
     }
 
     mutating func requestUninstall(at now: Date) -> DaemonReply {

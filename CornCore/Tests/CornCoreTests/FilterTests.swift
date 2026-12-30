@@ -449,6 +449,22 @@ import Testing
         #expect(Filter.missingPresets(in: Configuration(filters: [Filter.adult])) == [Filter.protection])
         #expect(Filter.missingPresets(in: Configuration(filters: [Filter.adult, Filter.protection])).isEmpty)
     }
+
+    @Test func aFreshLinuxStoreGetsThePresetsOffAndAnExistingStoreIsUnchanged() {
+        // macOS (the default) starts Adult and Protection on; Linux gets the same filters, all off.
+        #expect(Filter.missingPresets(in: Configuration()).filter(\.enabled).map(\.name) == ["Adult", "Protection"])
+        let off = Filter.missingPresets(in: Configuration(), freshOn: false)
+        #expect(off.map(\.id) == Filter.presets.map(\.id))
+        #expect(off.allSatisfy { !$0.enabled })
+        #expect(off.map { var f = $0; f.enabled = true; return f } == Filter.presets.map { var f = $0; f.enabled = true; return f })
+        // A store that has filters gets the same answer on both systems.
+        for filters in [[Filter.adult], [Filter.adult, Filter.protection], [Filter(name: "Mine")]] {
+            #expect(Filter.missingPresets(in: Configuration(filters: filters), freshOn: false)
+                == Filter.missingPresets(in: Configuration(filters: filters)))
+        }
+        #expect(DaemonController().presetsToAdd(freshOn: false) == off)
+        #expect(DaemonController().presetsToAdd == Filter.presets)
+    }
 }
 
 @Suite struct FilterDraftTests {
