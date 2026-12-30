@@ -5,6 +5,7 @@ console and runs Linux/vm-guest.sh: phase 1 (install, checks, a setup that a for
 after the reboot (recovery, kill -9 during setup, uninstall).
 
 With MODE `agent` it runs Linux/vm-agent.sh instead, one phase (A) without a reboot: the agent in a Hyprland session.
+With MODE `window` it runs Linux/vm-window.sh, one phase (W): the window opened once in a Hyprland session.
 
 Usage: vm-test.py ISO WORK OUT [MODE]   WORK holds overlay.img and payload/ (served to the guest on 10.0.2.2:8099); OUT
 gets console.log. Exit 0 = every phase passed every check.
@@ -147,11 +148,14 @@ def run_phase(n, limit, script="vm-guest.sh"):
 
 
 results = []
-phases = 1 if mode == "agent" else 2
+phases = 2 if mode == "dns" else 1
 try:
     boot()
     if mode == "agent":
         m = run_phase("A", 3600, "vm-agent.sh")
+        results.append((int(m.group(1)), int(m.group(2))))
+    elif mode == "window":
+        m = run_phase("W", 2400, "vm-window.sh")
         results.append((int(m.group(1)), int(m.group(2))))
     else:
         m = run_phase(1, 3600)
