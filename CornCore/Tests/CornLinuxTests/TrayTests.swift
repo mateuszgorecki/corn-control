@@ -237,6 +237,29 @@ final class FakeTrayBus: DBusServing, @unchecked Sendable {
             == ["org.kde.StatusNotifierWatcher", "org.kde.StatusNotifierHost-1234"])
     }
 
+    @Test func aHostThatComesIsLookedUpAtItsFirstCall() {
+        var callers = TrayCallers()
+        var lookups = 0
+        var owners: Set<String> = [":1.40"]
+        let lookup = { () -> Set<String> in lookups += 1; return owners }
+        let stranger = callers.allows(":1.66", at: 100, lookup: lookup)
+        #expect(!stranger)
+        // A bar's host takes its name right after: the bus's signal makes its first call look again.
+        owners.insert(":1.70")
+        func change(_ name: String, sender: String = "org.freedesktop.DBus") -> DBusSignal {
+            DBusSignal(sender: sender, path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus", member: "NameOwnerChanged",
+                       arguments: [.string(name), .string(""), .string(":1.70")])
+        }
+        let other = callers.signal(change("org.kde.StatusNotifierItem-5-1"))
+        let spoofed = callers.signal(change("org.kde.StatusNotifierHost-70", sender: ":1.66"))
+        #expect(!other && !spoofed)
+        let host = callers.signal(change("org.kde.StatusNotifierHost-70"))
+        #expect(host)
+        let first = callers.allows(":1.70", at: 100.1, lookup: lookup)
+        #expect(first)
+        #expect(lookups == 2)
+    }
+
     @Test func theItemRegistersWhenTheBarComesLateAndAgainAfterItRestarts() {
         let bus = FakeTrayBus()
         var logs: [String] = []
@@ -418,6 +441,13 @@ struct TrayBusTests {
         }
         #expect(opened.withLock { $0 } == 1)
 
+        // A host that takes its name right after the stranger's refusal is answered at once.
+        let host = try DBusConnection.open(address: bus.address, until: Date().addingTimeInterval(5))
+        #expect(try host.requestName("org.kde.StatusNotifierHost-77", timeout: 2))
+        let hostLayout = try host.call(item, TrayService.menuPath, TrayService.menuInterface, "GetLayout",
+                                       [.int32(0), .int32(-1), .strings([])], timeout: 2)
+        #expect("\(hostLayout)".contains("Open corn-control"))
+
         // The bar restarts: a new watcher gets the item again.
         first = nil
         registered = { [] }
@@ -425,6 +455,6 @@ struct TrayBusTests {
         items = []
         #expect(try eventually { items += try registered(); return !items.isEmpty })
         #expect(items == [item])
-        withExtendedLifetime((tray, first, probe)) {}
+        withExtendedLifetime((tray, first, probe, host)) {}
     }
 }

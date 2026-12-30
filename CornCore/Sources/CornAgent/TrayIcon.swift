@@ -43,8 +43,8 @@ public final class TrayEndpoint {
         for message in incoming {
             switch message {
             case let .signal(s):
+                _ = callers.signal(s)
                 if tracker.signal(s) {
-                    callers.forget()
                     register()
                 } else if s.sender == "org.freedesktop.DBus", s.member == "NameOwnerChanged", tracker.owner == nil,
                           s.arguments.first?.string == WatcherTracker.name {
@@ -162,12 +162,15 @@ public final class TrayIcon: @unchecked Sendable {
     }
 
     private func run() {
+        // Named for `top -H` and /proc/PID/task/*/comm (PR_SET_NAME names the calling thread).
+        _ = "tray".withCString { threadPrctl(15, UInt(bitPattern: $0), 0, 0, 0) }
         let name = "org.kde.StatusNotifierItem-\(getpid())-1"
         while true {
             do {
                 let bus = try DBusConnection.open(address: address, until: Date().addingTimeInterval(5))
                 guard try bus.requestName(name, timeout: 2) else { throw DBusFailure.rejected("\(name) is taken") }
                 try bus.addMatch(WatcherTracker.match, timeout: 2)
+                try bus.addMatch(TrayCallers.match, timeout: 2)
                 let state = take() ?? lock.withLock { sent } ?? TrayState(reachable: nil)
                 let endpoint = TrayEndpoint(bus: bus, serviceName: name, state: state, open: open, log: log)
                 endpoint.start()
@@ -194,6 +197,9 @@ public final class TrayIcon: @unchecked Sendable {
         }
     }
 }
+
+@_silgen_name("prctl")
+private func threadPrctl(_ option: Int32, _ arg2: UInt, _ arg3: UInt, _ arg4: UInt, _ arg5: UInt) -> Int32
 
 /// A clock that only moves forward, for the tray's rate limits.
 enum PolicyClock {

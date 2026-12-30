@@ -138,6 +138,9 @@ public struct WatcherTracker: Hashable, Sendable {
 /// `org.kde.StatusNotifierHost-…` name. Any other caller is refused, whatever it asks.
 public struct TrayCallers: Hashable, Sendable {
     public static let hostPrefix = "org.kde.StatusNotifierHost"
+    /// The match rule for the bus's signals of new owners of `org.kde.…` names: a host that comes or goes makes the
+    /// next call look the owners up again, so a new bar is never refused.
+    public static let match = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.kde'"
 
     /// The unique names allowed, as last looked up.
     public private(set) var allowed: Set<String> = []
@@ -165,6 +168,16 @@ public struct TrayCallers: Hashable, Sendable {
     public mutating func forget() {
         allowed = []
         lookedUp = nil
+    }
+
+    /// A signal on the connection: the bus telling of a new owner of the watcher's or a host's name makes the owners
+    /// be looked up again. Returns whether it did.
+    public mutating func signal(_ s: DBusSignal) -> Bool {
+        guard s.sender == "org.freedesktop.DBus", s.interface == "org.freedesktop.DBus", s.member == "NameOwnerChanged",
+              let name = s.arguments.first?.string, !Self.names([name]).isEmpty
+        else { return false }
+        forget()
+        return true
     }
 }
 
