@@ -70,6 +70,15 @@ def read(seconds=0.5):
     for line in lines[printed:-1]:
         if re.match(r"^(ok|FAIL|step|note|PHASE\d)", line):
             print(line, flush=True)
+        # The agent's test asks for input the compositor takes as the user's: QEMU's mouse and keyboard.
+        if re.match(r"^input: mouse\s*$", line):
+            for command in ("mouse_move 40 30", "mouse_move -40 -30", "sendkey shift"):
+                mon.send(f"{command}\n".encode())
+                time.sleep(0.2)
+            try:
+                mon.recv(65536)
+            except socket.timeout:
+                pass
     printed = max(printed, len(lines) - 1)
 
 

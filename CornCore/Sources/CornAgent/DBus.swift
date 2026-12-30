@@ -80,6 +80,10 @@ public enum DBusArgument: Sendable {
     case variantString(String)
     case variantBool(Bool)
     case uint32(UInt32)
+    /// An array of strings (`as`).
+    case strings([String])
+    /// An empty dictionary of the entry signature given (`{sv}`).
+    case emptyDictionary(String)
     /// An AT-SPI `Collection` match rule, `(aiia{ss}iaiiasib)`: states and roles as bit sets (words of 32 bits)
     /// with their match types; no attributes or interfaces asked for; not inverted.
     case matchRule(states: [Int32], stateMatch: Int32, roles: [Int32], roleMatch: Int32)
@@ -114,9 +118,34 @@ public protocol DBusLink: DBusCaller {
     var connected: Bool { get }
 }
 
+/// A connection that also receives signals (`DBusConnection`; tests answer from a fake).
+public protocol DBusSignalSource: DBusCaller {
+    func nextSignal(timeout: TimeInterval) throws -> DBusSignal?
+}
+
+/// A signal received on a connection.
+public struct DBusSignal: Hashable, Sendable {
+    /// The unique name of the connection that sent it, as the bus stamped it (`org.freedesktop.DBus` for the bus
+    /// itself): the only part of a signal a peer can't make up. Any peer may send a signal of any path, interface
+    /// and member straight to a connection, match rules or not.
+    public var sender: String
+    public var path: String
+    public var interface: String
+    public var member: String
+    public var arguments: [DBusValue]
+
+    public init(sender: String, path: String, interface: String, member: String, arguments: [DBusValue]) {
+        self.sender = sender
+        self.path = path
+        self.interface = interface
+        self.member = member
+        self.arguments = arguments
+    }
+}
+
 /// One private connection to a D-Bus bus (libdbus, safe to use from any thread, but each connection here is used
 /// from one queue). Every call blocks for at most its time limit.
-public final class DBusConnection: DBusLink, @unchecked Sendable {
+public final class DBusConnection: DBusLink, DBusSignalSource, @unchecked Sendable {
     private let raw: OpaquePointer
     private static let threads: Void = { _ = dbus_threads_init_default() }()
 
@@ -135,11 +164,8 @@ public final class DBusConnection: DBusLink, @unchecked Sendable {
     /// which waits its default of 25 seconds.
     public static func open(address: String, until deadline: Date) throws -> DBusConnection {
         _ = threads
-        var error = DBusError()
-        dbus_error_init(&error)
-        defer { dbus_error_free(&error) }
-        guard let c = dbus_connection_open_private(address, &error) else { throw DBusFailure.gone(Self.text(error, "can't connect")) }
-        let connection = DBusConnection(raw: c)
+        let connection = DBusConnection(raw: try connect(address, until: deadline))
+        let c = connection.raw
         // libdbus waits for the handshake inside a call without any limit, so it is driven here in short steps.
         while dbus_connection_get_is_authenticated(c) == 0 {
             let left = deadline.timeIntervalSinceNow
@@ -155,6 +181,73 @@ public final class DBusConnection: DBusLink, @unchecked Sendable {
               dbus_bus_set_unique_name(c, name) != 0
         else { throw DBusFailure.rejected("can't register on \(address)") }
         return connection
+    }
+
+    /// Per address, the socket connections given up at their deadline that still hang on their threads (`connect`).
+    private static let stuck = Locked<[String: Int]>([:])
+
+    /// libdbus's own connection to an address and why it failed (`dbus_connection_open_private`).
+    typealias Opener = @Sendable (String) -> (OpaquePointer?, String?)
+
+    static let libdbusOpen: Opener = { address in
+        var error = DBusError()
+        dbus_error_init(&error)
+        defer { dbus_error_free(&error) }
+        let raw = dbus_connection_open_private(address, &error)
+        return (raw, raw == nil ? DBusConnection.text(error, "can't connect") : nil)
+    }
+
+    /// libdbus's own connection to `address` (`dbus_connection_open_private`), by `deadline`. libdbus connects a Unix
+    /// socket blocking, without a time limit: a bus whose listen queue is full holds the caller as long as it likes.
+    /// So the connection is made on a thread of its own, and given up at the deadline; that thread ends with the
+    /// connect (the connection it gets then is closed). While any given up still hangs on an address, no other is
+    /// started there; connections under way side by side (browsers read at once) are fine.
+    static func connect(_ address: String, until deadline: Date, opening: @escaping Opener = libdbusOpen) throws -> OpaquePointer {
+        guard stuck.withLock({ $0[address, default: 0] }) == 0 else {
+            throw DBusFailure.timedOut("an earlier connection to the bus at \(address) still hangs")
+        }
+        final class Attempt: @unchecked Sendable {
+            let lock = NSLock()
+            let done = DispatchSemaphore(value: 0)
+            var raw: OpaquePointer?
+            var failure: String?
+            var abandoned = false
+        }
+        let attempt = Attempt()
+        Thread.detachNewThread {
+            let (raw, failure) = opening(address)
+            let late = attempt.lock.withLock {
+                attempt.raw = raw
+                attempt.failure = failure ?? (raw == nil ? "can't connect" : nil)
+                return attempt.abandoned
+            }
+            if late {
+                stuck.withLock { counts in
+                    let left = counts[address, default: 1] - 1
+                    counts[address] = left > 0 ? left : nil
+                }
+                if let raw {
+                    dbus_connection_close(raw)
+                    dbus_connection_unref(raw)
+                }
+            }
+            attempt.done.signal()
+        }
+        let left = max(0, deadline.timeIntervalSinceNow)
+        if attempt.done.wait(timeout: .now() + left) == .timedOut {
+            let finished = attempt.lock.withLock {
+                if attempt.raw == nil, attempt.failure == nil {
+                    attempt.abandoned = true
+                    stuck.withLock { $0[address, default: 0] += 1 }
+                    return false
+                }
+                return true
+            }
+            if !finished { throw DBusFailure.timedOut("no connection to the bus at \(address) in time") }
+        }
+        let (raw, failure) = attempt.lock.withLock { (attempt.raw, attempt.failure) }
+        guard let raw else { throw DBusFailure.gone(failure ?? "can't connect") }
+        return raw
     }
 
     /// The session bus's address: `DBUS_SESSION_BUS_ADDRESS`, else the systemd user session's socket.
@@ -202,6 +295,33 @@ public final class DBusConnection: DBusLink, @unchecked Sendable {
         return out
     }
 
+    /// The next signal that arrives within `timeout` seconds (the match rules added decide which come), `nil`
+    /// when none did; other messages are dropped. Throws when the connection closes.
+    public func nextSignal(timeout: TimeInterval) throws -> DBusSignal? {
+        let end = Date().addingTimeInterval(timeout)
+        while true {
+            while let message = dbus_connection_pop_message(raw) {
+                defer { dbus_message_unref(message) }
+                guard dbus_message_get_type(message) == 4 else { continue } // DBUS_MESSAGE_TYPE_SIGNAL
+                let string = { (p: UnsafePointer<CChar>?) in p.map { String(cString: $0) } ?? "" }
+                var args: [DBusValue] = []
+                var r = DBusMessageIter()
+                if dbus_message_iter_init(message, &r) != 0 {
+                    repeat { args.append(Self.read(&r)) } while dbus_message_iter_next(&r) != 0
+                }
+                return DBusSignal(sender: string(dbus_message_get_sender(message)), path: string(dbus_message_get_path(message)),
+                                  interface: string(dbus_message_get_interface(message)),
+                                  member: string(dbus_message_get_member(message)), arguments: args)
+            }
+            guard connected else { throw DBusFailure.gone("connection closed") }
+            let left = end.timeIntervalSinceNow
+            guard left > 0 else { return nil }
+            guard dbus_connection_read_write(raw, Int32(max(1, min(Double(Int32.max), left * 1000)))) != 0 else {
+                throw DBusFailure.gone("connection closed")
+            }
+        }
+    }
+
     private static func text(_ error: DBusError, _ fallback: String) -> String {
         error.message.map { String(cString: $0) } ?? fallback
     }
@@ -234,6 +354,10 @@ public final class DBusConnection: DBusLink, @unchecked Sendable {
         case let .uint32(n):
             var v = n
             _ = dbus_message_iter_append_basic(&iter, type("u"), &v)
+        case let .strings(items):
+            appendArray("s", items.map { .string($0) }, to: &iter)
+        case let .emptyDictionary(signature):
+            appendArray(signature, [], to: &iter)
         case let .matchRule(states, stateMatch, roles, roleMatch):
             var rule = DBusMessageIter()
             _ = dbus_message_iter_open_container(&iter, type("r"), nil, &rule)
@@ -303,5 +427,19 @@ public final class DBusConnection: DBusLink, @unchecked Sendable {
         default:
             return .other
         }
+    }
+}
+
+/// A value behind a lock.
+final class Locked<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) { self.value = value }
+
+    func withLock<T>(_ body: (inout Value) throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body(&value)
     }
 }

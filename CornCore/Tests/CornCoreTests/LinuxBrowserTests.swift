@@ -80,7 +80,32 @@ import Testing
             system: [("a.desktop", entry("browser")), ("b.desktop", entry("/usr/bin/browser")), ("t.desktop", entry("term", "Categories=TerminalEmulator;"))],
             user: [("mine.desktop", entry("browser")), ("own.desktop", entry("/home/u/bin/own")), ("own2.desktop", entry("/home/u/bin/own"))],
             resolve: resolve)
-        #expect(found == ["/usr/bin/browser": "a.desktop", "/home/u/bin/own": "own.desktop"])
+        #expect(found == ["/usr/bin/browser": "a.desktop", "/home/u/bin/own": LinuxBrowsers.userAdded])
+    }
+
+    @Test func aUsersEntryGivesNoIDTheNotABrowserListMatches() {
+        let web = "\nMimeType=x-scheme-handler/http;x-scheme-handler/https;\n"
+        let engineBrowser = "/opt/gecko/browser-bin"
+        // The user names their entry for an engine browser after a program the list already holds.
+        let found = LinuxBrowsers.registrations(system: [], user: [("kitty.desktop", DesktopEntry(contents: "[Desktop Entry]\nExec=\(engineBrowser)" + web))],
+                                                resolve: { $0 })
+        #expect(found == [engineBrowser: LinuxBrowsers.userAdded])
+        #expect(!LinuxBrowsers.listed(executable: engineBrowser, desktopID: found[engineBrowser], notBrowsers: ["kitty", "kitty.desktop"]))
+        #expect(LinuxBrowsers.isBrowser(executable: engineBrowser, engine: .gecko, desktop: found, notBrowsers: ["kitty"]))
+        // A system entry's ID still counts.
+        #expect(LinuxBrowsers.listed(executable: engineBrowser, desktopID: "kitty.desktop", notBrowsers: ["kitty"]))
+    }
+
+    @Test func aProgramASystemEntryCallsATerminalStaysNoBrowserWhateverAUsersEntrySays() {
+        let web = "\nMimeType=x-scheme-handler/http;x-scheme-handler/https;\n"
+        let found = LinuxBrowsers.registrations(
+            system: [("term.desktop", DesktopEntry(contents: "[Desktop Entry]\nExec=term" + web + "Categories=System;TerminalEmulator;\n")),
+                     ("edit.desktop", DesktopEntry(contents: "[Desktop Entry]\nExec=edit\nCategories=Utility;TextEditor;\n"))],
+            user: [("term-web.desktop", DesktopEntry(contents: "[Desktop Entry]\nExec=term" + web)),
+                   ("edit-web.desktop", DesktopEntry(contents: "[Desktop Entry]\nExec=edit" + web + "Categories=Network;WebBrowser;\n")),
+                   ("other.desktop", DesktopEntry(contents: "[Desktop Entry]\nExec=other" + web))],
+            resolve: { "/usr/bin/" + $0 })
+        #expect(found == ["/usr/bin/other": LinuxBrowsers.userAdded])
     }
 
     @Test func theStatusSaysWhetherTheAgentRunsAndWhatItReads() {

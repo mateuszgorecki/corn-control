@@ -96,6 +96,8 @@ public struct StatusReport: Codable, Hashable, Sendable {
     public var updateWait: String?
     /// The browsers the agent last said it sees (the Linux agent); `nil` from a daemon or agent that doesn't say.
     public var agentBrowsers: [AgentBrowser]?
+    /// Whether the user is there, as the agent last said (`UsageReport.presence`); `nil` when it didn't.
+    public var agentPresence: String?
 
     public init(at: Date, blocks: [BlockStatus], usageReportsMissing: Bool = false, filters: [FilterStatus] = [],
                 resolver: ResolverStatus? = nil, clock: ClockTamper? = nil, agentSilentSince: Date? = nil,
@@ -121,7 +123,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case at, blocks, usageReportsMissing, filters, resolver, clock, agentSilentSince, browsersClosed, outages, uninstall,
-             commandLink, daemonVersion, agentVersion, agentReported, updateWait, agentBrowsers
+             commandLink, daemonVersion, agentVersion, agentReported, updateWait, agentBrowsers, agentPresence
     }
 
     /// A daemon that doesn't report the agent's silence or outages sends none.
@@ -142,6 +144,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
         agentVersion = try c.decodeIfPresent(ComponentVersion.self, forKey: .agentVersion)
         agentReported = try c.decodeIfPresent(Bool.self, forKey: .agentReported)
         agentBrowsers = try c.decodeIfPresent([AgentBrowser].self, forKey: .agentBrowsers)
+        agentPresence = try c.decodeIfPresent(String.self, forKey: .agentPresence)
         updateWait = try c.decodeIfPresent(String.self, forKey: .updateWait)
     }
 
@@ -164,7 +167,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
         if agentReported == false { return ["agent: not running (no report since the daemon started)"] }
         guard agentSilentSince == nil else { return [] }
         let head = "agent: running, \(agentBrowsers.count) browser\(agentBrowsers.count == 1 ? "" : "s")"
-        return [head + (agentBrowsers.isEmpty ? "" : ":")] + agentBrowsers.map(\.line)
+        return [head + (agentBrowsers.isEmpty ? "" : ":")] + agentBrowsers.map(\.line) + (agentPresence.map { ["  user: \($0)"] } ?? [])
     }
 
     /// The least allowance left among the active blocks counting one, `nil` when none counts.

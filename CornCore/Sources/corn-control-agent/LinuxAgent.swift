@@ -19,6 +19,11 @@ final class LinuxAgent {
         var settled = false
         var logged: TierState?
         var front = FrontTabRecord()
+        /// The last read was answered (`ReadPlan` reads the others every tick).
+        var answered = false
+        var lastRead = Date.distantPast
+        /// Reads in a row that ended because the browser's bus connection went (`ReadPlan.Browser.gone`).
+        var gone = 0
     }
 
     private let feed: PolicyFeed
@@ -32,11 +37,22 @@ final class LinuxAgent {
     private var counting: Set<UUID> = []
     private var timers: [DispatchSourceTimer] = []
     private var wakePending = false
+    private var plan = ReadPlan()
+    private var lastEnvironmentCheck = Date.distantPast
     private var notBrowsers: [String] = []
+    /// Whether the user is there (the compositor's idle notification, logind), for the meter.
+    private var presence = Presence()
+    private var loggedPresence: String?
+    /// Block notices (as on macOS) and what the agent closed, as desktop notifications.
+    private let notices: AgentNotices
 
-    init(feed: PolicyFeed, compositor: HyprlandSockets?) {
+    init(feed: PolicyFeed, compositor: HyprlandSockets?, noticeFile: URL, noticeLeadMinutes: Int,
+         notifier: NotificationPoster = DesktopNotifications()) {
         self.feed = feed
         self.compositor = compositor
+        notices = AgentNotices(file: noticeFile, leadMinutes: noticeLeadMinutes, poster: notifier, log: { say($0) }) { work in
+            DispatchQueue.main.async { MainActor.assumeIsolated { work() } }
+        }
         terminator = Terminator(control: SignalControl()) { delay, work in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { work() } }
         }
@@ -57,22 +73,44 @@ final class LinuxAgent {
         } else {
             say("no compositor the agent knows: blocked pages close their browser")
         }
+        watchPresence()
+        say("notices \(Int(notices.lead / 60)) min ahead, posted ones kept in \(notices.file.path)")
         say("agent started")
     }
 
-    /// A compositor event: reads the browsers soon (a tab switch or a page load changes the window title).
+    /// A compositor event: reads the browsers soon (a tab switch or a page load changes the window title; a new
+    /// window may be a new browser). Events close together give one read.
     private func wake(_ event: CompositorEvent) {
-        if case .focus = event { refreshActive() }
+        // The meter matches the focused window by its title: a new title of that window is read too.
+        switch event {
+        case .focus: refreshActive()
+        case let .title(address) where address == active?.address: refreshActive()
+        default: break
+        }
+        var processes = false
+        switch event {
+        case .opened, .closed: processes = true
+        case .focus, .title: break
+        }
+        if processes { processesChanged = true }
         guard !wakePending else { return }
         wakePending = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             MainActor.assumeIsolated {
                 self.wakePending = false
                 guard let policy = self.feed.policy(at: self.feed.now()) else { return }
+                if self.processesChanged {
+                    self.processesChanged = false
+                    self.refreshBrowsers(policy)
+                }
+                self.plan.readAll(at: Date())
                 self.scanAll(policy)
             }
         }
     }
+
+    /// A window opened, closed or took focus since the last look at the processes.
+    private var processesChanged = false
 
     /// The settings browsers need to show their pages over AT-SPI (`AccessibilitySettings`); the Chromium switch
     /// can't be given this way (see `Linux/README.md`).
@@ -103,14 +141,25 @@ final class LinuxAgent {
             feed.flush(final: true) { _ in exit(0) }
             return
         }
-        giveEnvironment()
+        let wall = Date()
+        if abs(wall.timeIntervalSince(lastEnvironmentCheck)) >= ReadPlan.safetyInterval {
+            lastEnvironmentCheck = wall
+            giveEnvironment()
+        }
         let now = feed.now()
         guard let policy = feed.policy(at: now) else { return }
-        refreshActive()
-        refreshBrowsers(policy)
+        let due = plan.due(at: wall, policy: policy,
+                           browsers: browsers.mapValues { ReadPlan.Browser(answered: $0.answered, lastRead: $0.lastRead, gone: $0.gone) },
+                           front: active?.pid, away: presence.away)
+        if due.processes {
+            // The safety poll, or the policy changed: look at the focus and the processes again too.
+            refreshActive()
+            refreshBrowsers(policy)
+        }
         closeUnreadable(policy)
-        scanAll(policy)
+        if due.all { scanAll(policy) } else if !due.some.isEmpty { scanAll(policy, only: due.some) }
         meter(policy, at: now)
+        notices.post(policy: policy, clock: feed.clock(), now: feed.now())
         report()
     }
 
@@ -131,10 +180,11 @@ final class LinuxAgent {
         feed.setBrowsers(Set(browsers.values.map(\.process.executable)))
     }
 
-    private func scanAll(_ policy: EffectivePolicy) {
+    private func scanAll(_ policy: EffectivePolicy, only: Set<Int32>? = nil) {
         guard policy.hasWebRules else { return }
-        for (pid, b) in browsers where !b.scanning && !b.tracker.state.isUnavailable {
+        for (pid, b) in browsers where !b.scanning && !b.tracker.state.isUnavailable && only.map({ $0.contains(pid) }) ?? true {
             browsers[pid]?.scanning = true
+            browsers[pid]?.lastRead = Date()
             b.session.scan(policy: policy, compositor: compositor, now: { [feed] in feed.now() }) { result in
                 MainActor.assumeIsolated { self.finished(pid: pid, started: b.process.started, result) }
             }
@@ -144,6 +194,10 @@ final class LinuxAgent {
     private func finished(pid: Int32, started: UInt64, _ result: BrowserScan) {
         guard var b = browsers[pid], b.process.started == started else { return }
         b.scanning = false
+        b.answered = result.outcome == .answered
+        // No outcome: the connection to the browser's bus went (`BrowserSession.scanNow`). Read again at the next
+        // tick, which connects anew; when that goes too, at the next event or safety poll.
+        b.gone = result.outcome == nil ? b.gone + 1 : 0
         if let outcome = result.outcome {
             if outcome == .unreadable, let missing = b.process.missingSettings {
                 // Started without the settings AT-SPI needs: no later read will show more.
@@ -164,8 +218,10 @@ final class LinuxAgent {
             case let .closedTab(window):
                 say("closed a tab of \(b.process.name) (pid \(pid), window \(window)): \(note.url) by rule \(note.rule) of \"\(note.block)\", "
                     + "\(Self.ms(note.took)) after the read began (read \(Self.ms(result.readTime)))")
+                notices.close(CloseNotice.tab(browser: b.process.name, page: note.url, block: note.block), now: feed.now())
             case let .closeBrowser(why):
                 say("closing \(b.process.name) (pid \(pid)): \(note.url) by rule \(note.rule) of \"\(note.block)\" didn't go (\(why))")
+                notices.close(CloseNotice.browserClosed(browser: b.process.name, page: note.url, block: note.block), now: feed.now())
             }
         }
         for stop in result.stops { feed.noteStop(stop) }
@@ -175,7 +231,7 @@ final class LinuxAgent {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 MainActor.assumeIsolated {
                     guard let policy = self.feed.policy(at: self.feed.now()) else { return }
-                    self.scanAll(policy)
+                    self.scanAll(policy, only: [pid])
                 }
             }
         }
@@ -201,6 +257,10 @@ final class LinuxAgent {
         for order in ClosePlanner.orders(for: processes, policy: policy) {
             guard case let .unreadableBrowser(why) = order.reason, terminator.close(pid: order.pid) else { continue }
             say("closing browser \(order.name) (pid \(order.pid)): can't read its pages (\(why)) while a block with paths or exceptions is active")
+            if let block = policy.urlVisibilityBlock {
+                notices.close(CloseNotice.unreadable(browser: order.name, block: block.name, missing: browsers[order.pid]?.process.missingSettings,
+                                                   engine: browsers[order.pid]?.process.engine), now: feed.now())
+            }
             if let b = browsers[order.pid],
                let stop = order.stop(identity: AppIdentity(bundleID: nil, path: b.process.executable, executablePath: b.process.executable),
                                      policy: policy, at: feed.now()) {
@@ -219,8 +279,54 @@ final class LinuxAgent {
 
     // MARK: Metering and reports
 
-    /// Counts allowances for the focused window's program or page. Idle time comes with the next stage: until then
-    /// the user always counts as active, which counts more, never less.
+    /// Starts watching the compositor's input idle (`IdleWatch`, the socket of the Hyprland instance in use) and the
+    /// logind session (`LoginWatch`).
+    private func watchPresence() {
+        let environment = ProcessInfo.processInfo.environment
+        let runtime = environment["XDG_RUNTIME_DIR"] ?? "/run/user/\(getuid())"
+        let compositor = compositor
+        IdleWatch(locate: {
+            WaylandSocket.path(runtime: runtime, hyprlandFolder: compositor?.folder(), environment: environment) {
+                try? String(contentsOfFile: $0, encoding: .utf8)
+            }
+        }).start { reading in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    switch reading {
+                    case let .input(input, ignoresInhibitors):
+                        self.presence.input = input
+                        self.presence.ignoresInhibitors = ignoresInhibitors
+                        self.presence.unknownWhy = nil
+                    case let .unknown(why):
+                        self.presence.input = nil
+                        self.presence.unknownWhy = why
+                    }
+                    self.presenceChanged()
+                }
+            }
+        }
+        LoginWatch().start { state in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.presence.login = state
+                    self.presenceChanged()
+                }
+            }
+        }
+        presenceChanged()
+    }
+
+    private func presenceChanged() {
+        let summary = presence.summary
+        feed.setPresence(summary)
+        guard summary != loggedPresence else { return }
+        loggedPresence = summary
+        say("user: \(summary)")
+    }
+
+    /// Counts allowances for the focused window's program or page while the user is there (`Presence`): not after
+    /// `Metering.idleLimit` without input, nor while the screen is locked or the system sleeps. When idle can't be
+    /// known, the user counts as active, which counts more, never less.
     private func meter(_ policy: EffectivePolicy, at now: Date) {
         if !enforced, browsers.isEmpty { markEnforcedOnce() }
         let elapsed = lastMeter.map { now.timeIntervalSince($0) } ?? 0
@@ -238,7 +344,7 @@ final class LinuxAgent {
                 }
             }
         }
-        let counted = feed.meter(elapsed: elapsed, idle: 0, app: app, url: url, tabUnreadable: unreadable, policy: policy)
+        let counted = feed.meter(elapsed: elapsed, idle: presence.idle, app: app, url: url, tabUnreadable: unreadable, policy: policy)
         guard counted != counting else { return }
         counting = counted
         let names = policy.active.filter { counted.contains($0.block.id) }.map(\.block.name)

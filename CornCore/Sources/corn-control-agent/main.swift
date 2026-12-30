@@ -35,6 +35,7 @@ if c_prctl(setDumpable, 0, 0, 0, 0) != 0 { say("can't make the agent undumpable:
 
 var arguments = Array(CommandLine.arguments.dropFirst())
 var socket = DaemonSocket.production
+var devDirectory: URL?
 var dump = false
 while let a = arguments.first {
     arguments.removeFirst()
@@ -42,7 +43,8 @@ while let a = arguments.first {
     case "--dev":
         guard let dir = arguments.first else { fail("usage: corn-control-agent [--dev DIR] [--dump]") }
         arguments.removeFirst()
-        socket = DaemonSocket.dev(directory: URL(fileURLWithPath: dir, isDirectory: true))
+        devDirectory = URL(fileURLWithPath: dir, isDirectory: true)
+        socket = DaemonSocket.dev(directory: devDirectory!)
     case "--dump":
         dump = true
     default:
@@ -58,7 +60,11 @@ if dump {
 let feed = PolicyFeed(client: SocketClient(path: socket, timeout: 5), log: { say($0) }, version: ComponentVersion.current)
 let hyprland = HyprlandSockets()
 // Hyprland is looked up for every request, so one that starts or restarts later is found.
-let agent = LinuxAgent(feed: feed, compositor: hyprland)
+// Notices warn this many minutes before a block starts and when that much allowance is left (as on macOS; 5 unless
+// `CORN_NOTICE_LEAD_MINUTES` in the agent's environment says 1 to 120).
+let lead = Int(ProcessInfo.processInfo.environment["CORN_NOTICE_LEAD_MINUTES"] ?? "").flatMap { (1...120).contains($0) ? $0 : nil }
+let agent = LinuxAgent(feed: feed, compositor: hyprland, noticeFile: AgentNotices.file(devDirectory: devDirectory),
+                       noticeLeadMinutes: lead ?? NoticeTiming.defaultLeadMinutes)
 let terminate = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 signal(SIGTERM, SIG_IGN)
 terminate.setEventHandler {

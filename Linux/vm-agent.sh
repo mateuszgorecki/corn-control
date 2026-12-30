@@ -2,7 +2,9 @@
 # The guest side of the agent's VM test (Linux/vm-test.sh --agent): runs as root in a CachyOS live session. Installs
 # Hyprland, Zen and Chromium, the daemon and the agent (as the owner's user unit), starts a Hyprland session on tty1
 # (software rendering) and a local web server, and checks that the agent makes blocked pages go away in real
-# browsers while everything else stays. Ends with `PHASEA passed=N failed=M`.
+# browsers while everything else stays, that the allowance stops counting while the user is idle (input comes from
+# QEMU: a line `input: mouse` asks Linux/vm-test.py to move the VM's mouse), and that a notification server gets the
+# agent's notices. Ends with `PHASEA passed=N failed=M`.
 #
 # The packages need the internet; the pages come from the local server only (synthetic names in /etc/hosts).
 set -uo pipefail
@@ -20,6 +22,8 @@ note() { echo "note: $*"; }
 check() { local what=$1; shift; if "$@"; then ok "$what"; else fail "$what"; fi; }
 within() { local end=$((SECONDS + $1)); shift; while ! "$@"; do [ $SECONDS -ge $end ] && return 1; sleep 0.2; done; }
 finish() { echo "PHASEA passed=$passed failed=$failed"; }
+# Asks the VM's host (Linux/vm-test.py) for input through QEMU: a mouse move and a Shift press.
+input() { echo "input: mouse"; sleep 2; }
 journal() { journalctl -b --no-pager -o cat -n "${2:-30}" "${@:3}" -u "$1" 2>&1 | sed 's/^/note: /'; }
 agent_journal() { journalctl -b --no-pager -o cat _SYSTEMD_USER_UNIT=corn-control-agent.service "$@" 2>/dev/null; }
 
@@ -79,8 +83,9 @@ measure() {
 timings=()
 
 step "packages (internet)"
-if ! command -v Hyprland >/dev/null || ! command -v chromium >/dev/null || ! [ -x /opt/zen-browser-bin/zen-bin ]; then
-  if pacman -Sy --noconfirm --needed hyprland chromium zen-browser-bin foot >/root/pacman.log 2>&1; then
+if ! command -v Hyprland >/dev/null || ! command -v chromium >/dev/null || ! [ -x /opt/zen-browser-bin/zen-bin ] \
+  || ! command -v mako >/dev/null || ! command -v mpv >/dev/null; then
+  if pacman -Sy --noconfirm --needed hyprland chromium zen-browser-bin foot mako mpv >/root/pacman.log 2>&1; then
     ok "Hyprland, Chromium and Zen installed (internet)"
   else
     fail "Hyprland, Chromium and Zen installed (internet)"; tail -5 /root/pacman.log; finish; exit 1
@@ -88,12 +93,14 @@ if ! command -v Hyprland >/dev/null || ! command -v chromium >/dev/null || ! [ -
 else
   ok "Hyprland, Chromium and Zen installed (internet)"
 fi
-note "$(pacman -Q hyprland chromium zen-browser-bin | tr '\n' ' ')"
+note "$(pacman -Q hyprland chromium zen-browser-bin mako mpv | tr '\n' ' ')"
 
 step "daemon, agent and units"
 for f in corn-controld cornctl corn-control-agent corn-controld.service corn-control-agent.service 60-corn-control.conf; do
   curl -fsS "$payload/$f" -o "/root/$f" || fail "download $f"
 done
+# The agent before this change, for the CPU comparison (vm-test.sh with CORN_VM_BEFORE).
+curl -fsS "$payload/corn-control-agent-before" -o /root/corn-control-agent-before 2>/dev/null || rm -f /root/corn-control-agent-before
 install -m 755 /root/corn-controld /root/cornctl /root/corn-control-agent /usr/local/bin/
 install -m 644 /root/corn-controld.service /etc/systemd/system/
 install -d /etc/systemd/user /etc/environment.d
@@ -151,6 +158,53 @@ pkill -u "$owner" -x hyprland-welcome
 pgrep -u "$owner" -f "foot --title=bystander" >/dev/null || launch "foot --title=bystander sleep infinity"
 check "another program's window is there" within 20 has_title bystander
 bystander=$(windows | awk -F'\t' '$2 == "bystander" {print $1; exit}')
+
+# A real notification server, and a record of every notification sent to it and of its replies.
+pkill -u "$owner" -x mako; pkill -u "$owner" -f "dbus-monitor --session"
+launch mako
+# mako, unless the live session's own server has the name already (the bus starts that one on demand).
+check "a notification server answers" within 20 bash -c "runuser -u $owner -- env DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus \
+  busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications GetServerInformation >/dev/null 2>&1"
+note "notification server: $(as_owner busctl --user call org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications GetServerInformation 2>&1)"
+notify_log=/home/$owner/notify.log
+server=$(as_owner busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s org.freedesktop.Notifications 2>/dev/null | sed -n 's/^s "\(.*\)"$/\1/p')
+note "the notification server's bus name: ${server:-none}"
+as_owner dbus-monitor --session "type='method_call',interface='org.freedesktop.Notifications',member='Notify'" \
+  "type='method_return',sender='$server'" "type='error',sender='$server'" >"$notify_log" 2>&1 &
+sleep 1
+# How many notifications with the summary $1 and a body with $2 the server took: a Notify call counts only when the
+# server answered it (its sender and serial in the reply's destination and reply_serial) with a notification ID.
+notified() {
+  python3 - "$notify_log" "$1" "$2" <<'PY'
+import re, sys
+messages, current = [], None
+for line in open(sys.argv[1], errors="replace"):
+    if line[:1] not in (" ", "\t", ""):
+        current = {"head": line, "body": []}
+        messages.append(current)
+    elif current is not None:
+        current["body"].append(line)
+def field(head, name):
+    m = re.search(r'\b' + name + r'=(\S+)', head)
+    return m.group(1).rstrip(";") if m else None
+taken = {}
+for m in messages:
+    if m["head"].startswith("method return"):
+        ids = [int(x) for x in re.findall(r'^\s*uint32 (\d+)$', "".join(m["body"]), re.M)]
+        taken[(field(m["head"], "destination"), field(m["head"], "reply_serial"))] = bool(ids and ids[0] > 0)
+count = attempts = 0
+for m in messages:
+    if not m["head"].startswith("method call"):
+        continue
+    strings = re.findall(r'^\s*string "(.*)"$', "".join(m["body"]), re.M)
+    if len(strings) >= 4 and re.fullmatch(sys.argv[2], strings[2]) and re.search(sys.argv[3], strings[3]):
+        attempts += 1
+        if taken.get((field(m["head"], "sender"), field(m["head"], "serial"))):
+            count += 1
+print(count)
+print(f"note: \"{sys.argv[2]}\": {attempts} sent, {count} taken by the server", file=sys.stderr)
+PY
+}
 
 step "the agent"
 user_ctl daemon-reload
@@ -264,17 +318,125 @@ within 60 has_title "OK page — "
 zen_pid=$(main_pid zen-bin)
 note "zen-bin pid $zen_pid"
 sleep 5
-apid=$(agent_pid)
-read -r t0 < <(awk '{print $14 + $15}' "/proc/$apid/stat")
-sleep 30
-read -r t1 < <(awk '{print $14 + $15}' "/proc/$apid/stat")
-hz=$(getconf CLK_TCK)
-cpu=$(python3 -c "print(f'{($t1 - $t0) / $hz / 30 * 100:.2f}')")
-echo "note: CPU idle agent: ${cpu}% of one core over 30 s with Zen and Chromium open and two blocks active"
-check "the idle agent stays under 5% of one core" python3 -c "import sys; sys.exit(0 if $cpu < 5 else 1)"
+# CPU and context switches (the agent's wake-ups) of the running agent over 60 s; sets $cpu and $wakeups. The CPU time is the
+# unit's cgroup's (cpu.stat: exact, all threads); the kernel's per-process ticks, which a process waking on a timer
+# can be charged in whole, are printed next to it, and the threads' share (schedstat) after it.
+agent_cpu() {
+  local apid cg u0 u1 t0 t1 s0 s1 hz threads
+  apid=$(agent_pid)
+  cg=/sys/fs/cgroup$(systemctl --user -M "$owner@" show -p ControlGroup --value corn-control-agent.service)
+  switches() { cat /proc/"$apid"/task/*/status 2>/dev/null | awk '/ctxt_switches/ {s += $2} END {print s}'; }
+  usage() { awk '$1 == "usage_usec" {print $2}' "$cg/cpu.stat"; }
+  # Per thread: name and nanoseconds on a CPU.
+  threads() { for t in /proc/"$apid"/task/*; do printf '%s %s %s\n' "${t##*/}" "$(tr ' ' _ < "$t/comm")" "$(cut -d' ' -f1 "$t/schedstat")"; done 2>/dev/null; }
+  threads > /tmp/threads0
+  read -r t0 < <(awk '{print $14 + $15}' "/proc/$apid/stat"); s0=$(switches); u0=$(usage)
+  sleep 60
+  read -r t1 < <(awk '{print $14 + $15}' "/proc/$apid/stat"); s1=$(switches); u1=$(usage)
+  threads > /tmp/threads1
+  hz=$(getconf CLK_TCK)
+  cpu=$(python3 -c "print(f'{($u1 - $u0) / 1e6 / 60 * 100:.2f}')")
+  wakeups=$(python3 -c "print(f'{($s1 - $s0) / 60:.1f}')")
+  echo "note: CPU $1: ${cpu}% of one core over 60 s (its process's ticks: $(python3 -c "print(f'{($t1 - $t0) / $hz / 60 * 100:.2f}')")%), $wakeups wake-ups (context switches) per second, with Zen and Chromium open and two blocks active"
+  threads=$(python3 - /tmp/threads0 /tmp/threads1 <<'PY2'
+import sys
+def load(p): return {l.split()[0]: (l.split()[1], int(l.split()[2])) for l in open(p) if len(l.split()) == 3}
+a, b = load(sys.argv[1]), load(sys.argv[2])
+by = {}
+for tid, (name, ns) in b.items():
+    by[name] = by.get(name, 0) + ns - a.get(tid, (name, 0))[1]
+print(", ".join(f"{n} {ns / 1e6:.0f} ms" for n, ns in sorted(by.items(), key=lambda x: -x[1])))
+PY2
+)
+  echo "note: CPU $1 by thread (threads alive at the end): $threads"
+}
+# Waits until the agent unit runs a new process after its executable was replaced, and has enforced once.
+agent_replaced() {
+  local old=$1
+  within 30 bash -c "p=\$(systemctl --user -M $owner@ show -p MainPID --value corn-control-agent.service); [ \"\$p\" != 0 ] && [ \"\$p\" != $old ]"
+  sleep 15
+}
+if [ -f /root/corn-control-agent-before ]; then
+  old=$(agent_pid)
+  install -m 755 /root/corn-control-agent-before /usr/local/bin/corn-control-agent
+  agent_replaced "$old"
+  agent_cpu "before (the agent of the base commit)"
+  before_cpu=$cpu before_wakeups=$wakeups
+  old=$(agent_pid)
+  install -m 755 /root/corn-control-agent /usr/local/bin/corn-control-agent
+  agent_replaced "$old"
+  note "CPU before: ${before_cpu}%"
+fi
+agent_cpu "idle agent"
+# The aim is 0.5%: most of what is left is the 1 s tick and the exchange with the daemon every 2 s, dearer in this
+# nested VM than on real hardware (Linux/README.md, "Findings").
+note "aim: below 0.5% of one core: $(python3 -c "print('met' if $cpu < 0.5 else 'not met in this VM')")"
+if [ -n "${before_cpu:-}" ]; then
+  check "the idle agent uses less CPU than the base commit's" python3 -c "import sys; sys.exit(0 if $cpu < $before_cpu else 1)"
+  check "and wakes up less often" python3 -c "import sys; sys.exit(0 if $wakeups < $before_wakeups else 1)"
+fi
+
+step "idle time"
+# A third block counts an allowance for a video player; a video plays in it with nobody at the keyboard.
+python3 - "/home/$owner/agent-config.json" "/home/$owner/agent-allowance.json" <<'PY'
+import json, sys
+config = json.load(open(sys.argv[1]))
+config["blocks"].append({"id": "00000000-0000-4000-8000-0000000000b3", "name": "Watching", "enabled": True, "mode": "continuous",
+    "web": [], "exceptions": [], "segments": [], "continuousBreak": {"allowance": {"minutes": 9, "reset": "day"}},
+    "lock": {"none": {}}, "apps": [{"binary": {"path": "/usr/bin/mpv"}}]})
+json.dump(config, open(sys.argv[2], "w"))
+PY
+chown "$owner:" "/home/$owner/agent-allowance.json"
+as_owner cornctl import --from "/home/$owner/agent-allowance.json" >/dev/null 2>&1 || fail "importing the allowance block"
+check "the agent reads the user's idle time from Hyprland, inhibitors not counting" within 10 bash -c "journalctl -b --no-pager -o cat _SYSTEMD_USER_UNIT=corn-control-agent.service | grep -q 'idle time from the compositor.s input (ext-idle-notify v2, inhibitors don.t count)'"
+status | grep '^  user:' | sed 's/^/note: /'
+video() { launch "mpv --no-config --vo=wlshm --loop-file=inf --title=$1 --stop-screensaver=$2 av://lavfi:testsrc=size=320x240:rate=5"; }
+lines() { agent_journal | wc -l; }
+since() { agent_journal | tail -n +"$(( $1 + 1 ))"; }
+logged_since() { since "$1" | grep -q -- "$2"; }
+# The idle and resume checks for one video window titled $1.
+idle_round() {
+  local title=$1 mark start
+  input
+  check "$title: the allowance of Watching counts while the video has focus" within 15 bash -c "journalctl -b --no-pager -o cat _SYSTEMD_USER_UNIT=corn-control-agent.service -n 20 | grep -q 'counting allowance of Watching'"
+  mark=$(lines); start=$SECONDS
+  check "$title: 180 s without input make the user idle" within 215 logged_since "$mark" "user: idle (no input for 180 s)"
+  check "$title: and the allowance stops counting" within 5 logged_since "$mark" "counting no allowance"
+  note "$title: idle after $((SECONDS - start)) s without input"
+  check "$title: not before 180 s" test $((SECONDS - start)) -ge 175
+  sleep 10
+  check "$title: it stays stopped while nobody types" bash -c "! journalctl -b --no-pager -o cat _SYSTEMD_USER_UNIT=corn-control-agent.service | tail -n +$((mark + 1)) | grep -q 'counting allowance of Watching'"
+  status | grep -E '^  user:|Watching' | sed 's/^/note: /'
+  mark=$(lines)
+  input
+  check "$title: input makes the user active again" within 10 logged_since "$mark" "user: active"
+  check "$title: and the allowance counts again" within 5 logged_since "$mark" "counting allowance of Watching"
+}
+video idle-video no
+check "a video plays" within 30 has_title idle-video
+idle_round idle-video
+pkill -u "$owner" -x mpv
+
+step "an idle inhibitor"
+video inhibit-video always
+check "a video that inhibits idle plays" within 30 has_title inhibit-video
+check "Hyprland says it inhibits idle" within 15 bash -c "runuser -u $owner -- env XDG_RUNTIME_DIR=$runtime HYPRLAND_INSTANCE_SIGNATURE=$(signature) hyprctl -j clients | python3 -c 'import json, sys; sys.exit(0 if any(c[\"title\"] == \"inhibit-video\" and c.get(\"inhibitingIdle\") for c in json.load(sys.stdin)) else 1)'"
+idle_round inhibit-video
+pkill -u "$owner" -x mpv
+as_owner cornctl import --from "/home/$owner/agent-config.json" >/dev/null 2>&1 || fail "importing the blocks again"
+
+step "notifications"
+check "the planned notice reached the server once" test "$(notified 'Watching: [0-9]+ min left' 'Then its rules block')" = 1
+check "a closed Zen tab of News was told once" test "$(notified 'News closed a tab' 'its tab in zen-bin')" = 1
+check "a closed Chromium tab of News was told once" test "$(notified 'News closed a tab' 'its tab in chromium')" = 1
+check "a closed tab outside the exception was told" test "$(notified 'Only the site closed a tab' 'other.test is blocked by Only the site')" -ge 1
+check "the browser started without the switch was told once, naming the block, with what to do" \
+  test "$(notified '(News|Only the site) closed chromium' '^(News|Only the site) has paths or exceptions.*started without accessibility settings.*--force-renderer-accessibility')" = 1
+check "no notice carries a page's path" bash -c "! grep -q 'site.test/news\|other.test/' $notify_log"
+grep -A6 'method call' "$notify_log" | grep -E '^ *string "' | grep -v '^ *string "CornControl"$\|^ *string ""$' | sed 's/^ */note: /'
 
 step "the agent killed"
-old=$apid
+old=$(agent_pid)
 user_ctl kill -s KILL corn-control-agent.service
 check "it comes back" within 15 bash -c "p=\$(systemctl --user -M $owner@ show -p MainPID --value corn-control-agent.service); [ \"\$p\" != 0 ] && [ \"\$p\" != $old ]"
 zen "--new-window $site/news/"
@@ -295,5 +457,8 @@ check "the other program's window is still there" has_title bystander
 check "and its process is the same" pid_running "$bystander"
 check "the agent never logged a page with its query" bash -c "! journalctl -b --no-pager -o cat _SYSTEMD_USER_UNIT=corn-control-agent.service | grep 'closed a tab' | grep -q '?'"
 for t in "${timings[@]}"; do echo "note: TIMING ${t%%:*}: ${t##*:} ms from the page showing to its window not showing it"; done
+# The agent's first stage took 0 to 315 ms for these: about a second more is the limit.
+for t in "${timings[@]}"; do check "${t%%:*} within 1.4 s" test "${t##*:}" -le 1400; done
+pkill -u "$owner" -f "dbus-monitor --session"
 agent_journal | grep -E 'closed a tab' | sed 's/^/note: /'
 finish

@@ -27,6 +27,7 @@ final class DaemonService: @unchecked Sendable {
     private var agentReported = false
     private var agentVersion: ComponentVersion?
     private var agentBrowsers: [AgentBrowser]?
+    private var agentPresence: String?
 
     /// `presets` adds the built-in filters to a store that has no filters (the production daemon), as on macOS.
     init(store: Store, access: @escaping @Sendable () -> PeerPolicy, time: TrustedTime, presets: Bool = false) throws {
@@ -141,6 +142,7 @@ final class DaemonService: @unchecked Sendable {
                 agentReported = true
                 agentVersion = report.agent
                 agentBrowsers = report.seen
+                agentPresence = report.presence
             }
         }
         if case .refreshFilters = request { resolver?.sync(refreshAll: true) }
@@ -152,6 +154,7 @@ final class DaemonService: @unchecked Sendable {
             report.agentVersion = agentVersion
             // Always a list, so `cornctl` says whether the agent runs (empty until it reports).
             report.agentBrowsers = agentBrowsers ?? []
+            report.agentPresence = agentPresence
             report.updateWait = update?.replaced == true ? updateExitPutOff : nil
             if case .waiting(nil) = report.uninstall { report.uninstall = .waiting(until: resolver?.cooldownEnds) }
             return .status(report)
