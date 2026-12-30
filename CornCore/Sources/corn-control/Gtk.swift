@@ -46,7 +46,8 @@ private let release: @convention(c) (Ptr?, UnsafeMutablePointer<GClosure>?) -> V
 }
 
 @discardableResult
-private func connect<F>(_ object: some GPointer, _ signal: String, _ f: F, _ callback: GCallback) -> UInt {
+private func connect<F>(_ object: some GPointer, _ signal: String, _ f: F, _ callback: GCallback, shape: String) -> UInt {
+    cc_log_signal(object.raw, signal, shape)
     let data = Unmanaged.passRetained(Box(f) as AnyObject).toOpaque()
     return g_signal_connect_data(c(object), signal, callback, data, release, GConnectFlags(rawValue: 0))
 }
@@ -57,28 +58,28 @@ private func box<F>(_ data: Ptr?) -> F { (Unmanaged<AnyObject>.fromOpaque(data!)
 @discardableResult
 func on(_ object: some GPointer, _ signal: String, _ f: @escaping () -> Void) -> UInt {
     let cb: @convention(c) (Ptr?, Ptr?) -> Void = { _, data in (box(data) as () -> Void)() }
-    return connect(object, signal, f, unsafeBitCast(cb, to: GCallback.self))
+    return connect(object, signal, f, unsafeBitCast(cb, to: GCallback.self), shape: "on")
 }
 
 /// A signal with no arguments that returns a boolean (`close-request`: true stops the window closing).
 @discardableResult
 func onBool(_ object: some GPointer, _ signal: String, _ f: @escaping () -> Bool) -> UInt {
     let cb: @convention(c) (Ptr?, Ptr?) -> gboolean = { _, data in (box(data) as () -> Bool)() ? 1 : 0 }
-    return connect(object, signal, f, unsafeBitCast(cb, to: GCallback.self))
+    return connect(object, signal, f, unsafeBitCast(cb, to: GCallback.self), shape: "onBool")
 }
 
 /// A signal with one pointer argument (`notify::…`, `row-activated`, `response`, `pressed` of a gesture's sequence…).
 @discardableResult
 func onPointer(_ object: some GPointer, _ signal: String, _ f: @escaping (Ptr?) -> Void) -> UInt {
     let cb: @convention(c) (Ptr?, Ptr?, Ptr?) -> Void = { _, argument, data in (box(data) as (Ptr?) -> Void)(argument) }
-    return connect(object, signal, f, unsafeBitCast(cb, to: GCallback.self))
+    return connect(object, signal, f, unsafeBitCast(cb, to: GCallback.self), shape: "onPointer")
 }
 
 /// GtkSwitch's `state-set`: the new state; return true to keep the old state shown until the daemon answers.
 @discardableResult
 func onStateSet(_ object: some GPointer, _ f: @escaping (Bool) -> Bool) -> UInt {
     let cb: @convention(c) (Ptr?, gboolean, Ptr?) -> gboolean = { _, state, data in (box(data) as (Bool) -> Bool)(state != 0) ? 1 : 0 }
-    return connect(object, "state-set", f, unsafeBitCast(cb, to: GCallback.self))
+    return connect(object, "state-set", f, unsafeBitCast(cb, to: GCallback.self), shape: "onStateSet")
 }
 
 /// GtkGestureClick's `pressed`: the gesture itself.
@@ -87,14 +88,14 @@ func onPressed(_ gesture: some GPointer, _ f: @escaping (Ptr) -> Void) -> UInt {
     let cb: @convention(c) (Ptr?, Int32, Double, Double, Ptr?) -> Void = { gesture, _, _, _, data in
         (box(data) as (Ptr) -> Void)(gesture!)
     }
-    return connect(gesture, "pressed", f, unsafeBitCast(cb, to: GCallback.self))
+    return connect(gesture, "pressed", f, unsafeBitCast(cb, to: GCallback.self), shape: "onPressed")
 }
 
 /// GtkDropTarget's `drop`: return whether the drop was taken.
 @discardableResult
 func onDrop(_ target: some GPointer, _ f: @escaping () -> Bool) -> UInt {
     let cb: @convention(c) (Ptr?, Ptr?, Double, Double, Ptr?) -> gboolean = { _, _, _, _, data in (box(data) as () -> Bool)() ? 1 : 0 }
-    return connect(target, "drop", f, unsafeBitCast(cb, to: GCallback.self))
+    return connect(target, "drop", f, unsafeBitCast(cb, to: GCallback.self), shape: "onDrop")
 }
 
 /// A widget's `query-tooltip`: where the pointer is (or whether the keyboard asks), and the tooltip to fill; return
@@ -105,7 +106,7 @@ func onQueryTooltip(_ widget: some GPointer, _ f: @escaping (Int32, Int32, Bool,
         guard let tooltip else { return 0 }
         return (box(data) as (Int32, Int32, Bool, OpaquePointer) -> Bool)(x, y, keyboard != 0, tooltip) ? 1 : 0
     }
-    return connect(widget, "query-tooltip", f, unsafeBitCast(cb, to: GCallback.self))
+    return connect(widget, "query-tooltip", f, unsafeBitCast(cb, to: GCallback.self), shape: "onQueryTooltip")
 }
 
 /// A drawing area's draw function: the cairo context, the width and the height.

@@ -19,6 +19,9 @@
 #   - Statistics of synthetic numbers (a seeded `stats.json`) show the expected values, as text to AT-SPI too
 #   - screenshots at 1366×768, light and dark, each from a window opened anew: the lists, the editors, the unlock
 #     dialog and the statistics (synthetic blocks, filters and numbers)
+#   - afterwards every signal the window connected is checked against the GIR data (`Linux/check-signals.py`): each
+#     helper's callback must take the signal's arguments and return its value, and every connection in the sources
+#     must have been made
 #
 #   Linux/window-test.sh [--no-build] [--shots DIR]
 #
@@ -71,5 +74,7 @@ eval "$(dbus-launch --sh-syntax)"
 export DBUS_SESSION_BUS_ADDRESS
 /usr/libexec/at-spi-bus-launcher --launch-immediately >/tmp/atspi.log 2>&1 &
 sleep 1
-exec python3 -I /src/Linux/window-test.py
+export CORN_SIGNAL_LOG=/tmp/signals.log
+python3 -I /src/Linux/window-test.py
+exec python3 -I /src/Linux/check-signals.py /tmp/signals.log /usr/share/gir-1.0 /src/CornCore/Sources/corn-control
 '

@@ -467,6 +467,10 @@ def main():
     dialog, entry, challenge = unlock_dialog("Focus")
     focus(entry)
     type_text("zażółć")
+    # The last key may still be on its way on a busy machine.
+    end = time.time() + 5
+    while text(entry) != "zażółć" and time.time() < end:
+        time.sleep(0.1)
     if text(entry) != "zażółć":
         fail(f"typed Polish letters read {text(entry)!r}")
     key("Return")
