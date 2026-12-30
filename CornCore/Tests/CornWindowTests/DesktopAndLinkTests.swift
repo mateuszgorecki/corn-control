@@ -22,8 +22,12 @@ import Testing
         "/usr/share/applications/flat.desktop": "[Desktop Entry]\nType=Application\nName=Flat\nExec=/usr/bin/flatpak run org.example.Flat\n",
         "/usr/share/applications/link.desktop": "[Desktop Entry]\nType=Link\nName=Web\nURL=https://example.test\n",
         "/usr/share/applications/missing.desktop": "[Desktop Entry]\nType=Application\nName=Missing\nExec=nowhere\n",
+        // `TryExec` names a file that only says the app is there; the rule is for what `Exec` starts.
+        "/usr/share/applications/paint.desktop": "[Desktop Entry]\nType=Application\nName=Paint\nTryExec=/opt/example/check\nExec=/opt/example/paint %F\n",
+        "/usr/share/applications/gone.desktop": "[Desktop Entry]\nType=Application\nName=Gone\nTryExec=uninstalled\nExec=/usr/bin/old\n",
     ]
-    let executables: Set<String> = ["/usr/bin/editor", "/usr/bin/old", "/opt/Game Folder/game", "/usr/bin/hidden", "/usr/bin/flatpak"]
+    let executables: Set<String> = ["/usr/bin/editor", "/usr/bin/old", "/opt/Game Folder/game", "/usr/bin/hidden", "/usr/bin/flatpak",
+                                    "/opt/example/check", "/opt/example/paint"]
 
     func load(locale: String? = nil) -> [DesktopApp] {
         DesktopApps.load(folders: DesktopApps.folders(["XDG_DATA_DIRS": "/usr/share"], home: "/home/u"), locale: locale, path: ["/usr/bin"],
@@ -34,9 +38,11 @@ import Testing
 
     @Test func installedAppsComeFromTheirDesktopEntries() {
         let apps = load()
-        #expect(apps.map(\.name) == ["Game", "Text Editor"])
-        #expect(apps[1] == DesktopApp(id: "editor.desktop", name: "Text Editor", icon: "org.example.Editor", executable: "/usr/lib/editor/editor"))
-        #expect(apps[1].rule == .binary(path: "/usr/lib/editor/editor"))
+        #expect(apps.map(\.name) == ["Game", "Paint", "Text Editor"])
+        #expect(apps[2] == DesktopApp(id: "editor.desktop", name: "Text Editor", icon: "org.example.Editor", executable: "/usr/lib/editor/editor"))
+        #expect(apps[2].rule == .binary(path: "/usr/lib/editor/editor"))
+        // `TryExec` is found, so Paint is offered; its rule names what `Exec` starts. Gone's `TryExec` isn't found.
+        #expect(apps[1].rule == .binary(path: "/opt/example/paint"))
         #expect(apps[0].executable == "/opt/Game Folder/game" && apps[0].icon == nil)
         #expect(load(locale: "pl_PL").map(\.name).contains("Edytor tekstu"))
     }

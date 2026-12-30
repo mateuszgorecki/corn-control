@@ -82,18 +82,20 @@ public enum DesktopApps {
     }
 
     /// The app of one desktop file, `nil` for one the chooser doesn't offer: not an application, hidden, without
-    /// a name, started through a launcher, or whose program isn't found.
+    /// a name, started through a launcher, or whose program isn't found. `TryExec` only says whether the app is
+    /// installed (it isn't when that file isn't found); the rule names the program of `Exec`.
     public static func app(id: String, text: String, locale: String?, path: [String], isExecutable: (String) -> Bool,
                            resolve: (String) -> String) -> DesktopApp? {
         let keys = entry(text, locale: locale)
         guard keys["Type"] == "Application", keys["NoDisplay"] != "true", keys["Hidden"] != "true",
               let name = keys["Name"], !name.isEmpty else { return nil }
-        guard let program = keys["TryExec"].flatMap({ $0.isEmpty ? nil : $0 }) ?? keys["Exec"].flatMap(program),
-              !launchers.contains((program as NSString).lastPathComponent) else { return nil }
-        let found: String? = program.hasPrefix("/")
-            ? (isExecutable(program) ? program : nil)
-            : path.map { $0 + "/" + program }.first(where: isExecutable)
-        guard let found else { return nil }
+        func locate(_ program: String) -> String? {
+            program.hasPrefix("/") ? (isExecutable(program) ? program : nil) : path.map { $0 + "/" + program }.first(where: isExecutable)
+        }
+        if let check = keys["TryExec"], !check.isEmpty, locate(check) == nil { return nil }
+        guard let program = keys["Exec"].flatMap(program),
+              !launchers.contains((program as NSString).lastPathComponent),
+              let found = locate(program) else { return nil }
         let real = resolve(found)
         // A program that resolves to a launcher (a symlink to flatpak, say) isn't offered either.
         guard !launchers.contains((real as NSString).lastPathComponent) else { return nil }
