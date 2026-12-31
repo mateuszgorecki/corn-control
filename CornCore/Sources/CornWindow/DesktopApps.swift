@@ -8,12 +8,12 @@ public struct DesktopApp: Equatable, Sendable {
     public var name: String
     /// The icon's name or path, as the entry gives it.
     public var icon: String?
-    /// The program the entry starts, symlinks resolved and launchers followed (`LinuxLaunchers`): what a rule for the
-    /// app names. The script itself when its program can't be told.
+    /// The program the entry starts, symlinks resolved, behind a known app's script or a small launcher program
+    /// (`LinuxLaunchers`): what a rule for the app names. The script itself when its program isn't known.
     public var executable: String
     /// The script or small program the entry starts the app through, when it isn't the program itself.
     public var launcher: String?
-    /// Why a rule for the app would close nothing (a script whose program can't be told), `nil` when it works.
+    /// Why a rule for the app would close nothing (a script whose program isn't known), `nil` when it works.
     public var closesNothing: String?
     /// The launcher is a program that might be the app itself, so a rule names it too.
     public var keepsLauncher: Bool
@@ -133,7 +133,7 @@ public enum DesktopApps {
         guard !launchers.contains((real as NSString).lastPathComponent) else { return nil }
         var app = DesktopApp(id: id, name: name, icon: keys["Icon"].flatMap { $0.isEmpty ? nil : $0 }, executable: real)
         // An entry that runs a script on an interpreter (`Exec=python3 /usr/lib/x/app.py`) is one whose program
-        // can't be told, as a script's: a rule for the interpreter would close nothing (the daemon drops it).
+        // isn't known, as a script's: a rule for the interpreter would close nothing (the daemon drops it).
         if LinuxLaunchers.isInterpreter(real) {
             app.closesNothing = LinuxLaunchers.onAnInterpreter
             return app
@@ -181,7 +181,7 @@ public enum DesktopApps {
             ?? environment["LANG"]
         let lang = locale.map { String($0.split(separator: ".").first ?? "") }
         let path = (environment["PATH"] ?? "/usr/local/bin:/usr/bin:/bin").split(separator: ":").map(String.init)
-        let files = LinuxLaunchers.Files.system(path: path)
+        let files = LinuxLaunchers.Files.system
         return load(folders: folders(environment, home: home), locale: lang, path: path,
                     list: { (try? fm.contentsOfDirectory(atPath: $0)) ?? [] },
                     read: { try? String(contentsOfFile: $0, encoding: .utf8) },
@@ -191,8 +191,8 @@ public enum DesktopApps {
 
     /// The rules for a file or folder the user chose: a folder closes every program inside it, a file one program
     /// (a launcher that might be the app itself, and the program it names, as for an entry); none, with the reason,
-    /// for a file that isn't executable. A script is followed to its program (`launched`), and one whose program can't
-    /// be told, or an interpreter, is refused: a rule for it would close nothing, or every program that runs on it.
+    /// for a file that isn't executable. A known app's script gives its program (`launched`); any other script, and an
+    /// interpreter, is refused: a rule for it would close nothing, or every program that runs on it.
     public static func rules(chosen path: String, isFolder: Bool, isExecutable: Bool,
                              launched: (String) -> LinuxLaunchers.Program = { _ in .itself }) -> (rules: [AppRule], problem: String?) {
         if isFolder { return ([.folder(path: path)], nil) }

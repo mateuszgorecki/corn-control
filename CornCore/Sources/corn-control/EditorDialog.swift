@@ -458,7 +458,7 @@ final class EditorDialog: OpenEditor {
             guard let cPath = g_file_get_path(file) else { return }
             let path = String(cString: cPath)
             g_free(cPath)
-            let files = LinuxLaunchers.Files.system(path: [])
+            let files = LinuxLaunchers.Files.system
             let chosen = DesktopApps.rules(chosen: path, isFolder: folder, isExecutable: FileManager.default.isExecutableFile(atPath: path),
                                            launched: { LinuxLaunchers.program(of: $0, files: files) })
             added(chosen.rules, problem: chosen.problem)
