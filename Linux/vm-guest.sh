@@ -2,7 +2,8 @@
 # The guest side of the VM test (Linux/vm-test.sh): runs as root in a CachyOS live session whose overlay survives a
 # reboot. Phase 1 installs the daemon, checks that its first start changes nothing (its built-in filters start off),
 # switches Adult and Protection on and checks DNS filtering, the firewall, repairs, a hung resolver, being offline,
-# NetworkManager, WireGuard and uninstalling, then sets up again and forces a reboot in the middle of it. Phase 2 checks the recovery, a kill -9 in
+# NetworkManager, WireGuard, a VPN with DNS for every domain on its link (a kill switch, a rewritten
+# /etc/resolv.conf, uninstalling with it up) and uninstalling, then sets up again and forces a reboot in the middle of it. Phase 2 checks the recovery, a kill -9 in
 # the middle of a setup, and a last uninstall. Each phase ends with `PHASEn passed=N failed=M`.
 #
 # Checks that need the internet (packages, the encrypted upstream, the block lists) say so. Synthetic data only.
@@ -210,12 +211,15 @@ EOF
   check "Adult and Protection switched on with the VPN up" filters_on
   check "the resolver runs (internet: upstream)" within 240 resolver_running
   check "with the VPN up, DNS gets pinned: only 127.0.0.1, other names through the resolver" within 60 pinned_ours
+  check "while pinned the VPN's link has no servers of its own" bash -c "! resolvectl dns $vpn | grep -q '10\\.99\\.0\\.1'"
   vpn_link | sed 's/^/note: vpn link pinned: /'
 
-  step "the last filter switched off while the VPN is up"
-  as_owner cornctl filters disable Adult >/dev/null 2>&1
-  as_owner cornctl filters disable Protection >/dev/null 2>&1
-  check "the drop-ins go once the cooldown is over (20 s)" within 120 bash -c "! [ -e /etc/systemd/resolved.conf.d/zz-corn-control.conf ] && ! [ -e /etc/NetworkManager/conf.d/zz-corn-control.conf ]"
+  check "status says running (a VPN's link doesn't slow system DNS's answers)" within 40 status_running
+  status | sed -n '/^resolver/s/^/note: /p'
+
+  # The filter with resolver settings (Protection) is always locked, so only an uninstall takes DNS down.
+  step "uninstall while the VPN that was up before the filters is still up"
+  check "uninstall finishes" uninstall
   check "the VPN's link has its servers and every domain back, and names resolve through it" within 60 vpn_dns
   vpn_dns || vpn_link | sed 's/^/note: vpn link after: /'
 
@@ -231,6 +235,7 @@ EOF
   vpn_push
   resolvectl flush-caches
   vpn_check "the VPN's servers (one IPv6) pushed into its link for every domain with the default route: still filtering" 30
+  check "and status says running within a guard pass" within 40 status_running
   vpn_link | sed 's/^/note: vpn link pushed: /'
   nmcli connection up "$vpn" >/dev/null 2>&1
   vpn_push
@@ -268,9 +273,10 @@ EOF
   status | sed -n '/^resolver/s/^/note: /p'
   vpn_check "and filtering" 30
 
-  step "uninstall while the VPN is up"
+  step "uninstall while the VPN that came up after the filters is up"
   ln -sfn /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
   nmcli connection up "$vpn" >/dev/null 2>&1
+  vpn_link | sed 's/^/note: vpn link reconnected while pinned: /'
   check "uninstall with the VPN up finishes" uninstall
   check "the VPN's link has its servers and every domain back, and names resolve through it" within 60 vpn_dns
   vpn_dns || vpn_link | sed 's/^/note: vpn link after: /'

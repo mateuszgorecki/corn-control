@@ -35,6 +35,8 @@ final class FakeHost: Commands, @unchecked Sendable {
     /// systemd-resolved's drop-in, read when it restarts; `resolvectl dns` shows what it read.
     var resolvedDropIn: URL?
     var resolvedGlobal = "10.0.2.3"
+    /// systemd-resolved's links by index: their own servers, domains and default route.
+    var links: [Int: (name: String, servers: [String], domains: [String], route: Bool)] = [2: ("eth0", ["10.0.2.3"], [], true)]
 
     init(binary: String) { self.binary = binary }
 
@@ -86,8 +88,24 @@ final class FakeHost: Commands, @unchecked Sendable {
             if active.contains(args.last!) { return (1, "Failed to clean runtime resources of unit: unit is running") }
             if let cache { try? FileManager.default.removeItem(at: cache) }
             return (0, "")
+        case ("resolvectl", "dns") where args.count > 1:
+            links[Int(args[1])!]?.servers = Array(args.dropFirst(2))
+            return (0, "")
+        case ("resolvectl", "domain") where args.count > 1:
+            links[Int(args[1])!]?.domains = Array(args.dropFirst(2))
+            return (0, "")
+        case ("resolvectl", "default-route") where args.count > 1:
+            links[Int(args[1])!]?.route = args[2] == "yes"
+            return (0, "")
+        case ("resolvectl", "revert"):
+            links[Int(args[1])!].map { links[Int(args[1])!] = ($0.name, [], [], false) }
+            return (0, "")
         case ("resolvectl", "dns"):
-            return (0, "Global: \(resolvedGlobal)\nLink 2 (eth0): 10.0.2.3\n")
+            return (0, "Global: \(resolvedGlobal)\n" + linkLines { $0.servers.joined(separator: " ") })
+        case ("resolvectl", "domain"):
+            return (0, "Global: ~.\n" + linkLines { $0.domains.joined(separator: " ") })
+        case ("resolvectl", "default-route"):
+            return (0, linkLines { $0.route ? "yes" : "no" })
         case ("systemctl", "stop"):
             active.remove(args[1])
             return (0, "")
@@ -110,6 +128,16 @@ final class FakeHost: Commands, @unchecked Sendable {
             return (127, "unknown command \(line)")
         }
     }
+}
+
+extension FakeHost {
+    /// One `Link N (NAME): …` line per link, in index order, as resolvectl prints them.
+    func linkLines(_ value: ((name: String, servers: [String], domains: [String], route: Bool)) -> String) -> String {
+        links.keys.sorted().map { "Link \($0) (\(links[$0]!.name)): \(value(links[$0]!))\n" }.joined()
+    }
+
+    /// A VPN's link as a VPN app's NetworkManager connection leaves it: both its servers, every domain, the default route.
+    static let vpnLink = (name: "wgvpn", servers: ["10.99.0.1", "fd99::1"], domains: ["~."], route: true)
 }
 
 /// A temporary `/etc` and store, a fake host, and the system and guard over them.
@@ -222,7 +250,10 @@ struct LinuxWorld {
         #expect(LinuxDNSFiles.onlyLoopback("# stub\nnameserver 127.0.0.53\noptions edns0\n"))
         #expect(LinuxDNSFiles.onlyLoopback("nameserver 127.0.0.1\nnameserver ::1\n"))
         #expect(!LinuxDNSFiles.onlyLoopback("nameserver 127.0.0.53\nnameserver 192.0.2.1\n"))
-        #expect(!LinuxDNSFiles.onlyLoopback("search example\n"))
+        // No nameserver: glibc asks 127.0.0.1 (also an empty file in the middle of being rewritten in place).
+        #expect(LinuxDNSFiles.onlyLoopback("search example\n") && LinuxDNSFiles.onlyLoopback(""))
+        #expect(LinuxDNSFiles.serversAsked("") == ["127.0.0.1"])
+        #expect(LinuxDNSFiles.serversAsked("nameserver 127.0.0.53\n") == ["127.0.0.53"])
         #expect(LinuxDNSFiles.nameservers("# x\nnameserver 192.0.2.1\nsearch lan\nnameserver ::1\nnameserver\n") == ["192.0.2.1", "::1"])
     }
 
@@ -290,6 +321,17 @@ struct LinuxWorld {
         #expect(!ResolvectlDNS.usesOnlyLocal("Global: 127.0.0.1 192.0.2.1\n"))
         #expect(!ResolvectlDNS.usesOnlyLocal("Global:\nLink 2 (ens3): 127.0.0.1\n"))
         #expect(!ResolvectlDNS.usesOnlyLocal(""))
+    }
+
+    @Test func linksThatTakeEveryDomainAreReadWithWhatTheyHave() {
+        let dns = "Global: 127.0.0.1\nLink 2 (ens3): 10.0.2.3\nLink 5 (wgvpn): 10.99.0.1 fd99::1#vpn.example\nLink 6 (kswitch0): ::1\nLink 7 (wg1):\n"
+        let domains = "Global: ~.\nLink 2 (ens3): lan\nLink 5 (wgvpn): ~. corp.example\nLink 6 (kswitch0): ~.\nLink 7 (wg1): ~.\n"
+        let routes = "Link 2 (ens3): yes\nLink 5 (wgvpn): yes\nLink 6 (kswitch0): no\nLink 7 (wg1): yes\n"
+        #expect(ResolvectlLinks.everyDomain(dns: dns, domains: domains, defaultRoute: routes).map(\.name) == ["wgvpn", "kswitch0"])
+        let vpn = ResolvectlLinks.everyDomain(dns: dns, domains: domains, defaultRoute: routes)[0]
+        #expect(vpn == LinkDNS(index: 5, name: "wgvpn", servers: ["10.99.0.1", "fd99::1#vpn.example"], domains: ["~.", "corp.example"], defaultRoute: true))
+        #expect(ResolvectlLinks.everyDomain(dns: dns, domains: domains, defaultRoute: "")[1].defaultRoute == nil)
+        #expect(ResolvectlLinks.parse(dns)[7]! == (name: "wg1", values: []))
     }
 
     @Test func theArchScriptsInstallIsRecognised() {
@@ -695,17 +737,94 @@ struct LinuxWorld {
         #expect(g.state == .running)
     }
 
-    @Test func beingOfflineIsNoReasonToRestart() throws {
+    @Test func beingOfflineIsNoReasonToRestartAndStatusSaysThereIsNoWayOut() throws {
         let w = try LinuxWorld()
         defer { w.remove() }
         let g = w.newGuard()
         g.reconcile(settings: w.settings, at: t0)
         w.host.online = false
         w.host.log = []
-        for i in 1...6 { g.reconcile(settings: w.settings, at: t0 + Double(30 * i)) }
+        g.reconcile(settings: w.settings, at: t0 + 30)
+        #expect(g.state == .running, "one pass without an upstream may be a blip")
+        for i in 2...6 {
+            g.reconcile(settings: w.settings, at: t0 + Double(30 * i))
+            #expect(g.state == .failed(ResolverGuard.noWayOut), "pass \(i)")
+        }
+        #expect(ResolverStatus(state: g.state).summary.contains("no way out"))
         #expect(w.changes.isEmpty)
-        #expect(g.state == .running)
         #expect(w.system.dnsPinned() && w.host.table != nil)
+        w.host.online = true
+        g.reconcile(settings: w.settings, at: t0 + 210)
+        #expect(g.state == .running)
+    }
+
+    @Test func anEmptyResolvConfInTheMiddleOfARewriteKeepsThePin() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        let g = w.newGuard()
+        try w.plainResolvConf("nameserver 127.0.0.53\n")
+        g.reconcile(settings: w.settings, at: t0)
+        #expect(g.state == .running)
+        // Rewritten in place: truncated first, and a pass reads it empty.
+        try Data().write(to: w.resolvConf)
+        w.host.log = []
+        g.reconcile(settings: w.settings, at: t0 + 30)
+        #expect(w.changes.isEmpty, "nothing is taken back")
+        #expect(w.read(w.system.resolvedDropIn) != nil && w.read(w.system.networkManagerDropIn) != nil && w.host.table != nil)
+        #expect(g.state == .running)
+        try "nameserver 127.0.0.53\n".write(to: w.resolvConf, atomically: false, encoding: .utf8)
+        g.reconcile(settings: w.settings, at: t0 + 60)
+        #expect(w.changes.isEmpty && g.state == .running)
+    }
+
+    @Test func aVPNsLinkForEveryDomainIsClearedWhilePinnedAndGivenBackAfterwards() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.links[5] = FakeHost.vpnLink
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        #expect(g.state == .running)
+        #expect(w.host.links[5]!.servers.isEmpty && w.host.links[5]!.domains.isEmpty, "resolved would ask it besides 127.0.0.1")
+        #expect(w.host.links[2]!.servers == ["10.0.2.3"], "a link without ~. keeps its servers")
+        // The VPN app pushes them again (a reconnect): cleared at the next pass.
+        w.host.links[5] = FakeHost.vpnLink
+        g.reconcile(settings: w.settings, at: t0 + 30)
+        #expect(w.host.links[5]!.servers.isEmpty)
+        g.reconcile(settings: nil, at: t0 + 60)
+        #expect(g.isDown && !w.system.dnsPinned())
+        #expect(w.host.links[5]! == FakeHost.vpnLink, "its servers, every domain and the default route are back")
+        #expect(w.read(w.system.clearedLinks) == nil)
+    }
+
+    @Test func clearedLinksAreRememberedAcrossARestartOfTheDaemon() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.links[5] = FakeHost.vpnLink
+        w.newGuard().reconcile(settings: w.settings, at: t0)
+        #expect(w.host.links[5]!.servers.isEmpty)
+        // The drop-ins went (a daemon killed while taking down); what was cleared is still due back.
+        try FileManager.default.removeItem(at: w.system.resolvedDropIn)
+        try FileManager.default.removeItem(at: w.system.networkManagerDropIn)
+        #expect(w.system.dnsPinned())
+        let g = w.newGuard()
+        g.reconcile(settings: nil, at: t0 + 30)
+        #expect(g.isDown && w.host.links[5]! == FakeHost.vpnLink)
+    }
+
+    @Test func aLinkThatGotItsDNSAgainOrWentIsLeftAlone() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.links[5] = FakeHost.vpnLink
+        w.host.links[6] = (name: "kswitch0", servers: ["::1"], domains: ["~."], route: true)
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        #expect(w.host.links[5]!.servers.isEmpty && w.host.links[6]!.servers.isEmpty)
+        // NetworkManager hands the VPN new servers once its drop-in is gone; the kill switch's link went.
+        w.host.links[5]!.servers = ["10.99.0.5"]
+        w.host.links[6] = nil
+        g.reconcile(settings: nil, at: t0 + 30)
+        #expect(g.isDown)
+        #expect(w.host.links[5]!.servers == ["10.99.0.5"] && w.host.links[6] == nil)
     }
 
     @Test func aFailingNftListingKeepsTakingDownDue() throws {

@@ -180,16 +180,16 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
         // again. One that was down before the daemon touched anything is left alone.
         let resolvedOurs = resolvedActive || ours(resolvedDropIn)
         let conf = (try? String(contentsOf: resolvConf, encoding: .utf8)) ?? ""
-        let servers = LinuxDNSFiles.nameservers(conf)
+        let servers = LinuxDNSFiles.serversAsked(conf)
         guard resolvedOurs, LinuxDNSFiles.onlyLoopback(conf) else {
             let why = resolvedOurs
-                ? "/etc/resolv.conf names \(servers.isEmpty ? "no server" : servers.joined(separator: ", ")), not systemd-resolved"
+                ? "/etc/resolv.conf names \(servers.joined(separator: ", ")), not systemd-resolved"
                 : "systemd-resolved is not running"
             // Pinning worked before (a plain resolv.conf came later): the drop-ins of ours go, so nothing of ours is left.
             let tookBack: Bool
             let failure: Error?
             do { tookBack = try takeBackDropIns(); failure = nil } catch { tookBack = true; failure = error }
-            let loopbackOnly = !servers.isEmpty && servers.allSatisfy { $0 == "127.0.0.1" }
+            let loopbackOnly = servers.allSatisfy { $0 == "127.0.0.1" }
             if let failure, loopbackOnly { throw failure }
             if loopbackOnly {
                 gap = "only the firewall is on: system DNS can't be pinned (\(why)); programs ask the resolver as long as /etc/resolv.conf says so"
@@ -225,6 +225,7 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
             changed = true
             try restartResolvedPinned()
         }
+        if try clearLinks() { changed = true }
         if changed { run(Self.resolvectl, "flush-caches") }
         guard let server = servers.first, ask(server, .anyReply) else {
             throw ResolverFailure("system DNS doesn't answer (\(servers.first ?? "no server") in /etc/resolv.conf)")
@@ -253,7 +254,10 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
             // nothing where the user set that up himself.
             guard bringBackResolved() else { throw ResolverFailure("systemd-resolved didn't come back up after a restart") }
         }
-        if active(Self.resolved) { run(Self.resolvectl, "flush-caches") }
+        if active(Self.resolved) {
+            try giveBackLinks()
+            run(Self.resolvectl, "flush-caches")
+        }
     }
 
     /// Restarts systemd-resolved, and starts it once more if it isn't up after that; returns whether it is up.
@@ -262,7 +266,55 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
         return run(Self.systemctl, "start", Self.resolved).status == 0 && active(Self.resolved)
     }
 
-    func dnsPinned() -> Bool { [networkManagerDropIn, resolvedDropIn].contains { ours($0) } }
+    func dnsPinned() -> Bool {
+        [networkManagerDropIn, resolvedDropIn].contains { ours($0) } || FileManager.default.fileExists(atPath: clearedLinks.path)
+    }
+
+    // MARK: Links that take every domain
+
+    /// The links whose DNS the daemon cleared while it pins system DNS, to give back when it lets go.
+    var clearedLinks: URL { paths.directory.appendingPathComponent("cleared-links.json") }
+
+    private func resolvectlOutput(_ what: String) -> String { run(Self.resolvectl, what).output }
+
+    private func savedLinks() -> [LinkDNS] {
+        (try? Data(contentsOf: clearedLinks)).flatMap { try? JSONDecoder().decode([LinkDNS].self, from: $0) } ?? []
+    }
+
+    /// Clears the DNS of links that take every domain (a VPN's, a kill switch's dummy link), which systemd-resolved
+    /// would ask besides 127.0.0.1, and remembers what they had (also across a restart of the daemon). Links that are
+    /// gone are forgotten. Returns whether any link was cleared.
+    private func clearLinks() throws -> Bool {
+        let dns = resolvectlOutput("dns")
+        let found = ResolvectlLinks.everyDomain(dns: dns, domains: resolvectlOutput("domain"),
+                                                defaultRoute: resolvectlOutput("default-route"))
+        guard !found.isEmpty else { return false }
+        let present = ResolvectlLinks.parse(dns)
+        let kept = savedLinks().filter { s in present[s.index]?.name == s.name && !found.contains { $0.index == s.index } }
+        try FileManager.default.createDirectory(at: clearedLinks.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try GuardedFile.write(try JSONEncoder().encode(kept + found), to: clearedLinks, flags: nil)
+        for link in found {
+            let r = run(Self.resolvectl, "revert", String(link.index))
+            guard r.status == 0 else { throw ResolverFailure("resolvectl revert \(link.name): \(r.output)") }
+        }
+        return true
+    }
+
+    /// Gives the cleared links their DNS back where the same link is still there and nothing set its DNS again
+    /// since (NetworkManager does for its own connections once its drop-in is gone), then forgets them. A link that
+    /// went and came back (a VPN that reconnected) gets its DNS from whoever brings it up.
+    private func giveBackLinks() throws {
+        guard FileManager.default.fileExists(atPath: clearedLinks.path) else { return }
+        let present = ResolvectlLinks.parse(resolvectlOutput("dns"))
+        for link in savedLinks() {
+            guard let now = present[link.index], now.name == link.name, now.values.isEmpty else { continue }
+            let index = String(link.index)
+            _ = commands.run(Self.resolvectl, ["dns", index] + link.servers)
+            _ = commands.run(Self.resolvectl, ["domain", index] + link.domains)
+            if let route = link.defaultRoute { run(Self.resolvectl, "default-route", index, route ? "yes" : "no") }
+        }
+        try FileManager.default.removeItem(at: clearedLinks)
+    }
 
     private func ours(_ url: URL) -> Bool {
         (try? String(contentsOf: url, encoding: .utf8)).map(LinuxDNSFiles.isOurs) ?? false
@@ -306,7 +358,9 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
         if bringBackResolved() { return }
         if (try? removeOurs(networkManagerDropIn)) == true { reloadNetworkManager() }
         _ = try? removeOurs(resolvedDropIn)
-        let without = bringBackResolved() ? "started it without them" : "it doesn't start without them either"
+        let up = bringBackResolved()
+        if up { try? giveBackLinks() }
+        let without = up ? "started it without them" : "it doesn't start without them either"
         let anchor = paths.names.anchor
         var firewall = ""
         if anchorPresent(anchor) {
@@ -329,6 +383,7 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
         if resolved, active(Self.resolved) {
             guard bringBackResolved() else { throw ResolverFailure("systemd-resolved didn't come back up without the drop-ins") }
         }
+        if active(Self.resolved) { try giveBackLinks() }
         return nm || resolved
     }
 
@@ -389,7 +444,8 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
 
 /// Asks a DNS server on port 53 over UDP, as `dig` would, without needing `dig`.
 enum DNSServerProbe {
-    static let realName = "example.com"
+    /// A fresh name each time, so an answer the resolver cached doesn't count: only one from its upstream does.
+    static var realName: String { "probe-\(UInt32.random(in: 0 ... .max)).example.com" }
     /// In an undelegated domain: dnscrypt-proxy answers it itself (`block_undelegated`), without an upstream.
     static let localName = "corn-control-probe.test"
 

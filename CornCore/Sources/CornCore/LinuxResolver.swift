@@ -119,11 +119,64 @@ public enum LinuxDNSFiles {
         }
     }
 
-    /// Whether every `nameserver` in a resolv.conf is a loopback address (systemd-resolved's stub, or ours): then
-    /// programs that read it ask a local resolver. A file without one counts as not local.
-    public static func onlyLoopback(_ resolvConf: String) -> Bool {
+    /// The servers programs ask with this resolv.conf: its `nameserver` addresses, or 127.0.0.1 where it names none
+    /// (glibc's default; also an empty file in the middle of being rewritten in place, or a missing one).
+    public static func serversAsked(_ resolvConf: String) -> [String] {
         let servers = nameservers(resolvConf)
-        return !servers.isEmpty && servers.allSatisfy { $0.hasPrefix("127.") || $0 == "::1" }
+        return servers.isEmpty ? ["127.0.0.1"] : servers
+    }
+
+    /// Whether every server programs ask with this resolv.conf is a loopback address (systemd-resolved's stub, or
+    /// ours): then they ask a local resolver.
+    public static func onlyLoopback(_ resolvConf: String) -> Bool {
+        serversAsked(resolvConf).allSatisfy { $0.hasPrefix("127.") || $0 == "::1" }
+    }
+}
+
+/// A link's own DNS in systemd-resolved: what the daemon clears while it pins system DNS and gives back afterwards.
+public struct LinkDNS: Codable, Hashable, Sendable {
+    public var index: Int
+    public var name: String
+    /// As `resolvectl dns` prints them (`ADDRESS[:PORT][%IFNAME][#NAME]`), which `resolvectl dns LINK …` takes back.
+    public var servers: [String]
+    public var domains: [String]
+    /// `nil` where `resolvectl default-route` didn't say.
+    public var defaultRoute: Bool?
+
+    public init(index: Int, name: String, servers: [String], domains: [String], defaultRoute: Bool?) {
+        self.index = index
+        self.name = name
+        self.servers = servers
+        self.domains = domains
+        self.defaultRoute = defaultRoute
+    }
+}
+
+/// Reading the per-link lines of `resolvectl dns`, `resolvectl domain` and `resolvectl default-route`.
+public enum ResolvectlLinks {
+    /// Each `Link N (NAME): VALUES…` line by link index: its name and values (none for an empty line).
+    public static func parse(_ output: String) -> [Int: (name: String, values: [String])] {
+        var links: [Int: (name: String, values: [String])] = [:]
+        for line in output.split(whereSeparator: \.isNewline) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            guard t.hasPrefix("Link "), let open = t.firstIndex(of: "("), let close = t.range(of: "):") else { continue }
+            guard let index = Int(t[t.index(t.startIndex, offsetBy: 5)..<open].trimmingCharacters(in: .whitespaces)),
+                  open < close.lowerBound else { continue }
+            let name = String(t[t.index(after: open)..<close.lowerBound])
+            links[index] = (name, t[close.upperBound...].split(whereSeparator: \.isWhitespace).map(String.init))
+        }
+        return links
+    }
+
+    /// The links with servers of their own that take every domain (`~.`): systemd-resolved asks them alongside the
+    /// global 127.0.0.1, where the firewall refuses them, so a name without an answer waits for them to fail.
+    public static func everyDomain(dns: String, domains: String, defaultRoute: String) -> [LinkDNS] {
+        let servers = parse(dns), routes = parse(defaultRoute)
+        return parse(domains).compactMap { index, link -> LinkDNS? in
+            guard link.values.contains("~."), let s = servers[index], !s.values.isEmpty else { return nil }
+            let route = routes[index]?.values.first.flatMap { $0 == "yes" ? true : $0 == "no" ? false : nil }
+            return LinkDNS(index: index, name: link.name, servers: s.values, domains: link.values, defaultRoute: route)
+        }.sorted { $0.index < $1.index }
     }
 }
 

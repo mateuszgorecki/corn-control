@@ -240,8 +240,10 @@ public final class ResolverGuard {
             reloadPending = false
         }
         guard system.resolverAnswers() else {
+            let alive = loaded ? system.resolverAlive() : nil
             // Its unit was up the whole pass, yet nothing answers even a name it answers itself: hung, not offline.
-            if loaded, system.resolverAlive() == false {
+            if alive == false {
+                offlinePasses = 0
                 deadPasses += 1
                 guard deadPasses >= restartAfterDeadPasses else {
                     state = .failed("the resolver doesn't answer on 127.0.0.1:53")
@@ -254,10 +256,22 @@ public final class ResolverGuard {
                 return
             }
             deadPasses = 0
+            // It answers names of its own but gets nothing from its upstream: no way out (offline, or a VPN's kill
+            // switch). Nothing is restarted, and system DNS stays pinned; status says why names don't resolve.
+            if alive == true {
+                offlinePasses += 1
+                if offlinePasses >= noWayOutAfterPasses {
+                    state = .failed(Self.noWayOut)
+                    return
+                }
+            } else {
+                offlinePasses = 0
+            }
             if state != .running { state = .starting }
             return
         }
         deadPasses = 0
+        offlinePasses = 0
         if try system.pinDNS() { say("pointed the network services' DNS at 127.0.0.1") }
         if anchorChanged || !system.anchorLoaded(paths.names.anchor) {
             try system.loadAnchor(paths.names.anchor, rules: paths.anchorRules)
@@ -291,6 +305,13 @@ public final class ResolverGuard {
     private var deadPasses = 0
     /// After this many such passes the resolver is restarted.
     public var restartAfterDeadPasses = 3
+    /// Passes in a row in which the resolver answered its own names but not one its upstream must answer.
+    private var offlinePasses = 0
+    /// After this many such passes status says there is no way out.
+    public var noWayOutAfterPasses = 2
+    /// The status while the resolver reaches no upstream.
+    public static let noWayOut = "the resolver gets no answer from its upstream: no way out to the internet (offline, "
+        + "or a VPN's kill switch); names don't resolve until it is back, and blocked ones stay blocked"
 
     /// Saves what the guard holds only in memory (a pf enable reference whose save failed), so the daemon that
     /// starts next reads it from disk and can release it; throws while the disk doesn't take it. The daemon
