@@ -374,8 +374,48 @@ While a filter is on, the daemon keeps four things in place, in this order, and 
 4. the guard, every 30 s: a flushed table, a deleted drop-in, a stopped resolver or a stopped systemd-resolved are
    put back. A resolver whose unit runs but that answers nothing, not even a name it answers itself (in `.test`),
    is restarted after three passes in a row, and status says `failed` until it answers again. Being offline (no
-   upstream) causes no restart. Meanwhile system DNS stays pinned: once protection runs, it fails closed, as on
-   macOS.
+   upstream) causes no restart; after two passes status says `failed: the resolver gets no answer from its upstream:
+   no way out …`. Meanwhile system DNS stays pinned, and the pin and the firewall are still checked and put back at
+   every pass: once protection runs, it fails closed, as on macOS. Protection that was never in place yet waits until
+   the upstream answers.
+
+To see whether the resolver reaches its upstream, the daemon asks it for a name no cache can hold
+(`probe-NUMBER.example.com`, an A record, through the encrypted upstream like any other name). While all is well that
+is at most one name every 5 minutes. One is asked at once on the first pass, when the resolver was started or
+restarted, when the network links changed (a VPN, a kill switch, another network), and at every pass (30 s) after one
+without an answer. The other passes ask only `corn-control-probe.test`, which the resolver answers itself. An upstream
+that stops answering while no link changes is therefore noticed within about 5 minutes.
+
+### With a VPN
+
+The filters hold whether a VPN is off, comes up, reconnects, goes down or was up before a filter was switched on:
+
+- a VPN that gives its link DNS servers for every domain (`~.` in `resolvectl domain`), through NetworkManager or
+  by itself, would be asked besides 127.0.0.1. While DNS is pinned the daemon clears such a link's DNS
+  (`resolvectl revert`) at every guard pass and keeps what it had in `/var/lib/corn-control/resolver`. The
+  NetworkManager drop-in already keeps the VPN's connection from handing its servers over again. Until the link is
+  cleared the firewall refuses the VPN's DNS servers on ports 53 and 853 of every interface but loopback, so a
+  blocked name doesn't resolve through them. It doesn't refuse a VPN client's own forwarder on a loopback address or
+  a server on another port: through those a blocked name can resolve for up to 30 s after each reconnect, until the
+  next guard pass. A link that can't be cleared is named in the status and tried again at every pass;
+- a kill switch (a link with a default route that leads nowhere, often with DNS `::1`) leaves the resolver without
+  a way out: names don't resolve, blocked ones stay blocked, status says so, and everything resolves again by
+  itself once it is gone;
+- `/etc/resolv.conf` may be a plain file naming 127.0.0.53 and may be rewritten while the daemon runs. A moment in
+  which it names no server counts as 127.0.0.1, as glibc reads it, so the pin stays;
+- uninstalling with the VPN up gives its link its DNS servers, domains and default route back without a reconnect:
+  NetworkManager hands them over again for its own connections once its drop-in is gone, and the daemon puts back
+  what it cleared where the same link is still there and nothing set it since. A step that fails is tried again by
+  the next pass or the next start of the daemon; after three tries in a row the daemon gives up, so the uninstall
+  ends, and says so in its log. A VPN that reconnected while DNS was pinned gets its DNS from whoever brings it up;
+  if a VPN client of your own doesn't, reconnect it. After an uninstall, also reconnect a VPN whose client keeps its
+  link when it disconnects or sets more than servers, domains and the default route on it (DNS over TLS, for
+  example): the daemon puts back only those three. The filter with resolver settings (Protection) is always locked,
+  so switching filters off never takes DNS down; only the uninstall does.
+
+Don't set a VPN app's custom DNS to 127.0.0.1 on Linux. It isn't needed: the daemon pins system DNS itself. Some
+apps add an IPv6 server with `~.` anyway, switch their own filtering off with it, and leave names unresolved once
+the resolver is gone.
 
 `cornctl uninstall` (after the cooldown) takes all of it down, removes the daemon's resolver files, the lists, the
 resolver's cache and the drop-ins, and puts system DNS back as it was; anything it can't remove (a table nft can't
@@ -529,10 +569,12 @@ session.
   an Arch-based live ISO (CachyOS) in QEMU/KVM inside a Docker container, installs the daemon and both units in the
   guest and checks that the first start changes nothing (with `dnscrypt-proxy` installed: systemd-resolved,
   NetworkManager, nftables and `/etc/resolv.conf` stay as they were until a filter is switched on), then blocking,
-  refusals, repairs, ufw, NetworkManager, a WireGuard VPN with its own DNS server,
-  uninstalling, a forced reboot and a `kill -9` in the middle of a setup, and the browser policies, read back from a
-  real Firefox and Zen started headless (`Linux/vm-policies.py`, through Marionette) (`Linux/vm-guest.sh` lists every
-  check).
+  refusals, repairs, ufw, NetworkManager, a WireGuard VPN with its own DNS server, a NetworkManager WireGuard VPN
+  with an IPv4 and an IPv6 server for every domain (up before the filters, down, up and reconnected while DNS is
+  pinned, a kill switch, `/etc/resolv.conf` as a plain file rewritten, uninstalling with it up), repairs while there
+  is no way out, uninstalling, a forced reboot and a `kill -9` in the middle of a setup, and the browser policies,
+  read back from a real Firefox and Zen started headless (`Linux/vm-policies.py`, through Marionette)
+  (`Linux/vm-guest.sh` lists every check).
   Nothing changes on the machine that runs it. `CORN_QEMU_IMAGE` names the container image with QEMU and OVMF.
 - `Linux/vm-test.sh --agent ISO [OUT]` is the agent's live test in the same ISO (`Linux/vm-agent.sh`): Hyprland with
   software rendering, real Zen and Chromium, a local web server and a terminal window of another program. It checks
