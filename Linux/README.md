@@ -374,8 +374,33 @@ While a filter is on, the daemon keeps four things in place, in this order, and 
 4. the guard, every 30 s: a flushed table, a deleted drop-in, a stopped resolver or a stopped systemd-resolved are
    put back. A resolver whose unit runs but that answers nothing, not even a name it answers itself (in `.test`),
    is restarted after three passes in a row, and status says `failed` until it answers again. Being offline (no
-   upstream) causes no restart. Meanwhile system DNS stays pinned: once protection runs, it fails closed, as on
-   macOS.
+   upstream) causes no restart; after two passes status says `failed: the resolver gets no answer from its upstream:
+   no way out …`. Meanwhile system DNS stays pinned: once protection runs, it fails closed, as on macOS.
+
+### With a VPN
+
+The filters hold whether a VPN is off, comes up, reconnects, goes down or was up before a filter was switched on:
+
+- a VPN that gives its link DNS servers for every domain (`~.` in `resolvectl domain`), through NetworkManager or
+  by itself, would be asked besides 127.0.0.1. While DNS is pinned the daemon clears such a link's DNS
+  (`resolvectl revert`) at every guard pass and keeps what it had in `/var/lib/corn-control/resolver`. The
+  NetworkManager drop-in already keeps the VPN's connection from handing its servers over again. The firewall
+  refuses the VPN's DNS servers either way, so a blocked name doesn't resolve through them;
+- a kill switch (a link with a default route that leads nowhere, often with DNS `::1`) leaves the resolver without
+  a way out: names don't resolve, blocked ones stay blocked, status says so, and everything resolves again by
+  itself once it is gone;
+- `/etc/resolv.conf` may be a plain file naming 127.0.0.53 and may be rewritten while the daemon runs. A moment in
+  which it names no server counts as 127.0.0.1, as glibc reads it, so the pin stays;
+- uninstalling with the VPN up gives its link its DNS servers, domains and default route back without a reconnect:
+  NetworkManager hands them over again for its own connections once its drop-in is gone, and the daemon puts back
+  what it cleared where the same link is still there and nothing set it since. A VPN that reconnected while DNS was
+  pinned gets its DNS from whoever brings it up; if a VPN client of your own doesn't, reconnect it. The filter with
+  resolver settings (Protection) is always locked, so switching filters off never takes DNS down; only the uninstall
+  does.
+
+Don't set a VPN app's custom DNS to 127.0.0.1 on Linux. It isn't needed: the daemon pins system DNS itself. Some
+apps add an IPv6 server with `~.` anyway, switch their own filtering off with it, and leave names unresolved once
+the resolver is gone.
 
 `cornctl uninstall` (after the cooldown) takes all of it down, removes the daemon's resolver files, the lists, the
 resolver's cache and the drop-ins, and puts system DNS back as it was; anything it can't remove (a table nft can't
@@ -529,8 +554,9 @@ session.
   an Arch-based live ISO (CachyOS) in QEMU/KVM inside a Docker container, installs the daemon and both units in the
   guest and checks that the first start changes nothing (with `dnscrypt-proxy` installed: systemd-resolved,
   NetworkManager, nftables and `/etc/resolv.conf` stay as they were until a filter is switched on), then blocking,
-  refusals, repairs, ufw, NetworkManager, a WireGuard VPN with its own DNS server,
-  uninstalling, a forced reboot and a `kill -9` in the middle of a setup, and the browser policies, read back from a
+  refusals, repairs, ufw, NetworkManager, a WireGuard VPN with its own DNS server, a NetworkManager WireGuard VPN
+  with an IPv4 and an IPv6 server for every domain (up before the filters, down, up and reconnected while DNS is
+  pinned, a kill switch, `/etc/resolv.conf` as a plain file rewritten, uninstalling with it up), uninstalling, a forced reboot and a `kill -9` in the middle of a setup, and the browser policies, read back from a
   real Firefox and Zen started headless (`Linux/vm-policies.py`, through Marionette) (`Linux/vm-guest.sh` lists every
   check).
   Nothing changes on the machine that runs it. `CORN_QEMU_IMAGE` names the container image with QEMU and OVMF.
