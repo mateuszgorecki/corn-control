@@ -243,17 +243,19 @@ EOF
   check "ufw stays on" bash -c 'ufw status | grep -q "Status: active"'
 
   step "a kill switch: a dummy link with DNS ::1 for every domain and the default route, for a while"
-  nmcli connection add type dummy ifname kswitch0 con-name kswitch ipv4.method manual ipv4.addresses 100.85.0.1/24 \
-    ipv4.gateway 100.85.0.2 ipv4.route-metric 10 ipv6.method manual ipv6.addresses fd85::1/64 ipv6.gateway fd85::2 \
-    ipv6.route-metric 10 ipv6.dns ::1 ipv6.dns-search '~.' >/dev/null
-  nmcli connection up kswitch >/dev/null 2>&1
+  # Default routes into a dummy link, which drops everything sent to it.
+  ip link add kswitch0 type dummy && nmcli device set kswitch0 managed no >/dev/null 2>&1
+  ip link set kswitch0 up && ip addr add 100.85.0.1/24 dev kswitch0 && ip -6 addr add fd85::1/64 dev kswitch0 nodad
+  ip route add default dev kswitch0 metric 1 && ip -6 route add default dev kswitch0 metric 1
   resolvectl dns kswitch0 ::1; resolvectl domain kswitch0 '~.'; resolvectl default-route kswitch0 yes
   resolvectl flush-caches
+  check "the kill switch is in place: the way out leads into it" bash -c 'ip route get 9.9.9.9 | grep -q kswitch0'
+  resolvectl dns kswitch0 2>&1 | sed 's/^/note: kill switch: /'
   check "with the kill switch, the block's domain never resolves" stays_blocked 40
   check "with no way out, status says why" within 70 bash -c "runuser -u $owner -- cornctl status | grep -q '^resolver: failed: .*no way out'"
   status | sed -n '/^resolver/s/^/note: /p'
   check "with the kill switch, the pin stays" pin_stays 4
-  nmcli connection delete kswitch >/dev/null 2>&1
+  ip link del kswitch0
   vpn_check "the kill switch gone: filtering again by itself" 90
   check "and status says running again" within 70 status_running
 
