@@ -30,6 +30,12 @@ final class FakeHost: Commands, @unchecked Sendable {
     var failing: Set<String> = []
     /// The servers asked, in order.
     var asked: [String] = []
+    /// How many questions needed the upstream (a fresh name each).
+    var freshNames = 0
+    /// Seconds since boot, for how often the upstream is asked.
+    var uptime: TimeInterval = 1000
+    /// Links that go away just as the daemon clears them.
+    var goneOnRevert: Set<Int> = []
     var log: [String] = []
     let binary: String
     /// systemd-resolved's drop-in, read when it restarts; `resolvectl dns` shows what it read.
@@ -47,6 +53,7 @@ final class FakeHost: Commands, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         asked.append(server)
+        if question == .resolves { freshNames += 1 }
         let resolver = active.contains(ResolverNames.linux.label) && resolverWorks
         switch server {
         case "127.0.0.1": return question == .anyReply ? resolver : resolver && online
@@ -66,6 +73,7 @@ final class FakeHost: Commands, @unchecked Sendable {
             if starts { active.remove(args[1]) }
             return (1, "\(tool) failed on purpose")
         }
+        if tool == "resolvectl", !active.contains(LinuxResolverSystem.resolved) { return (1, "Unit dbus-org.freedesktop.resolve1.service not found.") }
         if path == binary { return args == ["-version"] ? (0, "2.1.5\n") : (0, "") }
         switch (tool, args.first) {
         case ("systemctl", "is-active"):
@@ -98,7 +106,10 @@ final class FakeHost: Commands, @unchecked Sendable {
             links[Int(args[1])!]?.route = args[2] == "yes"
             return (0, "")
         case ("resolvectl", "revert"):
-            links[Int(args[1])!].map { links[Int(args[1])!] = ($0.name, [], [], false) }
+            let index = Int(args[1])!
+            if goneOnRevert.contains(index) { links[index] = nil }
+            guard let link = links[index] else { return (1, "Failed to revert interface configuration: Link \(index) not known") }
+            links[index] = (link.name, [], [], false)
             return (0, "")
         case ("resolvectl", "dns"):
             return (0, "Global: \(resolvedGlobal)\n" + linkLines { $0.servers.joined(separator: " ") })
@@ -169,7 +180,8 @@ struct LinuxWorld {
         paths = p
         let host = FakeHost(binary: p.binary.path)
         self.host = host
-        system = LinuxResolverSystem(paths: p, root: dir.appendingPathComponent("root"), commands: host) { host.ask($0, $1) }
+        system = LinuxResolverSystem(paths: p, root: dir.appendingPathComponent("root"), commands: host,
+                                     uptime: { host.uptime }, networkLinks: { host.linkLines { _ in "" } }) { host.ask($0, $1) }
         host.resolvedDropIn = system.resolvedDropIn
         host.cache = p.resolverCache.deletingLastPathComponent()
     }
@@ -743,6 +755,7 @@ struct LinuxWorld {
         let g = w.newGuard()
         g.reconcile(settings: w.settings, at: t0)
         w.host.online = false
+        w.host.links[2] = nil
         w.host.log = []
         g.reconcile(settings: w.settings, at: t0 + 30)
         #expect(g.state == .running, "one pass without an upstream may be a blip")
@@ -811,7 +824,7 @@ struct LinuxWorld {
         #expect(g.isDown && w.host.links[5]! == FakeHost.vpnLink)
     }
 
-    @Test func clearedLinksDontKeepTakingDownDueWhileResolvedIsDown() throws {
+    @Test func clearedLinksDontKeepTakingDownDueForeverWhileResolvedIsDown() throws {
         let w = try LinuxWorld()
         defer { w.remove() }
         w.host.links[5] = FakeHost.vpnLink
@@ -822,8 +835,223 @@ struct LinuxWorld {
         try FileManager.default.removeItem(at: w.system.networkManagerDropIn)
         w.host.active.remove(LinuxResolverSystem.resolved)
         w.host.failing = ["systemctl start systemd-resolved", "systemctl restart systemd-resolved"]
-        g.reconcile(settings: nil, at: t0 + 30)
+        for i in 1..<LinuxResolverSystem.giveUpGivingBackAfter {
+            g.reconcile(settings: nil, at: t0 + Double(30 * i))
+            #expect(!g.isDown && w.read(w.system.clearedLinks) != nil, "systemd-resolved may come back, pass \(i)")
+        }
+        g.reconcile(settings: nil, at: t0 + 90)
         #expect(g.isDown && w.read(w.system.clearedLinks) == nil)
+    }
+
+    @Test func aLinkThatCantBeClearedStopsNeitherTheOthersNorTheFirewall() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        let other = (name: "wgother", servers: ["10.98.0.1"], domains: ["~."], route: true)
+        w.host.links[5] = FakeHost.vpnLink
+        w.host.links[6] = other
+        w.host.failing = ["resolvectl revert 5"]
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        #expect(w.host.links[6]!.servers.isEmpty, "the link after the failing one is cleared")
+        #expect(w.host.table != nil, "the firewall refuses the servers of the one that isn't")
+        guard case let .failed(why) = g.state else { Issue.record("\(g.state)"); return }
+        #expect(why.contains("can't clear the DNS servers of wgvpn,") && why.contains("resolvectl revert wgvpn: resolvectl failed on purpose"))
+        w.host.failing = []
+        g.reconcile(settings: w.settings, at: t0 + 30)
+        #expect(g.state == .running && w.host.links[5]!.servers.isEmpty)
+        g.reconcile(settings: nil, at: t0 + 60)
+        #expect(g.isDown && w.host.links[5]! == FakeHost.vpnLink && w.host.links[6]! == other)
+    }
+
+    @Test func aLinkThatGoesWhileItIsClearedIsNoFailure() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.links[5] = FakeHost.vpnLink
+        w.host.goneOnRevert = [5]
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        #expect(g.state == .running && w.host.table != nil)
+    }
+
+    @Test func aLinkThatCantBeRememberedKeepsItsDNSAndTheFirewallLoads() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.links[5] = FakeHost.vpnLink
+        // A folder where the file goes: it can't be written.
+        try FileManager.default.createDirectory(at: w.system.clearedLinks.appendingPathComponent("x"), withIntermediateDirectories: true)
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        #expect(w.host.links[5]! == FakeHost.vpnLink && w.host.table != nil)
+        guard case let .failed(why) = g.state else { Issue.record("\(g.state)"); return }
+        #expect(why.contains("can't clear the DNS servers of wgvpn") && why.contains("cleared-links.json"))
+    }
+
+    @Test func aFailedStepOfGivingBackIsTriedAgainByTheNextPassOrTheNextDaemon() throws {
+        for step in ["resolvectl dns 5", "resolvectl domain 5", "resolvectl default-route 5", "resolvectl dns", "resolvectl domain"] {
+            for restarted in [false, true] {
+                let w = try LinuxWorld()
+                defer { w.remove() }
+                w.host.links[5] = FakeHost.vpnLink
+                let g = w.newGuard()
+                g.reconcile(settings: w.settings, at: t0)
+                #expect(w.host.links[5]!.servers.isEmpty)
+                w.host.failing = [step]
+                g.reconcile(settings: nil, at: t0 + 30)
+                #expect(!g.isDown && w.read(w.system.clearedLinks) != nil, "\(step): taking down stays due")
+                w.host.failing = []
+                let next = restarted ? w.newGuard() : g
+                next.reconcile(settings: nil, at: t0 + 60)
+                #expect(w.host.links[5]! == FakeHost.vpnLink, "\(step)")
+                #expect(next.isDown && w.read(w.system.clearedLinks) == nil, "\(step)")
+            }
+        }
+    }
+
+    @Test func aLinkThatNeverTakesItsDNSBackDoesntHoldTheUninstall() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.links[5] = FakeHost.vpnLink
+        w.host.links[6] = (name: "wgother", servers: ["10.98.0.1"], domains: ["~."], route: true)
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        w.host.failing = ["resolvectl domain 5"]
+        var passes = 0
+        while !g.isDown, passes < 10 {
+            passes += 1
+            g.reconcile(settings: nil, at: t0 + Double(30 * passes))
+            #expect(w.host.links[6]!.domains == ["~."], "the other link has its DNS back at the first pass")
+        }
+        #expect(passes == LinuxResolverSystem.giveUpGivingBackAfter)
+    }
+
+    @Test func aLinkThatGoesOrIsSetByOthersWhileGivingBackFailsIsForgotten() throws {
+        for gone in [true, false] {
+            let w = try LinuxWorld()
+            defer { w.remove() }
+            w.host.links[5] = FakeHost.vpnLink
+            let g = w.newGuard()
+            g.reconcile(settings: w.settings, at: t0)
+            w.host.failing = ["resolvectl domain 5"]
+            g.reconcile(settings: nil, at: t0 + 30)
+            #expect(!g.isDown)
+            w.host.links[5] = gone ? nil : (name: "wgvpn", servers: ["10.99.0.1", "fd99::1"], domains: ["corp.example"], route: false)
+            g.reconcile(settings: nil, at: t0 + 60)
+            #expect(g.isDown, "gone: \(gone)")
+            #expect(w.host.links[5]?.domains == (gone ? nil : ["corp.example"]))
+        }
+    }
+
+    @Test func anotherLinkWithTheSameIndexGetsNoDNSOfTheClearedOne() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.links[5] = FakeHost.vpnLink
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        w.host.links[5] = (name: "usb0", servers: [], domains: [], route: false)
+        g.reconcile(settings: nil, at: t0 + 30)
+        #expect(g.isDown)
+        #expect(w.host.links[5]! == (name: "usb0", servers: [], domains: [], route: false))
+    }
+
+    @Test func linksClearedInDifferentPassesAllGetTheirDNSBack() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        let other = (name: "wgother", servers: ["10.98.0.1"], domains: ["~.", "corp.example"], route: false)
+        w.host.links[5] = FakeHost.vpnLink
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        w.host.links[6] = other
+        g.reconcile(settings: w.settings, at: t0 + 30)
+        #expect(w.host.links[5]!.servers.isEmpty && w.host.links[6]!.servers.isEmpty)
+        g.reconcile(settings: nil, at: t0 + 60)
+        #expect(g.isDown && w.host.links[5]! == FakeHost.vpnLink && w.host.links[6]! == other)
+    }
+
+    @Test func withNoWayOutThePinTheLinksAndTheFirewallAreStillRepaired() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        w.host.online = false
+        for i in 1...4 {
+            w.host.table = nil
+            w.host.links[5] = FakeHost.vpnLink
+            try FileManager.default.removeItem(at: w.system.resolvedDropIn)
+            try FileManager.default.removeItem(at: w.system.networkManagerDropIn)
+            g.reconcile(settings: w.settings, at: t0 + Double(30 * i))
+            #expect(w.host.table != nil && w.host.links[5]!.servers.isEmpty, "pass \(i)")
+            #expect(w.read(w.system.resolvedDropIn) != nil && w.read(w.system.networkManagerDropIn) != nil, "pass \(i)")
+            #expect(w.host.resolvedGlobal == "127.0.0.1", "pass \(i)")
+            #expect(g.state == (i == 1 ? .running : .failed(ResolverGuard.noWayOut)), "pass \(i)")
+        }
+        // A repair that fails is said, not hidden behind the missing way out.
+        w.host.table = nil
+        w.host.failing = ["nft -f"]
+        g.reconcile(settings: w.settings, at: t0 + 150)
+        guard case let .failed(why) = g.state else { Issue.record("\(g.state)"); return }
+        #expect(why.contains("nft could not load the table"))
+    }
+
+    @Test func afterARebootWithNoWayOutTheFirewallComesBack() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.newGuard().reconcile(settings: w.settings, at: t0)
+        w.host.table = nil
+        w.host.active.remove(ResolverNames.linux.label)
+        w.host.online = false
+        // The restarted daemon's system has asked nothing yet.
+        w.host.uptime += 600
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0 + 60)
+        #expect(w.host.table != nil && g.state == .starting)
+        g.reconcile(settings: w.settings, at: t0 + 90)
+        #expect(g.state == .failed(ResolverGuard.noWayOut))
+    }
+
+    @Test func protectionThatWasNeverInPlaceWaitsForTheUpstream() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.online = false
+        let g = w.newGuard()
+        for i in 0..<3 { g.reconcile(settings: w.settings, at: t0 + Double(30 * i)) }
+        #expect(!w.system.dnsPinned() && w.host.table == nil)
+        #expect(g.state == .failed(ResolverGuard.notSetUpYet))
+        w.host.online = true
+        g.reconcile(settings: w.settings, at: t0 + 90)
+        #expect(g.state == .running && w.system.dnsPinned() && w.host.table != nil)
+    }
+
+    @Test func theUpstreamIsAskedAFreshNameEveryFiveMinutesWhileAllIsWell() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        let g = w.newGuard()
+        func pass() -> Int {
+            let before = w.host.freshNames
+            g.reconcile(settings: w.settings, at: t0 + w.host.uptime)
+            w.host.uptime += 30
+            return w.host.freshNames - before
+        }
+        #expect((0...20).map { _ in pass() } == [1] + Array(repeating: 0, count: 9) + [1] + Array(repeating: 0, count: 9) + [1])
+        #expect(g.state == .running)
+        // At once where it is needed: a link came, then no answer (every pass until there is one again).
+        w.host.links[5] = FakeHost.vpnLink
+        #expect(pass() == 1 && pass() == 0)
+        w.host.links[5] = nil
+        w.host.online = false
+        #expect((0..<3).map { _ in pass() } == [1, 1, 1])
+        #expect(g.state == .failed(ResolverGuard.noWayOut))
+        w.host.online = true
+        #expect((0..<3).map { _ in pass() } == [1, 0, 0])
+        #expect(g.state == .running)
+        // A new start of the resolver, too: whether it reaches its upstream isn't known.
+        w.host.active.remove(ResolverNames.linux.label)
+        #expect(pass() == 1 && pass() == 0)
+    }
+
+    @Test func aFreshNameIsNewEachTimeAndTheLinksReadTheSameWhileNothingChanges() {
+        #expect(Set((0..<20).map { _ in DNSServerProbe.realName }).count > 1)
+        #expect(NetworkLinks.now().contains("lo ") && NetworkLinks.now() == NetworkLinks.now())
+        #expect(NetworkLinks.uptime() > 0)
     }
 
     @Test func aLinkThatGotItsDNSAgainOrWentIsLeftAlone() throws {

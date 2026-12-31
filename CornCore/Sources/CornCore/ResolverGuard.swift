@@ -239,10 +239,11 @@ public final class ResolverGuard {
             }
             reloadPending = false
         }
-        guard system.resolverAnswers() else {
-            let alive = loaded ? system.resolverAlive() : nil
+        var offline = false
+        if !system.resolverAnswers() {
+            let alive = system.resolverAlive()
             // Its unit was up the whole pass, yet nothing answers even a name it answers itself: hung, not offline.
-            if alive == false {
+            if loaded, alive == false {
                 offlinePasses = 0
                 deadPasses += 1
                 guard deadPasses >= restartAfterDeadPasses else {
@@ -256,22 +257,24 @@ public final class ResolverGuard {
                 return
             }
             deadPasses = 0
-            // It answers names of its own but gets nothing from its upstream: no way out (offline, or a VPN's kill
-            // switch). Nothing is restarted, and system DNS stays pinned; status says why names don't resolve.
-            if alive == true {
-                offlinePasses += 1
-                if offlinePasses >= noWayOutAfterPasses {
-                    state = .failed(Self.noWayOut)
-                    return
-                }
-            } else {
+            guard alive == true else {
                 offlinePasses = 0
+                if state != .running { state = .starting }
+                return
             }
-            if state != .running { state = .starting }
-            return
+            // It answers names of its own but gets nothing from its upstream: no way out (offline, or a VPN's kill
+            // switch). Nothing is restarted, and what is in place is still checked and repaired below; status says
+            // why names don't resolve. Protection that was never in place waits for the upstream: a machine whose
+            // DNS works isn't pointed at a resolver that has never resolved anything.
+            offlinePasses += 1
+            guard wasInPlace || system.dnsPinned() else {
+                state = offlinePasses >= noWayOutAfterPasses ? .failed(Self.notSetUpYet) : .starting
+                return
+            }
+            offline = true
         }
         deadPasses = 0
-        offlinePasses = 0
+        if !offline { offlinePasses = 0 }
         if try system.pinDNS() { say("pointed the network services' DNS at 127.0.0.1") }
         if anchorChanged || !system.anchorLoaded(paths.names.anchor) {
             try system.loadAnchor(paths.names.anchor, rules: paths.anchorRules)
@@ -294,11 +297,17 @@ public final class ResolverGuard {
             state = .failed("can't keep pf's enable reference on disk: \(error)")
             return
         }
-        if let gap = system.protectionGap() {
+        wasInPlace = true
+        let gap = system.protectionGap()
+        if offline, offlinePasses >= noWayOutAfterPasses {
+            state = .failed(Self.noWayOut + (gap.map { "; \($0)" } ?? ""))
+        } else if let gap {
             state = .failed(gap)
-            return
+        } else if !offline {
+            state = .running
+        } else if state != .running {
+            state = .starting
         }
-        state = .running
     }
 
     /// Passes in a row in which the resolver's unit was up but nothing answered on 127.0.0.1:53 (`resolverAlive`).
@@ -312,6 +321,12 @@ public final class ResolverGuard {
     /// The status while the resolver reaches no upstream.
     public static let noWayOut = "the resolver gets no answer from its upstream: no way out to the internet (offline, "
         + "or a VPN's kill switch); names don't resolve until it is back, and blocked ones stay blocked"
+    /// The status while the resolver reaches no upstream and protection was never in place.
+    public static let notSetUpYet = "the resolver gets no answer from its upstream: no way out to the internet (offline, "
+        + "or a VPN's kill switch); system DNS and the firewall are left as they are until it answers"
+    /// A pass has put system DNS and the firewall in place since they were last taken down, so passes without an
+    /// upstream repair them.
+    private var wasInPlace = false
 
     /// Saves what the guard holds only in memory (a pf enable reference whose save failed), so the daemon that
     /// starts next reads it from disk and can release it; throws while the disk doesn't take it. The daemon
@@ -335,6 +350,7 @@ public final class ResolverGuard {
     /// Takes down pf, the DNS settings and the service (no enforced filter has resolver settings).
     private func removeAll() {
         guard let system else { return }
+        wasInPlace = false
         let label = paths.names.label, anchor = paths.names.anchor
         // The enable references go first, so an anchor that can't be removed doesn't keep pf on.
         releaseHeld(system)

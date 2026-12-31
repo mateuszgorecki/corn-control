@@ -55,8 +55,20 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
     let paths: ResolverPaths
     /// Asks the DNS server at an address on port 53 (`DNSServerProbe`); tests use a fake.
     let ask: (_ server: String, _ question: DNSQuestion) -> Bool
-    /// Why the last `pinDNS` left system DNS alone although the firewall may load (`protectionGap`).
+    /// Time since boot, sleep included; tests use a fake.
+    let uptime: () -> TimeInterval
+    /// The network links as they are now (`NetworkLinks.now`); tests use a fake.
+    let networkLinks: () -> String
+    /// Why the last `pinDNS` left something undone although the firewall may load (`protectionGap`).
     private var gap: String?
+    /// The last time the upstream answered a fresh name, and the links then; `nil` when the next pass must ask.
+    private var upstreamAnswered: (at: TimeInterval, links: String)?
+    /// While all is well the upstream is asked a fresh name only this often.
+    static let upstreamInterval: TimeInterval = 5 * 60
+    /// Takings down in a row that couldn't give every cleared link its DNS back.
+    private var giveBackFailures = 0
+    /// After this many the links left are forgotten, so an uninstall can't hang on them.
+    static let giveUpGivingBackAfter = 3
 
     static let systemctl = "/usr/bin/systemctl"
     static let nft = "/usr/bin/nft"
@@ -66,10 +78,13 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
     static let networkManager = "NetworkManager.service"
 
     init(paths: ResolverPaths, root: URL = URL(fileURLWithPath: "/"), commands: any Commands = ProcessCommands(),
+         uptime: @escaping () -> TimeInterval = NetworkLinks.uptime, networkLinks: @escaping () -> String = NetworkLinks.now,
          ask: @escaping (String, DNSQuestion) -> Bool = { DNSServerProbe.answers(server: $0, question: $1) }) {
         self.paths = paths
         self.root = root
         self.commands = commands
+        self.uptime = uptime
+        self.networkLinks = networkLinks
         self.ask = ask
     }
 
@@ -124,12 +139,14 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
         if !holders.isEmpty {
             throw ResolverFailure("127.0.0.1:53 is taken by \(holders.joined(separator: ", ")); nothing was changed")
         }
+        upstreamAnswered = nil
         run(Self.systemctl, "reset-failed", label)
         let r = run(Self.systemctl, "start", label)
         guard r.status == 0 else { throw ResolverFailure("systemctl start \(label): \(r.output)") }
     }
 
     func restartService(_ label: String) throws {
+        upstreamAnswered = nil
         let r = run(Self.systemctl, "restart", label)
         guard r.status == 0 else { throw ResolverFailure("systemctl restart \(label): \(r.output)") }
     }
@@ -159,7 +176,21 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
         }
     }
 
-    func resolverAnswers() -> Bool { ask("127.0.0.1", .resolves) }
+    /// Whether the resolver answers and reaches its upstream. Every question about the upstream is a fresh name that
+    /// leaves the machine, so it is asked only on the first pass, after a failure or a (re)start of the resolver, when
+    /// the network links changed, and otherwise every `upstreamInterval`; in between a name the resolver answers
+    /// itself shows it is up.
+    func resolverAnswers() -> Bool {
+        let links = networkLinks(), now = uptime()
+        if let last = upstreamAnswered, last.links == links, now - last.at < Self.upstreamInterval {
+            if ask("127.0.0.1", .anyReply) { return true }
+            upstreamAnswered = nil
+            return false
+        }
+        let answered = ask("127.0.0.1", .resolves)
+        upstreamAnswered = answered ? (now, links) : nil
+        return answered
+    }
 
     func resolverAlive() -> Bool? { ask("127.0.0.1", .anyReply) }
 
@@ -225,7 +256,7 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
             changed = true
             try restartResolvedPinned()
         }
-        if try clearLinks() { changed = true }
+        if clearLinks() { changed = true }
         if changed { run(Self.resolvectl, "flush-caches") }
         guard let server = servers.first, ask(server, .anyReply) else {
             throw ResolverFailure("system DNS doesn't answer (\(servers.first ?? "no server") in /etc/resolv.conf)")
@@ -254,9 +285,22 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
             // nothing where the user set that up himself.
             guard bringBackResolved() else { throw ResolverFailure("systemd-resolved didn't come back up after a restart") }
         }
-        let up = active(Self.resolved)
-        try giveBackLinks(resolvedUp: up)
-        if up { run(Self.resolvectl, "flush-caches") }
+        // What can't be given back leaves the file there, so taking down stays due (`dnsPinned`) and the next pass tries
+        // again, but not forever: an uninstall must end.
+        let left = try giveBackLinks()
+        if left.isEmpty {
+            giveBackFailures = 0
+        } else {
+            giveBackFailures += 1
+            let last = giveBackFailures >= Self.giveUpGivingBackAfter
+            say("can't give links their DNS back (\(left.joined(separator: "; "))); "
+                + (last ? "gave up: reconnect the VPN to get its DNS back" : "trying again"))
+            if last {
+                try FileManager.default.removeItem(at: clearedLinks)
+                giveBackFailures = 0
+            }
+        }
+        if active(Self.resolved) { run(Self.resolvectl, "flush-caches") }
     }
 
     /// Restarts systemd-resolved, and starts it once more if it isn't up after that; returns whether it is up.
@@ -282,38 +326,108 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
 
     /// Clears the DNS of links that take every domain (a VPN's, a kill switch's dummy link), which systemd-resolved
     /// would ask besides 127.0.0.1, and remembers what they had (also across a restart of the daemon). Links that are
-    /// gone are forgotten. Returns whether any link was cleared.
-    private func clearLinks() throws -> Bool {
+    /// gone are forgotten. Every link is tried; one that can't be cleared stops neither the others nor the firewall,
+    /// is reported (`protectionGap`) and tried again at the next pass. Returns whether any link was cleared.
+    private func clearLinks() -> Bool {
+        giveBackFailures = 0
         let dns = resolvectlOutput("dns")
         let found = ResolvectlLinks.everyDomain(dns: dns, domains: resolvectlOutput("domain"),
                                                 defaultRoute: resolvectlOutput("default-route"))
         guard !found.isEmpty else { return false }
         let present = ResolvectlLinks.parse(dns)
         let kept = savedLinks().filter { s in present[s.index]?.name == s.name && !found.contains { $0.index == s.index } }
-        try FileManager.default.createDirectory(at: clearedLinks.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try GuardedFile.write(try JSONEncoder().encode(kept + found), to: clearedLinks, flags: nil)
+        do {
+            try saveLinks(kept + found)
+        } catch {
+            // Not remembered, not cleared: they would never get their DNS back.
+            gap = Self.cantClear(found.map(\.name), "can't write \(clearedLinks.path): \(error)")
+            return false
+        }
+        var failed: [(link: LinkDNS, why: String)] = []
         for link in found {
             let r = run(Self.resolvectl, "revert", String(link.index))
-            guard r.status == 0 else { throw ResolverFailure("resolvectl revert \(link.name): \(r.output)") }
+            if r.status != 0 { failed.append((link, r.output.trimmingCharacters(in: .whitespacesAndNewlines))) }
         }
-        return true
+        let cleared = failed.count < found.count
+        // A link that went in the meantime has nothing left to clear.
+        if !failed.isEmpty, let now = presentLinks() { failed.removeAll { now[$0.link.index]?.name != $0.link.name } }
+        if !failed.isEmpty {
+            gap = Self.cantClear(failed.map(\.link.name), failed.map { "resolvectl revert \($0.link.name): \($0.why)" }.joined(separator: "; "))
+        }
+        return cleared
     }
 
-    /// Gives the cleared links their DNS back where the same link is still there and nothing set its DNS again
-    /// since (NetworkManager does for its own connections once its drop-in is gone), then forgets them. A link that
-    /// went and came back (a VPN that reconnected) gets its DNS from whoever brings it up; with systemd-resolved
-    /// down there is nothing to give back to, and they are only forgotten.
-    private func giveBackLinks(resolvedUp: Bool = true) throws {
-        guard FileManager.default.fileExists(atPath: clearedLinks.path) else { return }
-        let present = resolvedUp ? ResolvectlLinks.parse(resolvectlOutput("dns")) : [:]
-        for link in savedLinks() {
-            guard let now = present[link.index], now.name == link.name, now.values.isEmpty else { continue }
-            let index = String(link.index)
-            _ = commands.run(Self.resolvectl, ["dns", index] + link.servers)
-            _ = commands.run(Self.resolvectl, ["domain", index] + link.domains)
-            if let route = link.defaultRoute { run(Self.resolvectl, "default-route", index, route ? "yes" : "no") }
+    private static func cantClear(_ names: [String], _ why: String) -> String {
+        "can't clear the DNS servers of \(names.joined(separator: ", ")), so systemd-resolved still asks them besides the "
+            + "resolver (the firewall refuses them on ports 53 and 853); trying again (\(why))"
+    }
+
+    private func saveLinks(_ links: [LinkDNS]) throws {
+        try FileManager.default.createDirectory(at: clearedLinks.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try GuardedFile.write(try JSONEncoder().encode(links), to: clearedLinks, flags: nil)
+    }
+
+    /// systemd-resolved's links and their own servers, or `nil` when it can't be asked.
+    private func presentLinks() -> [Int: (name: String, values: [String])]? {
+        let r = run(Self.resolvectl, "dns")
+        return r.status == 0 ? ResolvectlLinks.parse(r.output) : nil
+    }
+
+    /// Gives the cleared links their DNS back. A link is forgotten once it has everything back, is gone (a VPN that
+    /// reconnected has a new link, which gets its DNS from whoever brings it up), or was set by someone else since
+    /// (NetworkManager does for its own connections once its drop-in is gone). A link with a step that failed, or whose
+    /// giving back was cut short, stays in the file for the next try, here or in the next daemon. Returns the links
+    /// left, each with why.
+    private func giveBackLinks() throws -> [String] {
+        guard FileManager.default.fileExists(atPath: clearedLinks.path) else { return [] }
+        let saved = savedLinks()
+        var left: [LinkDNS] = [], why: [String] = []
+        // Checked first: asking a systemd-resolved that was stopped may start it (D-Bus activation).
+        if !active(Self.resolved) {
+            left = saved
+            why = saved.map { "\($0.name): systemd-resolved is not running" }
+        } else if let present = presentLinks(), case let domains = run(Self.resolvectl, "domain"), domains.status == 0,
+                  case let routes = run(Self.resolvectl, "default-route"), routes.status == 0 {
+            let domainsNow = ResolvectlLinks.parse(domains.output), routesNow = ResolvectlLinks.parse(routes.output)
+            for link in saved {
+                guard let now = present[link.index], now.name == link.name else { continue }
+                let steps = Self.stepsBack(link, servers: now.values, domains: domainsNow[link.index]?.values ?? [],
+                                           defaultRoute: routesNow[link.index]?.values.first)
+                for step in steps {
+                    let r = commands.run(Self.resolvectl, step)
+                    guard r.status != 0 else { continue }
+                    if let now = presentLinks(), now[link.index]?.name != link.name { break }
+                    left.append(link)
+                    why.append("resolvectl \(step[0]) \(link.name): \(r.output.trimmingCharacters(in: .whitespacesAndNewlines))")
+                    break
+                }
+            }
+        } else {
+            left = saved
+            why = saved.map { "\($0.name): systemd-resolved can't be asked" }
         }
-        try FileManager.default.removeItem(at: clearedLinks)
+        if left.isEmpty {
+            try FileManager.default.removeItem(at: clearedLinks)
+        } else {
+            try saveLinks(left)
+        }
+        return why
+    }
+
+    /// The `resolvectl` commands that bring `link` from what it has now to what it had: none where it has everything,
+    /// or anything we wouldn't have left there (then someone else set it). Our own steps go servers, domains, default
+    /// route, so ours cut short leave the first ones done and the rest empty.
+    static func stepsBack(_ link: LinkDNS, servers: [String], domains: [String], defaultRoute: String?) -> [[String]] {
+        let index = String(link.index)
+        let serversBack = Set(servers) == Set(link.servers), domainsBack = Set(domains) == Set(link.domains)
+        guard servers.isEmpty || serversBack, domains.isEmpty || domainsBack else { return [] }
+        var steps: [[String]] = []
+        if !serversBack { steps.append(["dns", index] + link.servers) }
+        if !domainsBack { steps.append(["domain", index] + link.domains) }
+        if let route = link.defaultRoute, !steps.isEmpty || defaultRoute != (route ? "yes" : "no") {
+            steps.append(["default-route", index, route ? "yes" : "no"])
+        }
+        return steps
     }
 
     private func ours(_ url: URL) -> Bool {
@@ -359,7 +473,7 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
         if (try? removeOurs(networkManagerDropIn)) == true { reloadNetworkManager() }
         _ = try? removeOurs(resolvedDropIn)
         let up = bringBackResolved()
-        if up { try? giveBackLinks() }
+        if up { _ = try? giveBackLinks() }
         let without = up ? "started it without them" : "it doesn't start without them either"
         let anchor = paths.names.anchor
         var firewall = ""
@@ -383,7 +497,10 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
         if resolved, active(Self.resolved) {
             guard bringBackResolved() else { throw ResolverFailure("systemd-resolved didn't come back up without the drop-ins") }
         }
-        if active(Self.resolved) { try giveBackLinks() }
+        if active(Self.resolved) {
+            let left = try giveBackLinks()
+            if !left.isEmpty { say("can't give links their DNS back yet (\(left.joined(separator: "; "))); trying again") }
+        }
         return nm || resolved
     }
 
@@ -440,6 +557,40 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
     func pfReferences() -> [PFReference]? { [] }
     func bootTime() -> Int? { nil }
     func releasePF(token: String) throws {}
+}
+
+/// The machine's network links, to notice a VPN, a kill switch or another network between two passes.
+enum NetworkLinks {
+    /// Every interface with its index, whether it is up and running, and its addresses, in a fixed order. The same
+    /// text means the same links.
+    static func now() -> String {
+        var first: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&first) == 0 else { return "" }
+        defer { freeifaddrs(first) }
+        var lines: Set<String> = []
+        var next = first
+        while let entry = next?.pointee {
+            next = entry.ifa_next
+            let up = entry.ifa_flags & UInt32(IFF_UP | IFF_RUNNING)
+            var line = "\(String(cString: entry.ifa_name)) \(if_nametoindex(entry.ifa_name)) \(up)"
+            if let address = entry.ifa_addr, [AF_INET, AF_INET6].contains(Int32(address.pointee.sa_family)) {
+                let length = address.pointee.sa_family == sa_family_t(AF_INET) ? MemoryLayout<sockaddr_in>.size : MemoryLayout<sockaddr_in6>.size
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(address, socklen_t(length), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    line += " " + String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                }
+            }
+            lines.insert(line)
+        }
+        return lines.sorted().joined(separator: "\n")
+    }
+
+    /// Seconds since boot, sleep included, so a machine that wakes up asks its upstream again.
+    static func uptime() -> TimeInterval {
+        var t = timespec()
+        clock_gettime(CLOCK_BOOTTIME, &t)
+        return TimeInterval(t.tv_sec) + TimeInterval(t.tv_nsec) / 1e9
+    }
 }
 
 /// Asks a DNS server on port 53 over UDP, as `dig` would, without needing `dig`.
