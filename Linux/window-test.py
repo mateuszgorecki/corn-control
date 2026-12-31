@@ -4,6 +4,7 @@ and checks each change with `cornctl`. Run by `Linux/window-test.sh` inside its 
 import datetime
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -435,6 +436,7 @@ def main():
     press(find("Create", root=editor))
     until(lambda: "Gęś żółć" in cornctl("list").stdout, "cornctl to list the Polish name")
     ok("Polish letters are typed into a name")
+    script_app_asks()
 
     # Edit it: one more site and a random-text lock.
     press(find("Edit Focus"))
@@ -786,6 +788,46 @@ def filters():
     gone("Switch Ads")
     ok("the filter is switched off and deleted after a confirmation, as cornctl shows")
     section(1, "Blocks")
+
+
+def script_app_asks():
+    """An entry started by a script that isn't one of the few known apps' adds no rule, even when the script only
+    `exec`s a program of its own: the chooser marks it, and choosing it says that a rule would close nothing and offers
+    a running app or the executable."""
+    home = os.path.expanduser("~")
+    os.makedirs(f"{home}/scriptapp", exist_ok=True)
+    shutil.copy("/usr/bin/true", f"{home}/scriptapp/scriptapp")
+    script = f"{home}/.local/bin/corn-scriptapp"
+    os.makedirs(os.path.dirname(script), exist_ok=True)
+    with open(script, "w") as f:
+        f.write(f'#!/bin/sh\nexec {home}/scriptapp/scriptapp "$@"\n')
+    os.chmod(script, 0o755)
+    apps = os.path.expanduser("~/.local/share/applications")
+    os.makedirs(apps, exist_ok=True)
+    with open(f"{apps}/corn-scriptapp.desktop", "w") as f:
+        f.write(f"[Desktop Entry]\nType=Application\nName=Script App\nExec={script} %U\n")
+    press(find("Edit Gęś żółć"))
+    editor = find("Edit Block", role="dialog")
+    press(find("Add App", role="button", root=editor))
+    chooser = find("Add App", role="dialog")
+    focus(find("Search apps", root=chooser))
+    type_text("Script App")
+    row = find("Script App", role="list item", root=chooser)
+    caption = f"{script}: a rule would close nothing, "
+    if not [line for line in labels() if line.startswith(caption)]:
+        fail(f"the chooser doesn't mark the script's entry: {[line for line in labels() if 'corn-scriptapp' in line]}")
+    click(row)
+    problem = until(lambda: says("Script App starts through a script, so a rule for it would close nothing"),
+                    "the editor to say the script's rule would close nothing")
+    if "Add Running App" not in problem[0]:
+        fail(f"the editor doesn't offer a running app: {problem[0]}")
+    if find_now(lambda n: (n.get_name() or "").startswith("Remove app") and showing(n), editor):
+        fail("the script's entry added a rule")
+    key("Escape")
+    until(lambda: not find_now(lambda n: n.get_role_name() == "dialog" and showing(n)), "the editor to close")
+    if "scriptapp" in cornctl("list").stdout:
+        fail(f"cornctl lists a rule for the script app: {cornctl('list').stdout}")
+    ok("an app started by a script it doesn't know adds no rule: the chooser and the editor say so and offer the rest")
 
 
 def not_browsers():

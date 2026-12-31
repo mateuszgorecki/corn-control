@@ -57,11 +57,11 @@ import Testing
         #expect(DesktopApps.rules(chosen: "/opt/games/run", isFolder: false, isExecutable: true).rules == [.binary(path: "/opt/games/run")])
         let notes = DesktopApps.rules(chosen: "/opt/games/notes.txt", isFolder: false, isExecutable: false)
         #expect(notes.rules.isEmpty && notes.problem == "notes.txt is not an executable")
-        // A script is followed to its program; one that can't be told, and an interpreter, are refused.
+        // A known app's script gives its program; any other script, and an interpreter, are refused.
         let launched: (String) -> LinuxLaunchers.Program = { path in
             switch path {
             case "/usr/bin/game": .program("/opt/games/game-bin")
-            case "/usr/bin/odd": .unknown("its program can't be told without running it")
+            case "/usr/bin/odd": .unknown(LinuxLaunchers.unknownScript)
             case "/usr/bin/small": .launcher("/opt/small/small")
             default: .itself
             }
@@ -88,7 +88,7 @@ import Testing
             switch path {
             case "/usr/bin/ardia": .program("/usr/lib/ardia/ardia")
             case "/usr/bin/chromium": .launcher("/usr/lib/chromium/chromium")
-            default: .unknown("its program can't be told without running it")
+            default: .unknown(LinuxLaunchers.unknownScript)
             }
         }
         let apps = DesktopApps.load(folders: ["/usr/share/applications"], locale: nil, path: ["/usr/bin"],

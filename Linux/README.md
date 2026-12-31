@@ -66,11 +66,12 @@ corn-control --dev DIR          # talks to a dev daemon (`corn-controld --dev DI
 ```
 
 The window uses the system's light or dark style. Apps added from the launcher's list become rules for the
-program the entry starts (`Exec`, followed through links and launchers, see "App rules"); entries started through a
-sandbox or a helper (Flatpak, Snap, `env`, a shell, `gtk-launch`, `xdg-open`, …) aren't listed, since closing the
-helper closes nothing. An entry whose program can't be told without running its script is listed with "a rule would
-close nothing" and adds no rule. "Add Running App…" lists the user's running programs (by their real executable,
-without interpreters and browsers' helper programs), and "Add Executable…" follows a chosen script the same way.
+program the entry starts (`Exec`, followed through links, a few known apps' scripts and small launcher programs, see
+"Apps started by a script"); entries started through a sandbox or a helper (Flatpak, Snap, `env`, a shell,
+`gtk-launch`, `xdg-open`, …) aren't listed, since closing the helper closes nothing. An entry started by any other
+script is listed with "a rule would close nothing" and adds no rule. "Add Running App…" lists the user's running
+programs (by their real executable, without interpreters and browsers' helper programs), and "Add Executable…" treats
+a chosen script the same way.
 Rules that don't close anything on Linux (a folder the whole system shares, a macOS app, an interpreter, a script)
 say so in the editor.
 
@@ -462,36 +463,24 @@ Limitations:
 
 Many apps start through a script (`/usr/bin/<app>` that ends in `exec /usr/lib/<app>/<app> "$@"`) or a small
 launcher program. The process that runs is the program the launcher ends in, so that is what a rule must name. The
-window's chooser (the launcher's list and "Add Executable…") reads the launcher, never runs it, and:
+window's chooser (the launcher's list and "Add Executable…") never runs a launcher and never reads a script past its
+`#!` line. It:
 
-- stores the program a script `exec`s only for a few shapes of shell script (`sh`, `bash`, `dash`, `zsh`, …, up to
-  256 KiB, followed through up to 4 scripts), and asks for every other script:
-  - the script's last `exec` names the program by a path, a variable set once to a path, the script's own folder
-    (`$(dirname "$0")`, `readlink -f`, `${BASH_SOURCE[0]}`) or a name in `PATH`, with only `"$@"`, options and
-    redirections after it;
-  - that `exec` stands alone at the top level (`exec /usr/lib/<app>/<app> "$@"`), or directly in the `then` branch
-    of a top-level `if … then … fi` without `elif` or `else`, when the script ends in `exit` with a failing status
-    (as Ardia's launcher does); never after `&&` or `||`, in a pipeline, in the background, in a `case` arm, a loop,
-    a `{ }` or `( )` group, or a function;
-  - every other `exec` names the same program, outside a function or a command substitution. Two kinds are passed over, directly in such a
-    plain `if`'s `then`, since they can only start a program a rule misses, never name another: a program named in
-    the script's own words that isn't installed, and one the `if` checked with `-x` (Ardia's command-line tool);
-  - every other command is a shell builtin, one of the script's own functions, or one of a few programs of the
-    shared program folders that only read or print (`dirname`, `readlink`, `grep`, `stat`, …), including in command
-    substitutions. A script that starts anything else, with or without `exec`, can't be told.
+- knows the program behind the scripts of a few apps, by the script's real path (a symlink to one counts too):
 
-  Anything the reading doesn't parse makes the script "can't be told": a here-document or here-string, backquotes,
-  a process substitution, `eval`, `source` or `.`, `trap`, `alias`, arithmetic that might be commands, a function
-  named like a builtin or one of those programs, a `PATH` the script sets itself when it names a program without a
-  folder, and any `exec` whose program it can't work out. Scripts in a folder the user can write are read too, since
-  the rule is the user's own choice either way;
-- never stores a program read from a script that lies in `/usr/bin`, `/usr/sbin`, `/usr/local/bin`, `/bin` or
-  `/sbin` (by its real path), or is an interpreter, so a mistake in the reading can't give a rule for `sleep`,
-  `zenity` or `flatpak`;
+  | Script | Program |
+  |---|---|
+  | `/usr/bin/ardia`, `/usr/lib/ardia/ardia-launch`, `/usr/lib/ardia/chrome` | `/usr/lib/ardia/ardia` |
+  | `/usr/bin/firefox` (and `/usr/lib/firefox/firefox-bin`, a symlink to it) | `/usr/lib/firefox/firefox` |
+  | `/usr/bin/zen-browser` | `/opt/zen-browser-bin/zen-bin` |
+
+  It stores that program only while it is an executable regular file, no script and no interpreter, outside the
+  folders the whole system shares; otherwise (the app moved in an update, say) it asks, as for any other script. A
+  copy of one of these scripts elsewhere, or a script of the same name in another folder, is any other script;
 - stores both rules for a small program (up to 64 KiB) that names one executable of its own name elsewhere (Arch's
   `/usr/bin/chromium` and `/usr/lib/chromium/chromium`): the launcher might be the app itself;
-- otherwise adds no rule and says that a rule would close nothing, offering "Add Running App…" (start the app, then
-  choose it while it runs) or choosing its executable.
+- for every other script, whatever it holds and wherever it lies, adds no rule and says that a rule would close
+  nothing, offering "Add Running App…" (start the app, then choose it while it runs) or choosing its executable.
 
 An interpreter (`sh`, `bash`, `python3`, `perl`, `node`, …) is never stored, nor offered among the running apps: a
 rule for it would close every program that runs on it. A rule for a script or an interpreter that is already in a
@@ -530,7 +519,8 @@ session.
   and drop) is refused while Polish letters are typed; the daemon going away and coming back, the agent line, a
   second start, the keyboard and closing are checked too. It creates, edits, locks, is refused, unlocks and deletes
   a filter, checked with `cornctl`; reads statistics drawn from synthetic data back from the chart's description and
-  the values list; adds and removes a "not browser"; and closes the window with an unsaved editor (asked first). With
+  the values list; adds and removes a "not browser"; checks that an app started by a script it doesn't know adds no rule and says
+  so in the chooser and the editor; and closes the window with an unsaved editor (asked first). With
   `--shots` it leaves screenshots of the list, the editor, the unlock dialog, the filters, the filter editor and the
   statistics, light and dark.
 - `Linux/verify-unit.sh` checks the units (the agent's as a user unit) with `systemd-analyze verify` without
@@ -556,8 +546,9 @@ session.
   notice and each "closed" notice once: `dbus-monitor` records each `Notify` call and the server's reply, and only a
   call answered with a notification ID counts. Firefox from Arch's `extra` counts as one browser, its helper programs
   (`crashhelper`, …) as none, for the agent's status and for the daemon closing browsers while the agent is held. A
-  synthetic app started by a script in `/usr/bin` is closed by the rule for its program, while a rule for the script
-  and for the shell closes nothing: another script on the same shell keeps running, and `cornctl list` says why. It
+  synthetic app started by a script in `/usr/bin`, added by its program (as "Add Running App…" or "Add Executable…"
+  store it), is closed by that rule, while a rule for the script and for the shell closes nothing: another script on
+  the same shell keeps running, and `cornctl list` says why. It
   prints the time from a page showing to
   its tab gone (each must stay within 1.4 s) and the idle agent's CPU (its unit's cgroup) and wake-ups over 60 s; with
   `CORN_VM_BEFORE=REV` also those of the agent built from `REV`, and checks that the agent uses less of both

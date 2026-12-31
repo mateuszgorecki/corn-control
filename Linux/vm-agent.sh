@@ -493,7 +493,9 @@ fi
 
 step "an app started by a script"
 # A synthetic app as packages lay them out: its program in a folder of its own, started by a script in /usr/bin.
-# The chooser stores the program the script execs; a rule for the script and for its interpreter close nothing.
+# The chooser asks for such a script (it knows only a few apps' scripts; Linux/window-test.py checks the question), so
+# the user adds the app by its program, as "Add Running App" or "Add Executable" store it. A rule for the script and
+# for its interpreter close nothing.
 install -d /usr/lib/corn-synthapp
 install -m 755 /usr/bin/sleep /usr/lib/corn-synthapp/corn-synthapp
 printf '#!/bin/sh\n# Starts the synthetic app.\nexec /usr/lib/corn-synthapp/corn-synthapp "$@"\n' >/usr/bin/corn-synthapp

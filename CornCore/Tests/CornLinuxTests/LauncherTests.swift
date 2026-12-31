@@ -154,7 +154,7 @@ struct FakeFiles {
         }
     }
 
-    /// Only the first bytes of a script are read, whatever its size.
+    /// A script is read no further than its `#!`, known or not.
     @Test func aScriptIsReadNoFurtherThanItsFirstLine() {
         let seen = ReadLog()
         let fs = fs.system()
