@@ -449,6 +449,27 @@ import Testing
         #expect(Filter.missingPresets(in: Configuration(filters: [Filter.adult])) == [Filter.protection])
         #expect(Filter.missingPresets(in: Configuration(filters: [Filter.adult, Filter.protection])).isEmpty)
     }
+
+    @Test func onLinuxEveryPresetIsAddedSwitchedOffAndAStoreWithAllOfThemIsUnchanged() {
+        // macOS (the default) starts Adult and Protection on; Linux gets the same filters, all off.
+        #expect(Filter.missingPresets(in: Configuration()).filter(\.enabled).map(\.name) == ["Adult", "Protection"])
+        let off = Filter.missingPresets(in: Configuration(), switchedOn: false)
+        #expect(off.map(\.id) == Filter.presets.map(\.id))
+        #expect(off.allSatisfy { !$0.enabled })
+        #expect(off.map { var f = $0; f.enabled = true; return f } == Filter.presets.map { var f = $0; f.enabled = true; return f })
+        // A store with filters but no Protection gets it, on macOS switched on and on Linux switched off, so nothing
+        // pins DNS that nobody switched on (at a start or after `uninstall --cancel`).
+        for filters in [[Filter.adult], [Filter(name: "Mine")]] {
+            #expect(Filter.missingPresets(in: Configuration(filters: filters)).map(\.enabled) == [true])
+            let added = Filter.missingPresets(in: Configuration(filters: filters), switchedOn: false)
+            #expect(added.map(\.id) == [Filter.protectionID])
+            #expect(added.map(\.enabled) == [false])
+        }
+        // A store that has Protection gets nothing on either system.
+        #expect(Filter.missingPresets(in: Configuration(filters: [Filter.adult, Filter.protection]), switchedOn: false).isEmpty)
+        #expect(DaemonController().presetsToAdd(switchedOn: false) == off)
+        #expect(DaemonController().presetsToAdd == Filter.presets)
+    }
 }
 
 @Suite struct FilterDraftTests {

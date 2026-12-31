@@ -179,12 +179,25 @@ import Testing
         #expect(why.hasPrefix("bad request"))
         guard case let .failed(migration) = try client.send(.migrateFromScript) else { Issue.record("the migration pretended to work"); return }
         #expect(migration.contains("macOS only"))
-        // A store without filters got the built-in ones, as on macOS, and filter requests are served.
+        // A store without filters got the built-in ones, as on macOS but all off, and filter requests are served.
         guard case let .snapshot(state) = try client.send(.snapshot) else { Issue.record("no snapshot"); return }
         #expect(state.configuration.filters.map(\.id) == Filter.presets.map(\.id))
+        #expect(state.configuration.filters.allSatisfy { !$0.enabled })
+        #expect(Filter.presets.contains { $0.enabled }, "the presets themselves stay as macOS starts them")
         guard case .done = try client.send(.setFilterEnabled(filter: Filter.adsID.uuidString, enabled: true)) else {
             Issue.record("a filter request was refused"); return
         }
         guard case .status = try client.send(.status) else { Issue.record("no status"); return }
+    }
+
+    @Test func theDaemonLeavesAStoreWithFiltersAsItIs() throws {
+        let store = Store(directory: folder.appendingPathComponent("store"))
+        var adult = Filter.adult
+        adult.enabled = true
+        let saved = DaemonState(configuration: Configuration(filters: [adult, Filter.protection]))
+        try store.save(saved)
+        _ = try DaemonService(store: store, access: { PeerPolicy(daemonUID: getuid(), owner: nil, agent: .anyClient) },
+                              time: TrustedTime(store: store), presets: true)
+        #expect(try store.load().configuration == saved.configuration)
     }
 }

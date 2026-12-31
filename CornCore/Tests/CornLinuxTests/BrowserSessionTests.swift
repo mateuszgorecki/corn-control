@@ -248,35 +248,37 @@ final class FakeBus: DBusLink, @unchecked Sendable {
         let release = [DispatchSemaphore(value: 0), DispatchSemaphore(value: 0)]
         let ended = DispatchSemaphore(value: 0)
         let which = Locked(0)
+        // Both connects must be under way, inside the opener, before either deadline starts (one that starts later
+        // finds the address refused, rightly): the shared deadline counts from when both are inside.
+        let inside = DispatchGroup()
+        inside.enter()
+        inside.enter()
         let opening: DBusConnection.Opener = { _ in
             let i = which.withLock { n in defer { n += 1 }; return n }
+            inside.leave()
             release[i].wait()
             defer { ended.signal() }
             return (nil, "refused")
         }
         let errors = Locked<[String]>([])
         let group = DispatchGroup()
-        // Both connects must be under way before either gives up (one that starts later finds the address refused,
-        // rightly): each runs on a thread of its own, both released at once, and the deadline counts from then. A
-        // queue's worker could start late on a busy machine.
-        let ready = DispatchSemaphore(value: 0), go = DispatchSemaphore(value: 0)
-        let deadline = Locked(Date.distantFuture)
+        let deadline = Locked<Date?>(nil)
+        let shared: @Sendable () -> Date = {
+            inside.wait()
+            return deadline.withLock { d in
+                if d == nil { d = Date().addingTimeInterval(0.5) }
+                return d!
+            }
+        }
         for _ in 0 ..< 2 {
             group.enter()
             Thread.detachNewThread {
-                ready.signal()
-                go.wait()
-                do { _ = try DBusConnection.connect(address, until: deadline.withLock { $0 }, opening: opening) } catch {
+                do { _ = try DBusConnection.connect(address, deadline: shared, opening: opening) } catch {
                     errors.withLock { $0.append("\(error)") }
                 }
                 group.leave()
             }
         }
-        ready.wait()
-        ready.wait()
-        deadline.withLock { $0 = Date().addingTimeInterval(0.5) }
-        go.signal()
-        go.signal()
         group.wait()
         #expect(errors.withLock { $0 } == Array(repeating: "no answer: no connection to the bus at \(address) in time", count: 2))
         release[0].signal()

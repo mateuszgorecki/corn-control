@@ -47,7 +47,7 @@ package.targets += [
     .systemLibrary(name: "CDBus", pkgConfig: "dbus-1", providers: [.apt(["libdbus-1-dev"]), .brew(["dbus"])]),
     .target(name: "CornAgent", dependencies: ["CornCore", "CornSocket", "CDBus"]),
     .executableTarget(name: "corn-control-agent", dependencies: ["CornCore", "CornSocket", "CornAgent"]),
-    .testTarget(name: "CornLinuxTests", dependencies: ["CornCore", "CornSocket", "corn-controld", "CornAgent"]),
+    .testTarget(name: "CornLinuxTests", dependencies: ["CornCore", "CornSocket", "corn-controld", "CornAgent", "CornWindow"]),
 ]
 // The window's logic (what its rows, editor and unlock dialog show and send) is plain Swift without GTK, so it builds
 // and is tested everywhere on Linux.

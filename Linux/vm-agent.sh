@@ -3,8 +3,10 @@
 # Hyprland, Zen and Chromium, the daemon and the agent (as the owner's user unit), starts a Hyprland session on tty1
 # (software rendering) and a local web server, and checks that the agent makes blocked pages go away in real
 # browsers while everything else stays, that the allowance stops counting while the user is idle (input comes from
-# QEMU: a line `input: mouse` asks Linux/vm-test.py to move the VM's mouse), and that a notification server gets the
-# agent's notices. Ends with `PHASEA passed=N failed=M`.
+# QEMU: a line `input: mouse` asks Linux/vm-test.py to move the VM's mouse), that a notification server gets the
+# agent's notices, that Firefox from Arch's extra counts as one browser (its helper programs as none, for the agent
+# and for the daemon), and that an app started by a script is closed while another program on the same interpreter
+# stays. Ends with `PHASEA passed=N failed=M`.
 #
 # The packages need the internet; the pages come from the local server only (synthetic names in /etc/hosts).
 set -uo pipefail
@@ -451,6 +453,91 @@ check "and Chromium" within 20 bash -c "! kill -0 $chrome_pid 2>/dev/null"
 journalctl -b --no-pager -o cat -u corn-controld | grep -E 'closing (zen-bin|chromium)' | tail -2 | sed 's/^/note: /'
 user_ctl kill -s CONT corn-control-agent.service
 check "the agent runs again" within 30 bash -c "runuser -u $owner -- cornctl status | grep -q '^agent: running'"
+
+step "Firefox from Arch extra: one browser"
+# Firefox runs helper programs of its own beside libxul.so (crashhelper, and others): none of them is a browser.
+if pacman -S --noconfirm --needed extra/firefox >/root/pacman-firefox.log 2>&1; then
+  ok "Firefox from extra installed (internet)"
+  note "$(pacman -Qi firefox | grep -E '^(Version|Packager)' | tr -s ' ' | tr '\n' ' ')"
+  ff_profile=/home/$owner/firefox-test
+  rm -rf "$ff_profile"
+  install -d -o "$owner" "$ff_profile"
+  cp "$zen_profile/user.js" "$ff_profile/user.js"
+  chown -R "$owner:" "$ff_profile"
+  launch "firefox --profile $ff_profile $site/ok/"
+  check "Firefox shows the allowed page" within 60 has_title "Mozilla Firefox"
+  ff_pid=$(main_pid firefox)
+  note "firefox pid $ff_pid"
+  sleep 5
+  for p in $(pgrep -u "$owner" -f /usr/lib/firefox/); do
+    note "firefox's process $p: $(readlink "/proc/$p/exe") $(tr '\0' ' ' <"/proc/$p/cmdline" | cut -c1-100)"
+  done
+  pgrep -u "$owner" -x crashhelper >/dev/null && note "crashhelper runs: $(pgrep -u "$owner" -x crashhelper | tr '\n' ' ')"
+  check "the agent reads Firefox's pages" within 30 bash -c "runuser -u $owner -- cornctl status | grep -q 'firefox (pid $ff_pid): reading its pages'"
+  status | grep -E '^  [^ ].* \(pid [0-9]+\): ' | sed 's/^/note: status: /'
+  check "the agent reports Firefox as one browser" test "$(status | grep -cE '^  firefox \(pid [0-9]+\): ')" = 1
+  helpers='crashhelper|crashreporter|pingsender|gfxtest|updater|chrome_crashpad_handler|chrome-sandbox'
+  check "and none of its helper programs" bash -c "! runuser -u $owner -- cornctl status | grep -qE '^  ($helpers) \(pid'"
+  check "the agent never saw a helper program as a browser" bash -c "! journalctl -b --no-pager -o cat _SYSTEMD_USER_UNIT=corn-control-agent.service | grep -qE 'browser ($helpers) \(pid'"
+  # The daemon's view: with the agent held, it closes the browsers, and only those.
+  user_ctl kill -s STOP corn-control-agent.service
+  check "with the agent held the daemon closes Firefox" within 100 bash -c "! kill -0 $ff_pid 2>/dev/null"
+  journalctl -b --no-pager -o cat -u corn-controld | grep -E 'closing firefox' | tail -1 | sed 's/^/note: /'
+  check "and no helper program of a browser" bash -c "! journalctl -b --no-pager -o cat -u corn-controld | grep -qE 'closing ($helpers) \(pid'"
+  user_ctl kill -s CONT corn-control-agent.service
+  check "the agent runs again" within 30 bash -c "runuser -u $owner -- cornctl status | grep -q '^agent: running'"
+  pkill -u "$owner" -f /usr/lib/firefox/
+else
+  fail "Firefox from extra installed (internet)"; tail -5 /root/pacman-firefox.log | sed 's/^/note: /'
+fi
+
+step "an app started by a script"
+# A synthetic app as packages lay them out: its program in a folder of its own, started by a script in /usr/bin.
+# The chooser asks for such a script (it knows only a few apps' scripts; Linux/window-test.py checks the question), so
+# the user adds the app by its program, as "Add Running App" or "Add Executable" store it. A rule for the script and
+# for its interpreter close nothing.
+install -d /usr/lib/corn-synthapp
+install -m 755 /usr/bin/sleep /usr/lib/corn-synthapp/corn-synthapp
+printf '#!/bin/sh\n# Starts the synthetic app.\nexec /usr/lib/corn-synthapp/corn-synthapp "$@"\n' >/usr/bin/corn-synthapp
+chmod 755 /usr/bin/corn-synthapp
+# Another program on the same interpreter.
+printf '#!/bin/sh\nwhile :; do sleep 1; done\n' >"/home/$owner/corn-other.sh"
+chmod 755 "/home/$owner/corn-other.sh"; chown "$owner:" "/home/$owner/corn-other.sh"
+launch "/usr/bin/corn-synthapp 600"
+launch "/home/$owner/corn-other.sh"
+app_pid=; other_pid=
+within 15 bash -c "pgrep -u $owner -x corn-synthapp >/dev/null && pgrep -u $owner -f corn-other.sh >/dev/null"
+app_pid=$(pgrep -u "$owner" -xo corn-synthapp); other_pid=$(pgrep -u "$owner" -fo corn-other.sh)
+note "the app: pid $app_pid, $(readlink "/proc/$app_pid/exe"); the other script: pid $other_pid, $(readlink "/proc/$other_pid/exe")"
+check "the app runs as its own program" test "$(readlink "/proc/$app_pid/exe")" = /usr/lib/corn-synthapp/corn-synthapp
+check "the other script runs on the shell" bash -c "readlink /proc/$other_pid/exe | grep -qE '/(ba|da)?sh$'"
+python3 - "/home/$owner/agent-config.json" "/home/$owner/agent-script.json" <<'PY'
+import json, sys
+config = json.load(open(sys.argv[1]))
+config["blocks"].append({"id": "00000000-0000-4000-8000-0000000000b4", "name": "Script app", "enabled": True,
+    "mode": "continuous", "web": [], "exceptions": [], "segments": [], "continuousBreak": {"none": {}}, "lock": {"none": {}},
+    "apps": [{"binary": {"path": "/usr/lib/corn-synthapp/corn-synthapp"}}, {"binary": {"path": "/usr/bin/corn-synthapp"}},
+             {"binary": {"path": "/usr/bin/sh"}}, {"binary": {"path": "/usr/bin/bash"}}]})
+json.dump(config, open(sys.argv[2], "w"))
+PY
+chown "$owner:" "/home/$owner/agent-script.json"
+as_owner cornctl import --from "/home/$owner/agent-script.json" >/dev/null 2>&1 || fail "importing the script app's block"
+check "the blocked app started by a script is closed" within 15 bash -c "! kill -0 $app_pid 2>/dev/null"
+journalctl -b --no-pager -o cat -u corn-controld | grep -E 'closing corn-synthapp' | tail -1 | sed 's/^/note: /'
+sleep 8
+check "another program on the same interpreter is not" pid_running "$other_pid"
+check "the daemon closed nothing on the shell" bash -c "! journalctl -b --no-pager -o cat -u corn-controld | grep -qE 'closing (ba|da)?sh '"
+listed=$(as_owner cornctl list 2>&1)
+grep 'not enforced' <<<"$listed" | sed 's/^/note: /'
+check "cornctl list shows the script's rule as closing nothing" \
+  test "$(grep -c 'corn-synthapp.*a script, which never runs as a program of its own (closes nothing)' <<<"$listed")" = 1
+check "and the interpreters' rules as never enforced" \
+  test "$(grep -c 'an interpreter, which would close every program that runs on it' <<<"$listed")" = 2
+launch "/usr/bin/corn-synthapp 600"
+sleep 2
+check "started again by its script, it is closed again" within 15 bash -c "! pgrep -u $owner -x corn-synthapp >/dev/null"
+kill "$other_pid" 2>/dev/null
+as_owner cornctl import --from "/home/$owner/agent-config.json" >/dev/null 2>&1 || fail "importing the blocks again"
 
 step "nothing else touched"
 check "the other program's window is still there" has_title bystander

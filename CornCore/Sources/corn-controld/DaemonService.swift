@@ -29,7 +29,8 @@ final class DaemonService: @unchecked Sendable {
     private var agentBrowsers: [AgentBrowser]?
     private var agentPresence: String?
 
-    /// `presets` adds the built-in filters to a store that has no filters (the production daemon), as on macOS.
+    /// `presets` adds the built-in filters a store lacks (the production daemon), as on macOS but switched off: a start
+    /// leaves the system's DNS alone until the user switches a filter on.
     init(store: Store, access: @escaping @Sendable () -> PeerPolicy, time: TrustedTime, presets: Bool = false) throws {
         self.store = store
         self.access = access
@@ -59,7 +60,7 @@ final class DaemonService: @unchecked Sendable {
 
     /// Adds the built-in filters that are missing (none to the tombstone), in one saved change.
     private func addPresets(at now: Date) {
-        let missing = presets ? controller.presetsToAdd : []
+        let missing = presets ? controller.presetsToAdd(switchedOn: false) : []
         guard !missing.isEmpty else { return }
         var config = controller.state.configuration
         config.filters += missing

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The guest side of the VM test (Linux/vm-test.sh): runs as root in a CachyOS live session whose overlay survives a
-# reboot. Phase 1 installs the daemon and checks DNS filtering, the firewall, repairs, a hung resolver, being offline,
+# reboot. Phase 1 installs the daemon, checks that its first start changes nothing (its built-in filters start off),
+# switches Adult and Protection on and checks DNS filtering, the firewall, repairs, a hung resolver, being offline,
 # NetworkManager, WireGuard and uninstalling, then sets up again and forces a reboot in the middle of it. Phase 2 checks the recovery, a kill -9 in
 # the middle of a setup, and a last uninstall. Each phase ends with `PHASEn passed=N failed=M`.
 #
@@ -87,11 +88,24 @@ wait_uninstalled() { within 240 uninstalled; }
 # Asks for an uninstall and waits until everything is down.
 uninstall() { as_owner cornctl uninstall >/dev/null 2>&1; wait_uninstalled; }
 first_dropin() { soon 120 any_dropin; }
-# After an uninstall the store is empty: set up again and bring the test's block back.
+# The built-in filters are there, each of them off (a fresh store on Linux).
+presets_off() {
+  local listed; listed=$(as_owner cornctl filters 2>&1)
+  for f in Adult "Ads & trackers" Malware Protection; do grep -q "^$f: off" <<<"$listed" || return 1; done
+}
+# Switches on the built-in filters macOS starts with: Adult and Protection.
+filters_on() { as_owner cornctl filters enable Adult >/dev/null && as_owner cornctl filters enable Protection >/dev/null; }
+# After an uninstall the store is empty: set up again (the built-in filters come back off), switch them on and bring
+# the test's block back.
 setup_again() {
   as_owner cornctl uninstall --cancel >/dev/null 2>&1
+  filters_on || echo "note: switching the filters on after --cancel failed"
   as_owner cornctl import --from "/home/$owner/vm-config.json" >/dev/null 2>&1 || echo "note: the import after --cancel failed"
 }
+nft_ruleset() { nft list ruleset 2>/dev/null | sed -E 's/counter packets [0-9]+ bytes [0-9]+/counter/'; }
+nm_config() { NetworkManager --print-config 2>/dev/null; ls -l /etc/NetworkManager/conf.d 2>/dev/null; }
+nft_as_before() { diff <(nft_ruleset) /root/nft-before.txt >/dev/null; }
+nm_as_before() { diff <(nm_config) /root/nm-before.txt >/dev/null; }
 ufw_rules() { nft list ruleset 2>/dev/null | sed '/^table inet corn_control/,/^}/d' | sed -E 's/counter packets [0-9]+ bytes [0-9]+/counter/'; }
 ufw_intact() { diff <(ufw_rules) /root/ufw-before.txt >/dev/null; }
 # A VPN's answer (10.99.0.99) or the block's domain resolving would be a bypass.
@@ -179,11 +193,11 @@ if [ "$phase" = phase1 ]; then
   printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/corn-controld --cooldown 20\n' >/etc/systemd/system/corn-controld.service.d/test.conf
   systemctl daemon-reload
   corn-controld --set-owner "$owner" >/dev/null
-  # Something else holds port 53 before the daemon starts: its built-in filters start its resolver at once, so the
-  # distribution's dnscrypt-proxy started later could lose the port to it.
-  systemctl start dnscrypt-proxy.service
-  within 20 bash -c 'ss -Hlnu "sport = :53" | grep -q 127.0.0.1:53' || echo "note: the distribution's dnscrypt-proxy did not listen"
+  nft_ruleset >/root/nft-before.txt
+  nm_config >/root/nm-before.txt
 
+  # The first start, with dnscrypt-proxy installed and port 53 free: the built-in filters are there but off, so
+  # nothing of the system's DNS changes until the user switches one on.
   systemctl enable --now corn-controld >/dev/null 2>&1
   if ! within 30 bash -c "runuser -u $owner -- cornctl status >/dev/null 2>&1"; then
     fail "the daemon runs"
@@ -191,6 +205,28 @@ if [ "$phase" = phase1 ]; then
     finish; exit 1
   fi
   ok "the daemon runs"
+
+  step "first start: nothing changes until a filter is switched on"
+  check "the built-in filters are there, all off" presets_off
+  check "status says the resolver is off" bash -c "runuser -u $owner -- cornctl status | grep -q '^resolver: off'"
+  # Long enough for the guard's passes and for a resolver that started to take over DNS.
+  sleep 45
+  check "no drop-in for systemd-resolved or NetworkManager" bash -c '! [ -e /etc/systemd/resolved.conf.d/zz-corn-control.conf ] && ! [ -e /etc/NetworkManager/conf.d/zz-corn-control.conf ]'
+  check "every link's DNS servers are as before (resolvectl dns)" dns_as_before
+  dns_as_before || diff <(resolvectl dns) /root/baseline-dns-all.txt | sed 's/^/note: /'
+  check "/etc/resolv.conf is as before" bash -c '[ "$(readlink /etc/resolv.conf)" = "$(cat /root/baseline-resolv.txt)" ]'
+  check "NetworkManager's configuration is as before" nm_as_before
+  check "nftables' ruleset is as before (no table of ours)" nft_as_before
+  nft_ruleset | diff - /root/nft-before.txt | head -10 | sed 's/^/note: nft: /'
+  check "no resolver of ours runs or is enabled" bash -c '! systemctl is-active -q corn-control-dns.service && [ "$(systemctl is-enabled corn-control-dns.service 2>/dev/null)" != enabled ]'
+  check "names resolve as before (internet)" resolves "$free"
+  check "the daemon's log says it added the built-in filters" bash -c "journalctl -b --no-pager -o cat -u corn-controld | grep -q 'added the built-in filters: Adult, Ads & trackers, Malware, Protection'"
+
+  step "switching the filters on, while something else holds port 53"
+  # Something else holds port 53 when the filters come on: the resolver waits for it instead of taking it over.
+  systemctl start dnscrypt-proxy.service
+  within 20 bash -c 'ss -Hlnu "sport = :53" | grep -q 127.0.0.1:53' || echo "note: the distribution's dnscrypt-proxy did not listen"
+  check "Adult and Protection switched on" filters_on
 
   step "a block with a domain and an app folder (synthetic) while something else holds port 53"
   mkdir -p "/home/$owner/blocked"

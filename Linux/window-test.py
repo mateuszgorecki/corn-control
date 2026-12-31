@@ -4,6 +4,7 @@ and checks each change with `cornctl`. Run by `Linux/window-test.sh` inside its 
 import datetime
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -247,6 +248,47 @@ def click(node, button=1):
     run("xdotool", "mousemove", x, y, "click", button)
 
 
+def in_view(node):
+    """Whether `node` lies wholly inside the scroll pane around it (true without one)."""
+    pane = node.get_parent()
+    while pane is not None and pane.get_role_name() not in ("scroll pane", "frame"):
+        pane = pane.get_parent()
+    if pane is None or pane.get_role_name() != "scroll pane":
+        return True
+    box, e = extents(pane), extents(node)
+    return e.height > 0 and box.y <= e.y and e.y + e.height <= box.y + box.height
+
+
+def choice_keeps_focus(name, then, editor, what):
+    """Clicks the choice row's button `name` for real, which rebuilds the form: the focus must be back on that button
+    in the same turn of the main loop (no focus note but a dropped first grab), and the button must stay in view.
+    AT-SPI doesn't always show a focused state on a control built anew, so the keyboard proves it: Tab and Space
+    choose the next button, `then`, only from `name`; a click on `name` chooses it again."""
+
+    def chosen(label):
+        """The button `label`, once it shows as chosen (GTK gives a toggle button PRESSED), read afresh."""
+        application().clear_cache()
+        states = (Atspi.StateType.PRESSED, Atspi.StateType.CHECKED)
+        return find_now(lambda n: n.get_name() == label and showing(n) and any(n.get_state_set().contains(s) for s in states),
+                        editor)
+
+    before = focus_notes()
+    click(find(name, root=editor))
+    button = until(lambda: chosen(name), f"{name!r} to be chosen after a click on it", 5)
+    time.sleep(0.3)
+    if not in_view(button):
+        fail(f"{name!r} is out of view after the rebuild: {extents(button).y}+{extents(button).height}")
+    key("Tab")
+    key("space")
+    until(lambda: chosen(then), f"Tab and Space after the click on {name!r} to choose {then!r} (the focus stayed on "
+          f"{name!r}): {focus_lines()}", 5)
+    notes = focus_notes()
+    if any(notes[k] > before[k] for k in ("missed at once", "put back ahead of input", "missed ahead of input")):
+        fail(f"the focus left the lock kind after a rebuild: {focus_lines()}")
+    click(find(name, root=editor))
+    until(lambda: chosen(name), f"{name!r} to be chosen again", 5)
+    ok(f"{what}: a click on {name!r} keeps the focus on it, in view, through the rebuild")
+
 def key(*keys):
     run("xdotool", "key", "--clearmodifiers", *keys)
 
@@ -394,6 +436,7 @@ def main():
     press(find("Create", root=editor))
     until(lambda: "Gęś żółć" in cornctl("list").stdout, "cornctl to list the Polish name")
     ok("Polish letters are typed into a name")
+    script_app_asks()
 
     # Edit it: one more site and a random-text lock.
     press(find("Edit Focus"))
@@ -403,7 +446,7 @@ def main():
     press(find("Add sites", root=editor))
     find("Remove site second.test", root=editor)
     time.sleep(0.5)  # the form is rebuilt for the new row; look up the toggle in the new one
-    press(find("Lock: Random text", root=editor))
+    choice_keeps_focus("Lock: Random text", "Lock: Delay", editor, "the block editor")
     length = find("Text length", root=editor)
     focus(length)
     key("ctrl+a")
@@ -688,7 +731,7 @@ def filters():
     press(find("Add allowed domains", root=editor))
     find("Remove allowed domain ok.test", root=editor)
     time.sleep(0.5)
-    press(find("Lock: Random text", root=editor))
+    choice_keeps_focus("Lock: Random text", "Lock: Delay", editor, "the filter editor")
     focus(find("Text length", root=editor))
     key("ctrl+a")
     type_text("12")
@@ -745,6 +788,46 @@ def filters():
     gone("Switch Ads")
     ok("the filter is switched off and deleted after a confirmation, as cornctl shows")
     section(1, "Blocks")
+
+
+def script_app_asks():
+    """An entry started by a script that isn't one of the few known apps' adds no rule, even when the script only
+    `exec`s a program of its own: the chooser marks it, and choosing it says that a rule would close nothing and offers
+    a running app or the executable."""
+    home = os.path.expanduser("~")
+    os.makedirs(f"{home}/scriptapp", exist_ok=True)
+    shutil.copy("/usr/bin/true", f"{home}/scriptapp/scriptapp")
+    script = f"{home}/.local/bin/corn-scriptapp"
+    os.makedirs(os.path.dirname(script), exist_ok=True)
+    with open(script, "w") as f:
+        f.write(f'#!/bin/sh\nexec {home}/scriptapp/scriptapp "$@"\n')
+    os.chmod(script, 0o755)
+    apps = os.path.expanduser("~/.local/share/applications")
+    os.makedirs(apps, exist_ok=True)
+    with open(f"{apps}/corn-scriptapp.desktop", "w") as f:
+        f.write(f"[Desktop Entry]\nType=Application\nName=Script App\nExec={script} %U\n")
+    press(find("Edit Gęś żółć"))
+    editor = find("Edit Block", role="dialog")
+    press(find("Add App", role="button", root=editor))
+    chooser = find("Add App", role="dialog")
+    focus(find("Search apps", root=chooser))
+    type_text("Script App")
+    row = find("Script App", role="list item", root=chooser)
+    caption = f"{script}: a rule would close nothing, "
+    if not [line for line in labels() if line.startswith(caption)]:
+        fail(f"the chooser doesn't mark the script's entry: {[line for line in labels() if 'corn-scriptapp' in line]}")
+    click(row)
+    problem = until(lambda: says("Script App starts through a script, so a rule for it would close nothing"),
+                    "the editor to say the script's rule would close nothing")
+    if "Add Running App" not in problem[0]:
+        fail(f"the editor doesn't offer a running app: {problem[0]}")
+    if find_now(lambda n: (n.get_name() or "").startswith("Remove app") and showing(n), editor):
+        fail("the script's entry added a rule")
+    key("Escape")
+    until(lambda: not find_now(lambda n: n.get_role_name() == "dialog" and showing(n)), "the editor to close")
+    if "scriptapp" in cornctl("list").stdout:
+        fail(f"cornctl lists a rule for the script app: {cornctl('list').stdout}")
+    ok("an app started by a script it doesn't know adds no rule: the chooser and the editor say so and offer the rest")
 
 
 def not_browsers():
