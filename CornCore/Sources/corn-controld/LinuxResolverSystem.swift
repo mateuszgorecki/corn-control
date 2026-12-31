@@ -254,10 +254,9 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
             // nothing where the user set that up himself.
             guard bringBackResolved() else { throw ResolverFailure("systemd-resolved didn't come back up after a restart") }
         }
-        if active(Self.resolved) {
-            try giveBackLinks()
-            run(Self.resolvectl, "flush-caches")
-        }
+        let up = active(Self.resolved)
+        try giveBackLinks(resolvedUp: up)
+        if up { run(Self.resolvectl, "flush-caches") }
     }
 
     /// Restarts systemd-resolved, and starts it once more if it isn't up after that; returns whether it is up.
@@ -302,10 +301,11 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
 
     /// Gives the cleared links their DNS back where the same link is still there and nothing set its DNS again
     /// since (NetworkManager does for its own connections once its drop-in is gone), then forgets them. A link that
-    /// went and came back (a VPN that reconnected) gets its DNS from whoever brings it up.
-    private func giveBackLinks() throws {
+    /// went and came back (a VPN that reconnected) gets its DNS from whoever brings it up; with systemd-resolved
+    /// down there is nothing to give back to, and they are only forgotten.
+    private func giveBackLinks(resolvedUp: Bool = true) throws {
         guard FileManager.default.fileExists(atPath: clearedLinks.path) else { return }
-        let present = ResolvectlLinks.parse(resolvectlOutput("dns"))
+        let present = resolvedUp ? ResolvectlLinks.parse(resolvectlOutput("dns")) : [:]
         for link in savedLinks() {
             guard let now = present[link.index], now.name == link.name, now.values.isEmpty else { continue }
             let index = String(link.index)

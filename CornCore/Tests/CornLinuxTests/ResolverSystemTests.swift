@@ -811,6 +811,21 @@ struct LinuxWorld {
         #expect(g.isDown && w.host.links[5]! == FakeHost.vpnLink)
     }
 
+    @Test func clearedLinksDontKeepTakingDownDueWhileResolvedIsDown() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.links[5] = FakeHost.vpnLink
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        // The drop-ins went, and systemd-resolved was stopped and won't start.
+        try FileManager.default.removeItem(at: w.system.resolvedDropIn)
+        try FileManager.default.removeItem(at: w.system.networkManagerDropIn)
+        w.host.active.remove(LinuxResolverSystem.resolved)
+        w.host.failing = ["systemctl start systemd-resolved", "systemctl restart systemd-resolved"]
+        g.reconcile(settings: nil, at: t0 + 30)
+        #expect(g.isDown && w.read(w.system.clearedLinks) == nil)
+    }
+
     @Test func aLinkThatGotItsDNSAgainOrWentIsLeftAlone() throws {
         let w = try LinuxWorld()
         defer { w.remove() }
