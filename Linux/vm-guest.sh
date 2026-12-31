@@ -61,6 +61,14 @@ pid_of() { systemctl show -p MainPID --value "$1"; }
 # The resolver runs under a main process other than $1.
 new_resolver_pid() { local p; p=$(pid_of corn-control-dns); [ "$p" != 0 ] && [ "$p" != "$1" ]; }
 not_running() { ! resolver_running; }
+no_way_out() { status | grep -q '^resolver: failed: .*no way out'; }
+in_place() { table && dropins && global_local; }
+# With no way out: the firewall's table and both drop-ins, removed, come back at a guard pass.
+offline_repairs() {
+  nft delete table inet corn_control
+  rm -f /etc/systemd/resolved.conf.d/zz-corn-control.conf /etc/NetworkManager/conf.d/zz-corn-control.conf
+  within 45 in_place
+}
 # The whole of `resolvectl dns` (every link) is as recorded before the daemon came.
 dns_as_before() { diff <(resolvectl dns) /root/baseline-dns-all.txt >/dev/null; }
 # Freezes the daemon and the commands it runs (SIGSTOP to its whole unit), so the next check sees where it stopped.
@@ -577,8 +585,21 @@ EOF
     bash -c "dig +time=3 +tries=1 @127.0.0.1 corn-control-probe.test A | grep -q 'status: NXDOMAIN'"
   sleep 100
   check "offline for more than three passes: the resolver was not restarted" [ "$(pid_of corn-control-dns)" = "$online" ]
+  check "offline: our table and drop-ins removed are back within the guard interval" offline_repairs
+  # Without any address (Wi-Fi off), systemd-resolved itself says there is no network. The link changed, so the daemon
+  # asks its upstream at once and says why names don't resolve.
   nft delete table inet vmtest
   check "back online: names resolve (caches flushed)" within 60 fresh_resolves "$free"
+  check "and status says running" within 60 resolver_running
+  nmcli connection down "$conn" >/dev/null 2>&1
+  check "the network link down: status says there is no way out" within 100 no_way_out
+  status | sed -n '/^resolver/s/^/note: /p'
+  check "the network link down: our table and drop-ins removed are back within the guard interval" offline_repairs
+  check "and the block's domain doesn't resolve" blocked_now
+  status | sed -n '/^resolver/s/^/note: /p'
+  nmcli connection up "$conn" >/dev/null 2>&1
+  check "the network link up again: names resolve (caches flushed)" within 90 fresh_resolves "$free"
+  check "and status says running again" within 60 resolver_running
 
   step "uninstall"
   check "uninstall finishes (cooldown 20 s)" uninstall
