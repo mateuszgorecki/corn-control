@@ -135,6 +135,153 @@ json_edit() { python3 -c 'import json, sys; p = sys.argv[1]; d = json.load(open(
 # A real browser, headless, says which policies are active (Linux/vm-policies.py), as the owner.
 browser_policies() { as_owner python3 /usr/local/lib/vm-policies.py "$@"; }
 
+# --- a VPN as NetworkManager makes one (WireGuard), with its DNS servers on its link for every domain ---
+vpn=wgvpn               # the connection and its link
+vpn_answer=10.99.0.99   # the VPN's DNS server answers every name with this
+vpn_up() { nmcli connection up "$vpn" >/dev/null 2>&1; }
+vpn_down() { nmcli connection down "$vpn" >/dev/null 2>&1; }
+# What systemd-resolved has on the VPN's link: servers, domains, default route.
+vpn_link() { resolvectl dns "$vpn"; resolvectl domain "$vpn"; resolvectl default-route "$vpn"; } 2>&1
+# A VPN client that hands its servers to systemd-resolved itself: both of them, `~.` and the default route.
+vpn_push() { resolvectl dns "$vpn" 10.99.0.1 fd99::1 && resolvectl domain "$vpn" '~.' && resolvectl default-route "$vpn" yes; }
+# The VPN has its DNS: both servers and `~.` on its link, and names resolve through its server (resolvectl and the stub).
+vpn_dns() {
+  resolvectl dns "$vpn" 2>/dev/null | grep -q ' 10\.99\.0\.1' && resolvectl dns "$vpn" | grep -q 'fd99::1' \
+    && resolvectl domain "$vpn" | grep -q '~\.' && [ "$(v4_resolved "$free")" = "$vpn_answer" ] && [ "$(v4_stub "$free")" = "$vpn_answer" ]
+}
+# $1 resolves through resolvectl and the stub, and not to the VPN's answer.
+ours_answers() { local a b; a=$(v4_resolved "$1"); b=$(v4_stub "$1"); [ -n "$a" ] && [ -n "$b" ] && [ "$a" != "$vpn_answer" ] && [ "$b" != "$vpn_answer" ]; }
+# Filtering with a VPN around: systemd-resolved asks only 127.0.0.1 globally, the table and drop-ins are there, the
+# block's domain doesn't resolve and another domain resolves through the resolver, not the VPN's server.
+vpn_filtering() { global_local && dropins && table && blocked_now && ours_answers "$free"; }
+vpn_explain() {
+  local part
+  for part in resolver_running table dropins global_local blocked_now "ours_answers $free"; do
+    $part && echo "note: yes: $part" || echo "note: NO: $part"
+  done
+  { resolvectl dns; resolvectl domain; status | grep -E '^(resolver|uninstall)'; } 2>&1 | sed 's/^/note: /'
+  journal corn-controld 12
+}
+vpn_check() { if within "$2" vpn_filtering; then ok "$1"; else fail "$1"; vpn_explain; fi; }
+# The block's domain stays unresolved for $1 seconds, looked at every 2 s.
+stays_blocked() { local end=$((SECONDS + $1)); while [ $SECONDS -lt $end ]; do blocked_now || return 1; sleep 2; done; }
+# The pin stays for $1 seconds: drop-ins there, 127.0.0.1 only, the block's domain unresolved.
+pin_stays() { local end=$((SECONDS + $1)); while [ $SECONDS -lt $end ]; do dropins && global_local && blocked_now || return 1; sleep 2; done; }
+status_running() { status | grep -qx 'resolver: running'; }
+pinned_ours() { global_local && dropins && table && ours_answers "$free"; }
+
+vpn_steps() {
+  step "a VPN with DNS for every domain on its link, before the filters (two network namespaces)"
+  ip netns add vpnpeer
+  ip link add vvpn0 type veth peer name vvpn1
+  ip link set vvpn1 netns vpnpeer
+  nmcli device set vvpn0 managed no >/dev/null 2>&1
+  ip addr add 10.97.0.1/24 dev vvpn0 && ip link set vvpn0 up
+  ip -n vpnpeer addr add 10.97.0.2/24 dev vvpn1 && ip -n vpnpeer link set vvpn1 up && ip -n vpnpeer link set lo up
+  wg genkey >/root/wg-c.key; wg pubkey </root/wg-c.key >/root/wg-c.pub
+  wg genkey >/root/wg-d.key; wg pubkey </root/wg-d.key >/root/wg-d.pub
+  ip -n vpnpeer link add wgpeer type wireguard
+  ip netns exec vpnpeer wg set wgpeer listen-port 51820 private-key /root/wg-d.key peer "$(cat /root/wg-c.pub)" allowed-ips 10.99.0.2/32,fd99::2/128
+  ip -n vpnpeer addr add 10.99.0.1/24 dev wgpeer && ip -n vpnpeer addr add fd99::1/64 dev wgpeer nodad && ip -n vpnpeer link set wgpeer up
+  ip netns exec vpnpeer dnsmasq --no-resolv --no-hosts --bind-interfaces --listen-address=10.99.0.1 --listen-address=fd99::1 \
+    --address=/#/$vpn_answer --pid-file=/root/dnsmasq-vpn.pid
+  cat >/root/$vpn.conf <<EOF
+[Interface]
+PrivateKey = $(cat /root/wg-c.key)
+Address = 10.99.0.2/24, fd99::2/64
+DNS = 10.99.0.1, fd99::1
+
+[Peer]
+PublicKey = $(cat /root/wg-d.pub)
+Endpoint = 10.97.0.2:51820
+AllowedIPs = 10.99.0.0/24, fd99::/64
+PersistentKeepalive = 5
+EOF
+  nmcli connection import type wireguard file "/root/$vpn.conf" >/dev/null
+  # Every domain through the VPN's servers, as the VPN app's connection has it.
+  nmcli connection modify "$vpn" ipv4.dns-search '~.' ipv6.dns-search '~.' ipv4.dns-priority -50 ipv6.dns-priority -50
+  vpn_up
+  check "the VPN's tunnel works" within 20 ping -c1 -W2 10.99.0.1
+  check "before the filters the VPN's link has its servers and every domain, and names resolve through it" within 20 vpn_dns
+  vpn_link | sed 's/^/note: vpn link before: /'
+
+  step "the filters switched on while the VPN is up"
+  as_owner cornctl uninstall --cancel >/dev/null 2>&1
+  check "Adult and Protection switched on with the VPN up" filters_on
+  check "the resolver runs (internet: upstream)" within 240 resolver_running
+  check "with the VPN up, DNS gets pinned: only 127.0.0.1, other names through the resolver" within 60 pinned_ours
+  vpn_link | sed 's/^/note: vpn link pinned: /'
+
+  step "the last filter switched off while the VPN is up"
+  as_owner cornctl filters disable Adult >/dev/null 2>&1
+  as_owner cornctl filters disable Protection >/dev/null 2>&1
+  check "the drop-ins go once the cooldown is over (20 s)" within 120 bash -c "! [ -e /etc/systemd/resolved.conf.d/zz-corn-control.conf ] && ! [ -e /etc/NetworkManager/conf.d/zz-corn-control.conf ]"
+  check "the VPN's link has its servers and every domain back, and names resolve through it" within 60 vpn_dns
+  vpn_dns || vpn_link | sed 's/^/note: vpn link after: /'
+
+  step "filters and the block switched on while the VPN is up"
+  setup_again
+  vpn_check "with the VPN up, the block's domain doesn't resolve and other names resolve through the resolver" 240
+
+  step "the VPN goes down, comes up and reconnects while DNS is pinned"
+  vpn_down
+  vpn_check "the VPN down: still filtering" 30
+  vpn_up
+  vpn_check "the VPN up again: still filtering" 30
+  vpn_push
+  resolvectl flush-caches
+  vpn_check "the VPN's servers (one IPv6) pushed into its link for every domain with the default route: still filtering" 30
+  vpn_link | sed 's/^/note: vpn link pushed: /'
+  nmcli connection up "$vpn" >/dev/null 2>&1
+  vpn_push
+  vpn_check "the VPN reconnected and pushed again: still filtering" 30
+  check "ufw stays on" bash -c 'ufw status | grep -q "Status: active"'
+
+  step "a kill switch: a dummy link with DNS ::1 for every domain and the default route, for a while"
+  nmcli connection add type dummy ifname kswitch0 con-name kswitch ipv4.method manual ipv4.addresses 100.85.0.1/24 \
+    ipv4.gateway 100.85.0.2 ipv4.route-metric 10 ipv6.method manual ipv6.addresses fd85::1/64 ipv6.gateway fd85::2 \
+    ipv6.route-metric 10 ipv6.dns ::1 ipv6.dns-search '~.' >/dev/null
+  nmcli connection up kswitch >/dev/null 2>&1
+  resolvectl dns kswitch0 ::1; resolvectl domain kswitch0 '~.'; resolvectl default-route kswitch0 yes
+  resolvectl flush-caches
+  check "with the kill switch, the block's domain never resolves" stays_blocked 40
+  check "with no way out, status says why" within 70 bash -c "runuser -u $owner -- cornctl status | grep -q '^resolver: failed: .*no way out'"
+  status | sed -n '/^resolver/s/^/note: /p'
+  check "with the kill switch, the pin stays" pin_stays 4
+  nmcli connection delete kswitch >/dev/null 2>&1
+  vpn_check "the kill switch gone: filtering again by itself" 90
+  check "and status says running again" within 70 status_running
+
+  step "/etc/resolv.conf as a plain file naming 127.0.0.53, rewritten while the daemon runs"
+  printf '# Generated by a VPN app (synthetic)\nnameserver 127.0.0.53\noptions edns0 trust-ad\n' >/root/resolv-plain.conf
+  cp /root/resolv-plain.conf /etc/resolv.conf.new && mv -f /etc/resolv.conf.new /etc/resolv.conf
+  check "a plain file replaced the link: the pin stays for a guard pass" pin_stays 40
+  check "and status says running" status_running
+  status | sed -n '/^resolver/s/^/note: /p'
+  vpn_check "and filtering" 10
+  for i in 1 2 3; do cp /root/resolv-plain.conf /etc/resolv.conf.new && mv -f /etc/resolv.conf.new /etc/resolv.conf; sleep 1; done
+  # In place: truncated, then written again; held empty for more than a guard pass so a pass sees it so.
+  : >/etc/resolv.conf
+  check "rewritten in place (empty for a while): the pin stays" pin_stays 40
+  cat /root/resolv-plain.conf >/etc/resolv.conf
+  check "and written again: status says running within a guard pass" within 40 status_running
+  status | sed -n '/^resolver/s/^/note: /p'
+  vpn_check "and filtering" 30
+
+  step "uninstall while the VPN is up"
+  ln -sfn /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+  nmcli connection up "$vpn" >/dev/null 2>&1
+  check "uninstall with the VPN up finishes" uninstall
+  check "the VPN's link has its servers and every domain back, and names resolve through it" within 60 vpn_dns
+  vpn_dns || vpn_link | sed 's/^/note: vpn link after: /'
+  check "ufw is still on" bash -c 'ufw status | grep -q "Status: active"'
+  nmcli connection delete "$vpn" >/dev/null 2>&1
+  kill "$(cat /root/dnsmasq-vpn.pid)" 2>/dev/null
+  ip netns del vpnpeer; ip link del vvpn0 2>/dev/null
+  check "without the VPN every link's DNS servers are as before (resolvectl dns)" within 30 dns_as_before
+  dns_as_before || diff <(resolvectl dns) /root/baseline-dns-all.txt | sed 's/^/note: /'
+}
+
 if [ "$phase" = phase1 ]; then
   step "preparing the live session"
   # systemd-resolved as on the target laptop, with the stub in /etc/resolv.conf.
@@ -437,6 +584,8 @@ EOF
   policies_as_before || diff <(policy_tree) /root/policies-before.txt | sed 's/^/note: /'
   check "ufw is still on" bash -c 'ufw status | grep -q "Status: active"'
   check "the resolver unit is not enabled" bash -c '[ "$(systemctl is-enabled corn-control-dns.service)" != enabled ]'
+
+  vpn_steps
 
   step "an existing drop-in folder keeps its mode when the daemon starts"
   chmod 0775 /etc/systemd/resolved.conf.d
