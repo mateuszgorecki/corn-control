@@ -1,0 +1,55 @@
+# Maintainer: Mateusz Górecki
+#
+# Packs the programs Linux/build-package.sh built; run that script, not makepkg: compiling needs the Swift toolchain,
+# which Arch doesn't have. It sets CORN_VERSION, CORN_PKGREL and CORN_STAGE (a folder with bin/ and Linux/).
+pkgname=corn-control
+pkgver=${CORN_VERSION:?run Linux/build-package.sh}
+pkgrel=${CORN_PKGREL:-1}
+pkgdesc='Blocks sites and apps on a schedule, with locks and DNS filters'
+arch=('x86_64')
+url='https://github.com/mateuszgorecki/corn-control'
+license=('MIT')
+# Swift's runtime is inside the programs. The names with .so get the version the programs link to.
+depends=(
+  'glibc' 'libgcc' 'libstdc++' 'libxml2.so' 'libcurl.so' 'libdbus-1.so'
+  # the window
+  'libgtk-4.so' 'libadwaita-1.so' 'glib2' 'pango' 'cairo' 'harfbuzz' 'gdk-pixbuf2' 'graphene' 'vulkan-icd-loader'
+  'hicolor-icon-theme'
+  # the DNS filters and the firewall: programs the daemon runs (ss is iproute2's)
+  'dnscrypt-proxy' 'nftables' 'iproute2' 'systemd'
+  # the agent: the accessibility bus it reads browsers over
+  'at-spi2-core'
+  # the setup, removal and rescue scripts (runuser and nsenter are util-linux's)
+  'bash' 'coreutils' 'grep' 'sed' 'util-linux'
+)
+optdepends=(
+  'hyprland: the agent closes single tabs only there (elsewhere the browser)'
+  'networkmanager: the DNS filters hold with its VPN connections'
+)
+options=('!debug' 'strip')
+install=corn-control.install
+
+package() {
+  local linux=$CORN_STAGE/Linux name
+  for name in corn-controld cornctl corn-control-agent corn-control; do
+    install -Dm755 "$CORN_STAGE/bin/$name" "$pkgdir/usr/bin/$name"
+  done
+  install -Dm755 "$linux/corn-control-setup.sh" "$pkgdir/usr/bin/corn-control-setup"
+  install -Dm755 "$linux/corn-control-release.sh" "$pkgdir/usr/lib/corn-control/release"
+
+  # The units name the paths of an installation by hand, /usr/local.
+  install -d "$pkgdir"/usr/lib/systemd/{system/multi-user.target.wants,user}
+  for name in corn-controld corn-control-dns corn-control-rescue; do
+    sed 's|^\(ExecStart=\)/usr/local/|\1/usr/|' "$linux/$name.service" >"$pkgdir/usr/lib/systemd/system/$name.service"
+  done
+  sed 's|^\(ExecStart=\)/usr/local/|\1/usr/|' "$linux/corn-control-agent.service" >"$pkgdir/usr/lib/systemd/user/corn-control-agent.service"
+  chmod 644 "$pkgdir"/usr/lib/systemd/{system,user}/*.service
+  # On in every boot, also where the daemon is disabled; it does nothing while DNS isn't pinned.
+  ln -s ../corn-control-rescue.service "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/corn-control-rescue.service"
+
+  install -Dm644 "$linux/60-corn-control.conf" "$pkgdir/usr/lib/environment.d/60-corn-control.conf"
+  install -Dm644 "$linux/corn-control-dns.hook" "$pkgdir/usr/share/libalpm/hooks/corn-control-dns.hook"
+  install -Dm644 "$linux/pl.mateusz.corncontrol.desktop" -t "$pkgdir/usr/share/applications"
+  install -Dm644 "$linux"/pl.mateusz.corncontrol{,-offline}.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+  install -Dm644 "$CORN_STAGE/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

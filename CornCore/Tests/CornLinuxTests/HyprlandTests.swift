@@ -1,6 +1,7 @@
 import CornAgent
 import Foundation
 import Glibc
+import Synchronization
 import Testing
 
 /// A stand-in for Hyprland's request socket (`.socket.sock`) in a temporary runtime folder: one request per
@@ -16,24 +17,10 @@ final class FakeHyprland: @unchecked Sendable {
     var requests: [String] { lock.withLock { log } }
 
     init(reply: @escaping @Sendable (String) -> String?) throws {
-        // Short: a socket path has to fit in 108 bytes.
-        var template = Array("/tmp/corn-hypr-XXXXXX".utf8CString)
-        guard let dir = mkdtemp(&template) else { throw HyprlandError("no temporary folder") }
-        runtime = String(cString: dir)
+        runtime = try TestSocket.folder().path
         let folder = "\(runtime)/hypr/\(signature)"
         try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
-        fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let bytes = Array((folder + "/.socket.sock").utf8)
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            raw.copyBytes(from: bytes)
-            raw[bytes.count] = 0
-        }
-        let bound = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
-        }
-        guard bound == 0, listen(fd, 8) == 0 else { throw HyprlandError("can't listen") }
+        fd = try TestSocket.listen(at: folder + "/.socket.sock", backlog: 8)
         let listener = fd
         Thread.detachNewThread { [self] in
             while true {
@@ -144,6 +131,31 @@ final class FakeHyprland: @unchecked Sendable {
         #expect(try hyprland.activeWindow() == nil)
         try hyprland.setEnvironment(["GNOME_ACCESSIBILITY": "1"])
         #expect(fake.requests.last == "eval hl.env(\"GNOME_ACCESSIBILITY\", \"1\")")
+    }
+
+    @Test func aHyprlandBusyAtLoginIsGivenTheEnvironmentAtALaterLook() throws {
+        let busy = Mutex(true)
+        let fake = try FakeHyprland { _ in busy.withLock { $0 } ? nil : "ok" }
+        let hyprland = HyprlandSockets(environment: fake.environment)
+        hyprland.timeout = 0.2
+        var gift = EnvironmentGift()
+        #expect(gift.give(["A": "1", "B": "1"], to: hyprland)?.contains("yet: no answer") == true)
+        // The same reason is logged once.
+        #expect(gift.give(["A": "1", "B": "1"], to: hyprland) == nil)
+        busy.withLock { $0 = false }
+        #expect(gift.give(["A": "1", "B": "1"], to: hyprland) == "Hyprland starts programs with A=1 and B=1 from now on")
+        let asked = fake.requests.count
+        #expect(gift.give(["A": "1", "B": "1"], to: hyprland) == nil)
+        #expect(fake.requests.count == asked)
+    }
+
+    @Test func aHyprlandThatRefusesTheEnvironmentIsAskedOnce() throws {
+        let fake = try FakeHyprland { _ in "unknown request" }
+        let hyprland = HyprlandSockets(environment: fake.environment)
+        var gift = EnvironmentGift()
+        #expect(gift.give(["A": "1"], to: hyprland)?.hasPrefix("can't give Hyprland the accessibility settings: env A") == true)
+        #expect(gift.give(["A": "1"], to: hyprland) == nil)
+        #expect(fake.requests.count == 2)
     }
 
     @Test func aHyprlandThatDoesntAnswerFailsWithinTheTimeout() throws {

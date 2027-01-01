@@ -140,7 +140,11 @@ import Testing
         try FileManager.default.createDirectory(at: root.appendingPathComponent("other"), withIntermediateDirectories: true)
         try await Task.sleep(for: .seconds(InotifyWatch.latency + 0.5))
         #expect(fired.withLock { $0 } == 0)
-        try Data("x".utf8).write(to: bundle.appendingPathComponent("inside"))
+        // Moved in, so it is a single event: a file written in place gives several (created, written, closed), which on
+        // a loaded machine may lie further apart than the latency and then rightly count as two bursts.
+        try FileManager.default.moveItem(at: root.appendingPathComponent("unrelated"), to: bundle.appendingPathComponent("inside"))
+        let end = Date() + 10
+        while fired.withLock({ $0 }) == 0, Date() < end { try await Task.sleep(for: .milliseconds(50)) }
         try await Task.sleep(for: .seconds(InotifyWatch.latency + 0.5))
         #expect(fired.withLock { $0 } == 1)
         withExtendedLifetime(watch) {}

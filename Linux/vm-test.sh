@@ -16,6 +16,11 @@
 #                                       Linux/gtk.Dockerfile), opens it once with synthetic blocks and prints its
 #                                       start time and memory use; then the agent's tray icon on waybar, and
 #                                       shorter on Noctalia (Linux/vm-tray.py), with screenshots of the menu in OUT
+#   Linux/vm-test.sh --package ISO [OUT]  the pacman package's test instead (Linux/vm-package.sh), on a processor
+#                                       without AVX2 (QEMU's SandyBridge): installing, the owner step, an update,
+#                                       removal in every state, and reboots where the daemon or the resolver can't
+#                                       start. Builds the package of HEAD (uncommitted changes aren't in it) twice
+#                                       with Linux/build-package.sh, the second as a newer one; more than an hour
 #
 # Needs Docker, /dev/kvm and a container image with QEMU, named in CORN_QEMU_IMAGE: Arch-based, with qemu-system-x86,
 # edk2-ovmf (OVMF in /usr/share/edk2/x64), e2fsprogs and python. The VM gets 4 GB and 4 CPUs, user-mode networking
@@ -28,8 +33,9 @@ mode=dns
 case "${1:-}" in
   --agent) mode=agent; shift ;;
   --window) mode=window; shift ;;
+  --package) mode=package; shift ;;
 esac
-iso=$(readlink -f "${1:?usage: Linux/vm-test.sh [--agent|--window] ISO [OUT]}")
+iso=$(readlink -f "${1:?usage: Linux/vm-test.sh [--agent|--window|--package] ISO [OUT]}")
 if [ "${CORN_VM_NO_BUILD:-}" = 1 ] && [ -n "${CORN_VM_BEFORE:-}" ]; then
   echo "vm-test: CORN_VM_BEFORE builds the agent of that commit each time; drop CORN_VM_NO_BUILD=1 to use it" >&2
   exit 2
@@ -50,7 +56,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [ "${CORN_VM_NO_BUILD:-}" != 1 ]; then
+packages=$top/CornCore/.build/vm-package
+if [ "$mode" = package ] && [ "${CORN_VM_NO_BUILD:-}" != 1 ]; then
+  rm -rf "$packages/out"
+  for release in 1 2; do
+    CORN_PKGREL=$release CORN_BUILD_CACHE=$packages/build CORN_GTK_IMAGE=$gtk_image "$here/build-package.sh" HEAD "$packages/out" | tail -1
+  done
+fi
+if [ "$mode" != package ] && [ "${CORN_VM_NO_BUILD:-}" != 1 ]; then
   docker run --rm --name "$name-build" --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$top:$top" -w "$top/CornCore" \
     "$swift_image" bash -c 'swift build --scratch-path .build/vm --static-swift-stdlib --product corn-controld &&
                             swift build --scratch-path .build/vm --static-swift-stdlib --product cornctl' | tail -2
@@ -71,9 +84,11 @@ if [ "$mode" = window ] && [ "${CORN_VM_NO_BUILD:-}" != 1 ]; then
   docker run --rm --name "$name-build" --user "$(id -u):$(id -g)" -e HOME=/tmp -e CORN_GTK=1 -v "$top:$top" -w "$top/CornCore" \
     "$gtk_image" swift build -c release --scratch-path .build/vm-gtk --static-swift-stdlib --product corn-control | tail -1
 fi
-bin=$(docker run --rm --name "$name-build" --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$top:$top" -w "$top/CornCore" \
-  "$swift_image" swift build --scratch-path .build/vm --show-bin-path)
-case "$bin" in "$top"/*) ;; *) echo "vm-test: unexpected build folder $bin" >&2; exit 1 ;; esac
+if [ "$mode" != package ]; then
+  bin=$(docker run --rm --name "$name-build" --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$top:$top" -w "$top/CornCore" \
+    "$swift_image" swift build --scratch-path .build/vm --show-bin-path)
+  case "$bin" in "$top"/*) ;; *) echo "vm-test: unexpected build folder $bin" >&2; exit 1 ;; esac
+fi
 if [ "$mode" = window ]; then
   window_bin=$(docker run --rm --name "$name-build" --user "$(id -u):$(id -g)" -e HOME=/tmp -e CORN_GTK=1 -v "$top:$top" -w "$top/CornCore" \
     "$gtk_image" swift build -c release --scratch-path .build/vm-gtk --show-bin-path)
@@ -88,8 +103,14 @@ fi
 
 # What the guest downloads: the executables, the units and its script.
 mkdir -p "$work/payload"
-cp "$bin/corn-controld" "$bin/cornctl" "$here/corn-controld.service" "$here/corn-control-dns.service" \
-  "$here/vm-guest.sh" "$here/vm-policies.py" "$work/payload/"
+cp "$here/vm-dns-lib.sh" "$work/payload/"
+if [ "$mode" = package ]; then
+  cp "$here/vm-package.sh" "$work/payload/"
+  for release in 1 2; do cp "$packages"/out/corn-control-*-$release-x86_64.pkg.tar.zst "$work/payload/package-$release.pkg.tar.zst"; done
+else
+  cp "$bin/corn-controld" "$bin/cornctl" "$here/corn-controld.service" "$here/corn-control-dns.service" \
+    "$here/vm-guest.sh" "$here/vm-policies.py" "$work/payload/"
+fi
 if [ "$mode" = agent ]; then
   cp "$release/corn-control-agent" "$here/corn-control-agent.service" "$here/60-corn-control.conf" "$here/vm-agent.sh" "$work/payload/"
   if [ -n "${CORN_VM_BEFORE:-}" ]; then cp "$work/before/corn-control-agent-before" "$work/payload/"; fi

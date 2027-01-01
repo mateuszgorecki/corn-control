@@ -59,6 +59,8 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
     let uptime: () -> TimeInterval
     /// The network links as they are now (`NetworkLinks.now`); tests use a fake.
     let networkLinks: () -> String
+    /// Where its log lines go; tests read them.
+    var log: (String) -> Void = { say($0) }
     /// Why the last `pinDNS` left something undone although the firewall may load (`protectionGap`).
     private var gap: String?
     /// The last time the upstream answered a fresh name, and the links then; `nil` when the next pass must ask.
@@ -69,6 +71,10 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
     private var giveBackFailures = 0
     /// After this many the links left are forgotten, so an uninstall can't hang on them.
     static let giveUpGivingBackAfter = 3
+    /// When a failed giving back was last logged while DNS protection waits (`takeBackDropIns` runs at every pass).
+    private var giveBackLogged: TimeInterval?
+    /// A link that never takes its DNS back is logged there only this often.
+    static let giveBackLogInterval: TimeInterval = 5 * 60
 
     static let systemctl = "/usr/bin/systemctl"
     static let nft = "/usr/bin/nft"
@@ -287,13 +293,13 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
         }
         // What can't be given back leaves the file there, so taking down stays due (`dnsPinned`) and the next pass tries
         // again, but not forever: an uninstall must end.
-        let left = try giveBackLinks()
-        if left.isEmpty {
+        let failures = tryGivingBackLinks()
+        if failures.isEmpty {
             giveBackFailures = 0
         } else {
             giveBackFailures += 1
             let last = giveBackFailures >= Self.giveUpGivingBackAfter
-            say("can't give links their DNS back (\(left.joined(separator: "; "))); "
+            log("can't give links their DNS back (\(failures.joined(separator: "; "))); "
                 + (last ? "gave up: reconnect the VPN to get its DNS back" : "trying again"))
             if last {
                 try FileManager.default.removeItem(at: clearedLinks)
@@ -414,6 +420,12 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
         return why
     }
 
+    /// `giveBackLinks`, with a list of links that can't be read or saved as one more reason, so it counts as a failed
+    /// try too and an uninstall ends.
+    private func tryGivingBackLinks() -> [String] {
+        do { return try giveBackLinks() } catch { return ["\(clearedLinks.path): \(error)"] }
+    }
+
     /// The `resolvectl` commands that bring `link` from what it has now to what it had: none where it has everything,
     /// or anything we wouldn't have left there (then someone else set it). Our own steps go servers, domains, default
     /// route, so ours cut short leave the first ones done and the rest empty.
@@ -498,8 +510,13 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
             guard bringBackResolved() else { throw ResolverFailure("systemd-resolved didn't come back up without the drop-ins") }
         }
         if active(Self.resolved) {
-            let left = try giveBackLinks()
-            if !left.isEmpty { say("can't give links their DNS back yet (\(left.joined(separator: "; "))); trying again") }
+            let failures = tryGivingBackLinks(), now = uptime()
+            if failures.isEmpty {
+                giveBackLogged = nil
+            } else if giveBackLogged.map({ now - $0 >= Self.giveBackLogInterval }) ?? true {
+                giveBackLogged = now
+                log("can't give links their DNS back yet (\(failures.joined(separator: "; "))); trying again")
+            }
         }
         return nm || resolved
     }

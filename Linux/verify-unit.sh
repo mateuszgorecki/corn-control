@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Checks the units in Linux/ with `systemd-analyze verify` without installing anything. The system units
-# (corn-controld.service, corn-control-dns.service) are verified inside a throwaway root holding a copy of the host's
-# system units and placeholder executables at the units' ExecStart and ExecStartPre paths (verify insists they
-# exist). The user unit (corn-control-agent.service) is verified with --user from a copy whose ExecStart points to a
-# placeholder in that root (verify takes no root for user units). The environment.d file must hold only KEY=value
-# lines. Exit 0 = all accepted.
+# (corn-controld.service, corn-control-dns.service, corn-control-rescue.service) are verified inside a throwaway root
+# holding a copy of the host's system units and placeholder executables at the units' ExecStart and ExecStartPre paths
+# (verify insists they exist). The user unit (corn-control-agent.service) is verified with --user from a copy whose
+# ExecStart points to a placeholder in that root (verify takes no root for user units). The environment.d file must
+# hold only KEY=value lines. Exit 0 = all accepted.
 set -euo pipefail
 here=$(dirname "$(readlink -f "$0")")
 root=$(mktemp -d "${TMPDIR:-/tmp}/corn-control-unit.XXXXXX")
@@ -12,7 +12,7 @@ trap 'rm -rf "$root"' EXIT
 mkdir -p "$root/etc/systemd/system" "$root/usr/lib/systemd"
 cp -r /usr/lib/systemd/system "$root/usr/lib/systemd/"
 failed=0
-for name in corn-controld.service corn-control-dns.service; do
+for name in corn-controld.service corn-control-dns.service corn-control-rescue.service; do
   unit=$here/$name
   for exec_path in $(sed -n 's/^ExecStart\(Pre\)\{0,1\}=[-+!@:]*\([^ ]*\).*/\2/p' "$unit"); do
     mkdir -p "$root$(dirname "$exec_path")"

@@ -126,20 +126,13 @@ final class LinuxAgent {
     /// The settings browsers need to show their pages over AT-SPI (`AccessibilitySettings`); the Chromium switch
     /// can't be given this way (see `Linux/README.md`).
     static let accessibilityEnvironment: KeyValuePairs = ["GNOME_ACCESSIBILITY": "1", "ACCESSIBILITY_ENABLED": "1"]
-    private var environmentGiven: String?
+    private var environmentGift = EnvironmentGift()
 
-    /// Gives a Hyprland instance the accessibility settings once (again after it restarted), for the browsers it
-    /// starts from then on. `environment.d` gives them to the programs the user's systemd starts.
+    /// Gives a Hyprland instance the accessibility settings (`EnvironmentGift`), for the browsers it starts from then
+    /// on. `environment.d` gives them to the programs the user's systemd starts.
     private func giveEnvironment() {
-        guard let compositor, let folder = compositor.folder(), folder != environmentGiven else { return }
-        do {
-            try compositor.setEnvironment(Self.accessibilityEnvironment)
-            environmentGiven = folder
-            say("\(compositor.name) starts programs with GNOME_ACCESSIBILITY=1 and ACCESSIBILITY_ENABLED=1 from now on")
-        } catch {
-            environmentGiven = folder
-            say("can't give \(compositor.name) the accessibility settings: \(error)")
-        }
+        guard let compositor, let line = environmentGift.give(Self.accessibilityEnvironment, to: compositor) else { return }
+        say(line)
     }
 
     private func refreshActive() {

@@ -153,22 +153,11 @@ final class FakeBus: DBusLink, @unchecked Sendable {
     @Test func aBusThatNeverAnswersTheConnectionGivesUpAtTheDeadline() throws {
         // A real socket that accepts connections and never says a word: libdbus's handshake and registration
         // must not wait past the deadline.
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-bus-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dir = try TestSocket.folder()
         defer { try? FileManager.default.removeItem(at: dir) }
         let path = dir.appendingPathComponent("bus").path
-        let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
-        #expect(fd >= 0)
+        let fd = try TestSocket.listen(at: path, backlog: 4)
         defer { close(fd) }
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutableBytes(of: &address.sun_path) { raw in
-            for (i, byte) in path.utf8.enumerated() { raw[i] = byte }
-        }
-        let bound = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
-        }
-        #expect(bound == 0 && listen(fd, 4) == 0)
         let started = Date()
         #expect(throws: DBusFailure.self) { try DBusConnection.open(address: "unix:path=\(path)", until: started.addingTimeInterval(0.3)) }
         #expect(Date().timeIntervalSince(started) < 1.5)
@@ -177,19 +166,11 @@ final class FakeBus: DBusLink, @unchecked Sendable {
     @Test func connectionsToTheSameBusMayBeUnderWaySideBySide() throws {
         // A socket that accepts and never answers: both handshakes are under way at once, and both end by the
         // deadline for that reason (no handshake), not because one was refused as still hanging.
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-bus-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dir = try TestSocket.folder()
         defer { try? FileManager.default.removeItem(at: dir) }
         let path = dir.appendingPathComponent("bus").path
-        let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+        let fd = try TestSocket.listen(at: path, backlog: 8)
         defer { close(fd) }
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutableBytes(of: &address.sun_path) { raw in for (i, b) in path.utf8.enumerated() { raw[i] = b } }
-        let bound = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
-        }
-        #expect(bound == 0 && listen(fd, 8) == 0)
         let errors = Locked<[String]>([])
         DispatchQueue.concurrentPerform(iterations: 4) { _ in
             do { _ = try DBusConnection.open(address: "unix:path=\(path)", until: Date().addingTimeInterval(0.5)) } catch {
@@ -203,31 +184,16 @@ final class FakeBus: DBusLink, @unchecked Sendable {
 
     @Test func aBusWhoseSocketDoesntTakeTheConnectionGivesUpAtTheDeadline() throws {
         // A socket that never accepts, its listen queue full: libdbus's connect itself blocks.
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-bus-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dir = try TestSocket.folder()
         defer { try? FileManager.default.removeItem(at: dir) }
         let path = dir.appendingPathComponent("bus").path
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutableBytes(of: &address.sun_path) { raw in
-            for (i, byte) in path.utf8.enumerated() { raw[i] = byte }
-        }
-        func connecting(_ fd: Int32) -> Int32 {
-            withUnsafePointer(to: &address) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
-            }
-        }
-        let listener = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
-        let bound = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
-        }
-        #expect(bound == 0 && listen(listener, 0) == 0)
+        let listener = try TestSocket.listen(at: path, backlog: 0)
         var fillers: [Int32] = []
         defer { for fd in fillers { close(fd) } }
         for _ in 0 ..< 8 {
             let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue) | Int32(SOCK_NONBLOCK.rawValue), 0)
             fillers.append(fd)
-            if connecting(fd) != 0 { break }
+            if try TestSocket.call(path, { connect(fd, $0, $1) }) != 0 { break }
         }
         let started = Date()
         #expect(throws: DBusFailure.self) { try DBusConnection.open(address: "unix:path=\(path)", until: started.addingTimeInterval(0.3)) }

@@ -103,7 +103,39 @@ public enum Hyprland {
 
 public struct HyprlandError: Error, CustomStringConvertible {
     public var description: String
-    public init(_ description: String) { self.description = description }
+    /// Hyprland answered and refused: asking again won't change that, unlike after no answer.
+    public var refused: Bool
+    public init(_ description: String, refused: Bool = false) {
+        self.description = description
+        self.refused = refused
+    }
+}
+
+/// Gives a compositor's instance environment variables once, and again to the next instance. One that doesn't answer
+/// (Hyprland is busy while the session starts) is asked again at the next `give`; one that refuses isn't.
+public struct EnvironmentGift {
+    private var settled: String?
+    private var logged: String?
+
+    public init() {}
+
+    /// Tries it where it is due. Returns the line to log: that it is done, or why not, each reason once in a row.
+    public mutating func give(_ variables: KeyValuePairs<String, String>, to compositor: HyprlandSockets) -> String? {
+        guard let folder = compositor.folder(), folder != settled else { return nil }
+        do {
+            try compositor.setEnvironment(variables)
+            settled = folder
+            logged = nil
+            let list = variables.map { "\($0.key)=\($0.value)" }.joined(separator: " and ")
+            return "\(compositor.name) starts programs with \(list) from now on"
+        } catch {
+            let refused = (error as? HyprlandError)?.refused == true
+            if refused { settled = folder }
+            let line = "can't give \(compositor.name) the accessibility settings\(refused ? "" : " yet"): \(error)"
+            defer { logged = line }
+            return line == logged ? nil : line
+        }
+    }
 }
 
 /// Hyprland through its sockets: no `hyprctl` process, a connection per request, each bounded by `timeout`. The
@@ -159,7 +191,7 @@ public final class HyprlandSockets: Compositor, @unchecked Sendable {
                 if reply == "ok" { break }
                 replies.append(reply)
             }
-            if replies.count == 2 { throw HyprlandError("env \(key): \(replies.joined(separator: " / "))") }
+            if replies.count == 2 { throw HyprlandError("env \(key): \(replies.joined(separator: " / "))", refused: true) }
         }
     }
 

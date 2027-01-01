@@ -1,0 +1,51 @@
+# corn-control: no dead DNS after a boot. While DNS protection is on, system DNS asks only 127.0.0.1, also after a
+# reboot. Where the daemon that starts the resolver there doesn't come up (disabled, masked, a broken binary, a missing
+# library), or dnscrypt-proxy is gone, this gives system DNS back about 45 s after boot. It is a shell script and needs
+# nothing of corn-controld. It ends as soon as the daemon has run for 20 s, so stopping or killing a daemon that
+# started never drops the pin.
+#
+# The package installs it with the script (/usr/lib/corn-control/release) and starts it at every boot
+# (multi-user.target.wants), also where corn-controld is disabled. It does nothing while DNS isn't pinned.
+#
+# Install by hand (as root): copy corn-control-release.sh to /usr/local/lib/corn-control/release (mode 0755) and this
+# file to /etc/systemd/system, then systemctl enable corn-control-rescue
+
+[Unit]
+Description=corn-control: give system DNS back if the DNS filter can't start
+Documentation=https://github.com/mateuszgorecki/corn-control
+ConditionPathExists=|/etc/systemd/resolved.conf.d/zz-corn-control.conf
+ConditionPathExists=|/etc/NetworkManager/conf.d/zz-corn-control.conf
+After=corn-controld.service systemd-resolved.service NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/corn-control/release boot
+
+# It removes the two drop-ins and the list of cleared links, deletes the firewall table (CAP_NET_ADMIN) and restarts
+# systemd-resolved through systemctl (D-Bus). The store and the drop-in folders are root's, so it needs no other right.
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=-/etc/systemd/resolved.conf.d -/etc/NetworkManager/conf.d -/var/lib/corn-control/resolver
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

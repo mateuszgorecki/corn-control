@@ -8,6 +8,8 @@ With MODE `agent` it runs Linux/vm-agent.sh instead, one phase (A) without a reb
 With MODE `window` it runs Linux/vm-window.sh, one phase (W): the window opened once in a Hyprland session, and the
 agent's tray icon on a status bar; the screen is 1366×768, and a guest line `shot: NAME.png` saves a screenshot to OUT
 (`shot: NAME.ppm`: to the payload's shots/, for the guest to fetch).
+With MODE `package` it runs Linux/vm-package.sh, eight phases with a reboot after each but the last, on QEMU's
+SandyBridge processor (AVX, no AVX2).
 
 Usage: vm-test.py ISO WORK OUT [MODE]   WORK holds overlay.img and payload/ (served to the guest on 10.0.2.2:8099); OUT
 gets console.log. Exit 0 = every phase passed every check.
@@ -34,7 +36,7 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 
 subprocess.run(["cp", OVMF_VARS, f"{work}/vars.fd"], check=True)
 qemu = subprocess.Popen([
-    "qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", "4096", "-machine", "q35",
+    "qemu-system-x86_64", "-enable-kvm", "-cpu", "SandyBridge" if mode == "package" else "host", "-smp", "4", "-m", "4096", "-machine", "q35",
     "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
     "-drive", f"if=pflash,format=raw,file={work}/vars.fd",
     "-drive", f"file={work}/overlay.img,format=raw,if=virtio",
@@ -165,7 +167,7 @@ def run_phase(n, limit, script="vm-guest.sh"):
 
 
 results = []
-phases = 2 if mode == "dns" else 1
+phases = {"dns": 2, "package": 8}.get(mode, 1)
 try:
     boot()
     if mode == "agent":
@@ -174,6 +176,14 @@ try:
     elif mode == "window":
         m = run_phase("W", 3000, "vm-window.sh")
         results.append((int(m.group(1)), int(m.group(2))))
+    elif mode == "package":
+        for n in range(1, phases + 1):
+            if n > 1:
+                boot()
+            m = run_phase(n, 3600, "vm-package.sh")
+            results.append((int(m.group(1)), int(m.group(2))))
+            if n == 1 and "ok: the test's packages installed" not in NOISE.sub("", buf.replace("\r", "")):
+                raise SystemExit("phase 1 stopped early")
     else:
         m = run_phase(1, 3600)
         results.append((int(m.group(1)), int(m.group(2))))

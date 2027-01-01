@@ -9,12 +9,92 @@ It also runs the DNS filters with the macOS presets (on Linux they start off: se
 distribution's `dnscrypt-proxy`, and keeps the
 browsers' policies while DNS protection is on (see below). The agent `corn-control-agent` reads the browsers' tabs in
 a Hyprland session, makes blocked pages go away, counts allowances while the user is there and shows notifications
-(see "The agent"). A package comes later. Until then:
+(see "The agent"). On Arch-based systems it installs as a pacman package.
 
-- migration from the macOS script answers that it is not available on Linux;
-- while the agent doesn't report, every allowance counts as used up, as on macOS.
+- Migration from the macOS script answers that it is not available on Linux.
+- While the agent doesn't report, every allowance counts as used up, as on macOS.
 
-## Build and install
+## The package
+
+### Build and install
+
+```sh
+git clone https://github.com/mateuszgorecki/corn-control && cd corn-control
+Linux/build-package.sh                              # prints the package's path; needs only Docker and the internet
+sudo pacman -U corn-control-*.pkg.tar.zst
+sudo corn-control-setup                             # you are the owner; starts the daemon and the agent
+```
+
+Installing starts nothing and changes nothing: no DNS, no filter, no unit. `corn-control-setup` is the one step after
+it, since a package can't know whose computer it is: it sets the one user besides root the daemon serves (who called
+`sudo`, or `sudo corn-control-setup USER`), enables and starts `corn-controld`, and enables that user's agent. DNS
+still stays as it is until a filter is switched on (see "First start"). Log out and in once afterwards, so browsers
+start with the settings the agent needs to read their tabs.
+
+`Linux/build-package.sh [COMMIT] [OUT]` builds a commit (`HEAD` unless given; uncommitted changes are not in it) in
+containers, without root on the computer that builds: Release programs with Swift's runtime inside, for any x86-64
+processor, also one without AVX2. It checks the programs' instructions (`Linux/check-baseline.py`), their libraries,
+the units' paths and the package with `namcap` (`Linux/check-package.sh`, which explains the warnings that stay).
+What it needs from the distribution are the package's dependencies, `dnscrypt-proxy` and `nftables` among them.
+
+The version is the repository's (`MARKETING_VERSION` in `project.yml`): `0.2.6` for the commit tagged `v0.2.6`,
+`0.2.6.r12.gabc1234` for one 12 commits later, `0.2.7pre.r345.gabc1234` once the version was raised but not tagged.
+pacman orders them that way. `CORN_PKGREL=2` packs the same version again as a newer package.
+
+**Installed by hand before?** Files in `/usr/local` and `/etc/systemd` win over the package's, so an old daemon would
+keep running unnoticed. `pacman -U` names the ones it finds with the command that removes them, `corn-control-setup`
+refuses to go on while they are there, and `corn-control-setup --check` looks again. The same goes for systemd
+drop-ins in `/etc/systemd` and `/run/systemd` that change which program a unit of corn-control starts (`ExecStart`).
+The configuration and the locks stay.
+
+### Update
+
+`sudo pacman -U` with the newer package is all. The daemon and the agent go over to their new programs by themselves,
+within a minute. Blocks, locks and filters hold meanwhile, DNS stays pinned (the resolver isn't restarted), and
+neither the session nor a browser is closed. An open window goes on with its old program until it is closed.
+
+### Remove
+
+`sudo pacman -R corn-control` takes everything down before its files go, whatever state it is in (blocks and filters
+on, a VPN up, a daemon that hangs, is disabled or can't start): the daemon and the agent, the firewall table, the DNS
+drop-ins, a VPN's cleared DNS, the resolver with its cache, and the browser policies. A lock doesn't refuse it: who
+removes packages is root. `/usr/lib/corn-control/release`, a shell script, does it without the daemon.
+
+What it can't give back it names, and the removal goes on: reconnect a VPN it names, and that VPN has its DNS again. An
+original browser policy it can't put back stays in `/var/lib/corn-control/policies`. An empty
+`/etc/systemd/resolved.conf.d` may stay too, since nothing tells who made it.
+
+`/var/lib/corn-control` stays: the configuration, the locks and the statistics. A new installation goes on with them,
+locks included, after `sudo corn-control-setup`. To delete them too: `sudo rm -r /var/lib/corn-control`.
+
+### No dead DNS
+
+While filters are on, system DNS asks only 127.0.0.1, and the pin outlives the daemon: stopping or killing it changes
+nothing about DNS. So that names still resolve when the resolver can't come back:
+
+- **The daemon doesn't start at boot** (disabled, masked, a broken program, a missing library), or `dnscrypt-proxy` is
+  gone: `corn-control-rescue.service` gives system DNS back about 45 s after it started. It runs at every boot in which
+  DNS is pinned, needs nothing of the daemon's, and ends once the daemon has run for 20 s; from then on nothing short
+  of a reboot without the daemon drops the pin.
+- **`dnscrypt-proxy` is forced out** (`pacman -Rdd dnscrypt-proxy`; without `-dd` pacman refuses): a pacman hook gives
+  system DNS back at once. Installed again, the filters come back by themselves.
+- **The daemon runs but hangs**, and nothing answers on 127.0.0.1: the pin stays, also after a boot, because a daemon
+  that runs counts as working. `sudo systemctl restart corn-controld` brings the filters back. If it doesn't, stop the
+  daemon and give DNS back:
+
+  ```sh
+  sudo systemctl disable --now corn-controld
+  sudo /usr/lib/corn-control/release dns
+  ```
+
+- **By hand**: `sudo /usr/lib/corn-control/release dns`. A running daemon pins DNS again within 30 s.
+
+Everything here needs root, and so does getting around it: root can remove the package anyway.
+
+## Building by hand
+
+For work on corn-control itself. The unit files name `/usr/local`, where these commands put the programs; the package
+rewrites them to `/usr`. Remove the package first, or these files win over it.
 
 ```sh
 cd CornCore && swift build -c release --product corn-controld && swift build -c release --product cornctl
@@ -26,8 +106,17 @@ sudo systemctl daemon-reload && sudo systemctl enable --now corn-controld
 cornctl status
 ```
 
+So that a boot without a working daemon doesn't leave DNS dead (see "No dead DNS"):
+
+```sh
+sudo install -Dm 755 ../Linux/corn-control-release.sh /usr/local/lib/corn-control/release
+sudo install -m 644 ../Linux/corn-control-rescue.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable corn-control-rescue
+```
+
 `--set-owner` writes the one user besides root the daemon serves to `/var/lib/corn-control/owner` (root only).
-Configurations exported on macOS import here (`cornctl import --from FILE`).
+Configurations exported on macOS import here (`cornctl import --from FILE`). To take such an installation down, run
+`sudo /usr/local/lib/corn-control/release all` and delete the files.
 
 ## The window
 
@@ -50,7 +139,7 @@ editor keeps a draft until "Save"; closing an editor, or the window (Ctrl+W), wi
 one more client of the daemon, like `cornctl`: the daemon decides what is allowed, the window shows its answers.
 While it is open it asks the daemon for the state every 2 s; closed, it doesn't run at all.
 
-It needs GTK 4 and libadwaita with their headers to build: `sudo pacman -S --needed gtk4 libadwaita` on Arch-based
+The package has it. Built by hand it needs GTK 4 and libadwaita with their headers: `sudo pacman -S --needed gtk4 libadwaita` on Arch-based
 systems, `sudo apt install libgtk-4-dev libadwaita-1-dev` on Debian or Ubuntu. The package builds the window only
 where `/usr/include/libadwaita-1/adwaita.h` exists; `CORN_GTK=1` asks for it anyway (a build then fails without the
 headers) and `CORN_GTK=0` leaves it out.
@@ -86,6 +175,7 @@ say so in the editor.
 | `/etc/systemd/resolved.conf.d/zz-corn-control.conf`, `/etc/NetworkManager/conf.d/zz-corn-control.conf` | the DNS drop-ins while DNS protection is on |
 | `/etc/{firefox,zen}/policies/policies.json`, `/etc/{chromium,brave,opt/chrome,opt/edge}/policies/managed/corn-control.json` | the browser policies while DNS protection is on |
 | `/var/lib/corn-control/policies` | what the daemon needs to put the policy files back: the originals, its last copy, the user's layer, the folders it made |
+| `/usr/lib/corn-control/release`, `corn-control-rescue.service` | give system DNS back without the daemon (see "No dead DNS"), and take everything down for `pacman -R` |
 | `corn-controld --dev DIR` | a dev daemon in the foreground as the current user, store and socket (`DIR/daemon.sock`) in `DIR`; `cornctl --dev DIR` reaches it |
 
 ## Who may connect
@@ -103,9 +193,9 @@ block catches go away, also one caught only by its path or by "everything except
 daemon (`PolicyFeed`) and reports to it regularly; those reports are the agent's heartbeat and say which
 browsers it sees.
 
-### Install
+### Installing it by hand
 
-The agent talks D-Bus through the system's `libdbus-1`, so a native build needs its development files (found with
+The package has it, and `corn-control-setup` enables it. The agent talks D-Bus through the system's `libdbus-1`, so a native build needs its development files (found with
 `pkg-config dbus-1`): part of `dbus` on Arch, `libdbus-1-dev` on Debian and Ubuntu.
 
 ```sh
@@ -120,8 +210,8 @@ cornctl status
 `60-corn-control.conf` gives the session `GNOME_ACCESSIBILITY=1` (Gecko browsers show their pages over AT-SPI only
 with it) and `ACCESSIBILITY_ENABLED=1` (Chromium comes onto the accessibility bus only with it) from the next login.
 For the session already running, the agent sets both in Hyprland itself (`hl.env`, or the `env` keyword of a classic
-configuration), so a browser Hyprland starts from then on has them; a browser started earlier is read only after a
-restart. Chromium shows its pages only with `--force-renderer-accessibility` on its command line; on Arch its launcher
+configuration; it asks again every 5 s while Hyprland is too busy to answer), so a browser Hyprland starts from then on
+has them; a browser started earlier is read only after a restart. Chromium shows its pages only with `--force-renderer-accessibility` on its command line; on Arch its launcher
 reads that from `~/.config/chromium-flags.conf` (one switch per line). The agent never changes a browser's files or a
 package's: a browser started without what it needs counts as unreadable (below), and `cornctl status` and the log say
 what it lacks.
@@ -407,7 +497,8 @@ The filters hold whether a VPN is off, comes up, reconnects, goes down or was up
   NetworkManager hands them over again for its own connections once its drop-in is gone, and the daemon puts back
   what it cleared where the same link is still there and nothing set it since. A step that fails is tried again by
   the next pass or the next start of the daemon; after three tries in a row the daemon gives up, so the uninstall
-  ends, and says so in its log. A VPN that reconnected while DNS was pinned gets its DNS from whoever brings it up;
+  ends, and says so in its log. **Then reconnect that VPN**: until you do, its link has no DNS servers, and names only
+  it knows don't resolve. A VPN that reconnected while DNS was pinned gets its DNS from whoever brings it up;
   if a VPN client of your own doesn't, reconnect it. After an uninstall, also reconnect a VPN whose client keeps its
   link when it disconnects or sets more than servers, domains and the default route on it (DNS over TLS, for
   example): the daemon puts back only those three. The filter with resolver settings (Protection) is always locked,
@@ -563,6 +654,7 @@ session.
   so in the chooser and the editor; and closes the window with an unsaved editor (asked first). With
   `--shots` it leaves screenshots of the list, the editor, the unlock dialog, the filters, the filter editor and the
   statistics, light and dark.
+- `Linux/build-package.sh` checks each package it builds (see "Build and install").
 - `Linux/verify-unit.sh` checks the units (the agent's as a user unit) with `systemd-analyze verify` without
   installing them, and the environment file's lines.
 - `Linux/vm-test.sh ISO [OUT]` is the live test of DNS filters and the firewall on a real systemd system: it boots
@@ -596,6 +688,15 @@ session.
   `CORN_VM_BEFORE=REV` also those of the agent built from `REV`, and checks that the agent uses less of both
   (`CORN_VM_NO_BUILD=1`, which reuses the last build, is refused together with it: that agent is built each time).
   Checks marked "internet" need the guest's network (packages, Zen, the encrypted upstream).
+- `Linux/vm-test.sh --package ISO [OUT]` is the package's live test (`Linux/vm-package.sh`), on a processor without
+  AVX2 (QEMU's `SandyBridge`) and over seven reboots. It builds the package from `HEAD` twice, as release 1 and 2, and
+  checks: files of an installation by hand are named; installing changes nothing; the owner step; each program runs; an
+  update keeps the pin (looked at without a pause), the locked block, the session and an open Firefox; `kill -9` keeps
+  the pin; removal with a block, the filters, a VPN, a browser and the window on, with the daemon frozen, masked or
+  broken, and in the middle of a setup; boots with the daemon killed, disabled, masked, its program garbage, a library
+  missing or `dnscrypt-proxy` gone; `pacman -Rdd dnscrypt-proxy`. After each removal a free name resolves, the links'
+  DNS, nftables, NetworkManager and the browser policies are as before, and nothing is left but
+  `/var/lib/corn-control`, which the next installation goes on with, lock included.
 - `Linux/vm-test.sh --window ISO [OUT]` opens the window once in the same ISO (`Linux/vm-window.sh`, a 1366×768
   screen): its start time and memory, a second start raising it, Ctrl+W ending it. Then the agent's tray icon on
   Waybar (from the repositories, a synthetic configuration with its `tray` module; a stand-in watcher from

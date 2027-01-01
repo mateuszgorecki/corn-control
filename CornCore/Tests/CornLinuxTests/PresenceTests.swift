@@ -131,19 +131,11 @@ func socketPair() -> (Int32, Int32) {
     }
 
     @Test func theWatchReportsActiveAtTheStartThenTheCompositorsWordAndUnknownWhenItGoes() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-wl-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dir = try TestSocket.folder()
         defer { try? FileManager.default.removeItem(at: dir) }
         let path = dir.appendingPathComponent("wayland-1").path
-        let listener = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+        let listener = try TestSocket.listen(at: path, backlog: 1)
         defer { close(listener) }
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutableBytes(of: &address.sun_path) { raw in for (i, b) in path.utf8.enumerated() { raw[i] = b } }
-        let bound = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
-        }
-        #expect(bound == 0 && listen(listener, 1) == 0)
         Thread.detachNewThread {
             let fd = accept(listener, nil, nil)
             guard fd >= 0 else { return }

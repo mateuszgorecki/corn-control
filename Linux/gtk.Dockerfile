@@ -2,6 +2,7 @@
 # Xvfb and xdotool for a screen and input, the AT-SPI bus and its Python bindings to drive the window, GTK for Python
 # (a drag source for the drag-and-drop check), xclip for the clipboard and ImageMagick for screenshots.
 # `CORN_GTK=1` adds the window to the package (see `Package.swift`).
+# The base is Linux/swift.Dockerfile's.
 # Build: docker build -t corn-control-swift:6.4-gtk -f Linux/gtk.Dockerfile Linux
 FROM corn-control-swift:6.4
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
