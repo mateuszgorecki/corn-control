@@ -315,9 +315,22 @@ as_owner cornctl import --from "/home/$owner/agent-config.json" >/dev/null 2>&1 
 check "with the block back it is closed" within 40 bash -c "! kill -0 '$plain_pid' 2>/dev/null"
 
 step "the agent's idle CPU"
-zen "$site/ok/"
-within 60 has_title "OK page — "
-zen_pid=$(main_pid zen-bin)
+# Zen again, for this step and the later ones. A browser that just started and doesn't answer the agent's first reads is
+# closed as unreadable: that says so here, with the agent's reason, and Zen is started once more, so the later checks
+# don't fail for it.
+zen_reads() { zen_pid=$(main_pid zen-bin); [ -n "$zen_pid" ] && status | grep -q "zen-bin (pid $zen_pid): reading its pages"; }
+zen_again() { zen "$site/ok/"; within 60 has_title "OK page — "; within 20 zen_reads; }
+if zen_again; then
+  ok "Zen started again shows its page and is read"
+else
+  fail "Zen started again shows its page and is read"
+  status | grep '(pid ' | sed 's/^/note: status: /'
+  agent_journal | grep -E 'zen-bin|enforced once' | tail -12 | sed 's/^/note: agent: /'
+  journalctl -b --no-pager -o cat -u corn-controld | grep 'closing zen-bin' | tail -3 | sed 's/^/note: daemon: /'
+  windows | sed 's/^/note: window: /'
+  note "load: $(cat /proc/loadavg); zen-bin's processes: $(pgrep -u "$owner" -x zen-bin | tr '\n' ' ')"
+  zen_again
+fi
 note "zen-bin pid $zen_pid"
 sleep 5
 # CPU and context switches (the agent's wake-ups) of the running agent over 60 s; sets $cpu and $wakeups. The CPU time is the
@@ -447,6 +460,7 @@ if measure "News page" 20 10 zen-bin; then ok "the restarted agent makes a block
 step "the agent held down"
 user_ctl kill -s STOP corn-control-agent.service
 held=$(date +%s)
+check "Zen and Chromium are open" bash -c "kill -0 '$zen_pid' '$chrome_pid' 2>/dev/null"
 check "while it is silent the daemon closes Zen (silence limit 60 s)" within 100 bash -c "! kill -0 $zen_pid 2>/dev/null"
 note "Zen closed $(( $(date +%s) - held )) s after the agent stopped"
 check "and Chromium" within 20 bash -c "! kill -0 $chrome_pid 2>/dev/null"
