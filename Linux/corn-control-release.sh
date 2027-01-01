@@ -394,8 +394,30 @@ plain_path() {
   done
 }
 
-# Where the daemon writes file $1 before it renames it into place: a daemon killed in between leaves that.
-unfinished() { echo "$(dirname "$1")/.$(basename "$1").tmp"; }
+# Removes the files a killed daemon had not renamed into place yet. It writes each under a random name that it records
+# in the store before it makes the file (`UnfinishedFiles`), so what such a record names is the daemon's own, also cut
+# off or empty. Anything else stays, and is named: a file without a record under a name like it isn't even looked at.
+release_unfinished() {
+  local record id file
+  for record in "$store"/unfinished/*; do
+    [ -f "$record" ] || continue
+    id=$(basename "$record")
+    file=$(<"$record")
+    if ! [[ $id =~ ^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$ && ${file##*/} = ".corn-control-$id.tmp" ]] || ! plain_path "$file"; then
+      problem "$record names no unfinished file of the daemon's (${file:-it is empty}): left as it is"; continue
+    fi
+    if [ -L "$file" ] || [ -e "$file" ]; then
+      if [ -L "$file" ] || [ ! -f "$file" ] || [ ! -O "$file" ]; then
+        problem "$file isn't the file the daemon was writing: left as it is"; continue
+      fi
+      if ! rm -f "$file"; then problem "can't remove $file"; continue; fi
+    fi
+    rm -f "$record"
+  done
+  # A record that was itself being written: no file was made for it yet.
+  rm -f "$store"/unfinished/.*.tmp
+  if [ -d "$store/unfinished" ]; then rmdir --ignore-fail-on-non-empty "$store/unfinished"; fi
+}
 
 # Puts back every browser policy file the daemon took over, byte for byte and with its mode, or removes it where there
 # was none; then removes the folders the daemon made, where they are empty. What can't be put back is named and stays in
@@ -421,7 +443,6 @@ release_policies() {
     elif [ -f "$originals/$name.none" ]; then
       if ! rm -f "$file"; then problem "can't remove $file"; failed=1; continue; fi
     fi
-    rm -f "$(unfinished "$file")"
     rm -f "$original" "$originals/$name.none" "$policies/$name.json" "$policies/$name.user.json" "$record"
   done
   # A damaged store: an original, or the note that there was none, without the record of its place.
@@ -459,7 +480,7 @@ release_all() {
   release_agents
   release_dns
   # Only here, where the daemon is stopped: a running one may be about to rename them.
-  rm -f "$(unfinished "$resolved_dropin")" "$(unfinished "$nm_dropin")"
+  release_unfinished
   release_policies
   if live; then systemctl clean --what=cache corn-control-dns.service 2>/dev/null; fi
   rm -rf "$root/var/cache/corn-control-dns" "$root/var/cache/private/corn-control-dns" "$root/run/corn-control"

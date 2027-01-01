@@ -41,10 +41,13 @@ public struct PolicyPaths: Hashable, Sendable {
     public var originals: URL
     /// `plist`, or `json` for JSON targets (`PolicyTarget`).
     public var fileExtension: String
+    /// JSON targets: what the daemon is writing beside them.
+    public var unfinished: UnfinishedFiles
 
     public init(store: URL, managed: URL = PolicyPaths.managedPreferences, fileExtension: String = "plist") {
         self.managed = managed
         self.fileExtension = fileExtension
+        unfinished = UnfinishedFiles(store: store)
         directory = store.appendingPathComponent("policies", isDirectory: true)
         originals = directory.appendingPathComponent("originals", isDirectory: true)
     }

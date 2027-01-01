@@ -464,7 +464,10 @@ final class LinuxResolverSystem: ResolverSystem, @unchecked Sendable {
     }
 
     private func write(_ contents: String, to url: URL) throws -> Bool {
-        try GuardedFile.write(Data(contents.utf8), to: url, flags: nil)
+        let data = Data(contents.utf8)
+        if (try? Data(contentsOf: url)) == data { return false }
+        try UnfinishedFiles(store: paths.directory.deletingLastPathComponent()).replace(url, with: data, mode: 0o644)
+        return true
     }
 
     /// Removes `url` if the daemon wrote it; returns whether it did.

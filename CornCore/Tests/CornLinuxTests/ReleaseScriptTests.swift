@@ -369,35 +369,125 @@ import Testing
         #expect(!w.dropInsThere && !w.tableThere)
     }
 
+    /// What a daemon killed while it writes `file` leaves: the record, and the file as far as it came.
+    private func leave(_ contents: String?, of file: URL, in w: World) throws -> URL {
+        let id = UUID()
+        let unfinished = file.deletingLastPathComponent().appendingPathComponent(NewFile.temporaryName(id))
+        let records = UnfinishedFiles(store: w.store).directory
+        try FileManager.default.createDirectory(at: records, withIntermediateDirectories: true)
+        try unfinished.path.write(to: records.appendingPathComponent(id.uuidString), atomically: false, encoding: .utf8)
+        try contents?.write(to: unfinished, atomically: false, encoding: .utf8)
+        return unfinished
+    }
+
     @Test func whatAKilledDaemonHadNotRenamedYetGoes() throws {
         let w = try World()
         defer { w.linux.remove() }
         try w.protect()
         let etc = w.root.appendingPathComponent("etc")
-        for file in [w.linux.system.resolvedDropIn, w.linux.system.networkManagerDropIn, w.usersPolicies,
-                     etc.appendingPathComponent("zen/policies/policies.json")] {
-            let unfinished = file.deletingLastPathComponent().appendingPathComponent(".\(file.lastPathComponent).tmp")
-            try "half".write(to: unfinished, atomically: false, encoding: .utf8)
-        }
+        #expect(!FileManager.default.fileExists(atPath: UnfinishedFiles(store: w.store).directory.path), "nothing is in progress")
+        // Cut off, whole, empty, and killed before the file was made.
+        _ = try leave("# Managed by corn", of: w.linux.system.resolvedDropIn, in: w)
+        _ = try leave(LinuxDNSFiles.networkManager, of: w.linux.system.networkManagerDropIn, in: w)
+        _ = try leave("", of: etc.appendingPathComponent("zen/policies/policies.json"), in: w)
+        _ = try leave(nil, of: w.usersPolicies, in: w)
+        try "/et".write(to: UnfinishedFiles(store: w.store).directory.appendingPathComponent(".\(UUID().uuidString).tmp"), atomically: false, encoding: .utf8)
         let (status, output) = try w.release("all")
         #expect(status == 0, "\(output)")
         #expect(try FileManager.default.subpathsOfDirectory(atPath: etc.path).filter { $0.hasSuffix(".tmp") } == [])
         // The daemon's folder is empty then, so it goes too.
         #expect(!FileManager.default.fileExists(atPath: etc.appendingPathComponent("zen").path))
+        #expect(!FileManager.default.fileExists(atPath: UnfinishedFiles(store: w.store).directory.path))
     }
 
-    @Test func filesOfOthersStay() throws {
+    /// The names a daemon from before the records used, and one like those it uses now.
+    @Test(arguments: ["file", "empty", "symlink", "folder"]) func filesOfOthersStay(kind: String) throws {
         let w = try World()
         defer { w.linux.remove() }
+        let fm = FileManager.default
         let folder = w.linux.system.resolvedDropIn.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let unrelated = w.root.appendingPathComponent("unrelated")
+        try "unrelated\n".write(to: unrelated, atomically: true, encoding: .utf8)
+        for file in [w.linux.system.resolvedDropIn, w.linux.system.networkManagerDropIn, w.usersPolicies] {
+            for name in [".\(file.lastPathComponent).tmp", NewFile.temporaryName()] {
+                let taken = file.deletingLastPathComponent().appendingPathComponent(name)
+                switch kind {
+                case "symlink": try fm.createSymbolicLink(at: taken, withDestinationURL: unrelated)
+                case "folder":
+                    try fm.createDirectory(at: taken, withIntermediateDirectories: false)
+                    try "someone's\n".write(to: taken.appendingPathComponent("x"), atomically: true, encoding: .utf8)
+                default: try (kind == "empty" ? "" : "someone's\n").write(to: taken, atomically: false, encoding: .utf8)
+                }
+            }
+        }
+        // The daemon itself leaves them too when it writes beside them.
+        let untouched = try w.etc()
+        try w.protect()
+        #expect(Set(untouched.filter { $0.contains(".tmp") }).isSubset(of: try w.etc()))
+        #expect(try w.release("all").status == 0)
+        #expect(try w.etc() == untouched)
+
+        // Also where the daemon never wrote anything, and the files under its own names are someone's.
         try "[Resolve]\nDNS=192.0.2.1\n".write(to: w.linux.system.resolvedDropIn, atomically: true, encoding: .utf8)
         try "[main]\n".write(to: w.linux.system.networkManagerDropIn, atomically: true, encoding: .utf8)
         try "2 eth0\n".write(to: w.state.appendingPathComponent("links"), atomically: true, encoding: .utf8)
+        try "".write(to: w.state.appendingPathComponent("log"), atomically: true, encoding: .utf8)
         let before = try w.etc()
         #expect(try w.release("all").status == 0)
         #expect(try w.etc() == before)
         #expect(!w.log.contains("restart") && !w.log.contains("reload"))
+        #expect(try String(contentsOf: unrelated, encoding: .utf8) == "unrelated\n")
+    }
+
+    /// A record that names something else, or a name that something else has by now: it stays and is named.
+    @Test(arguments: ["symlink", "folder", "foreign", "outside", "link on the way"]) func aRecordOfNoUnfinishedFileRemovesNothing(kind: String) throws {
+        let w = try World()
+        defer { w.linux.remove() }
+        let fm = FileManager.default
+        let folder = w.linux.system.resolvedDropIn.deletingLastPathComponent()
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let unrelated = w.root.appendingPathComponent("unrelated")
+        try fm.createDirectory(at: unrelated, withIntermediateDirectories: true)
+        var named: URL
+        switch kind {
+        case "symlink":
+            named = try leave(nil, of: w.linux.system.resolvedDropIn, in: w)
+            try fm.createSymbolicLink(at: named, withDestinationURL: unrelated)
+        case "folder":
+            named = try leave(nil, of: w.linux.system.resolvedDropIn, in: w)
+            try fm.createDirectory(at: named, withIntermediateDirectories: false)
+        case "outside":
+            named = try leave("someone's", of: unrelated.appendingPathComponent("x"), in: w)
+        case "link on the way":
+            try fm.createSymbolicLink(at: w.root.appendingPathComponent("etc/linked"), withDestinationURL: unrelated)
+            named = try leave("someone's", of: w.root.appendingPathComponent("etc/linked/x"), in: w)
+        default:
+            named = folder.appendingPathComponent("foreign.conf")
+            try "someone's".write(to: named, atomically: false, encoding: .utf8)
+            let records = UnfinishedFiles(store: w.store).directory
+            try fm.createDirectory(at: records, withIntermediateDirectories: true)
+            try named.path.write(to: records.appendingPathComponent(UUID().uuidString), atomically: false, encoding: .utf8)
+        }
+        let (status, output) = try w.release("all")
+        #expect(status != 0 && output.contains(named.path), "\(output)")
+        #expect((try? fm.attributesOfItem(atPath: named.path)) != nil)
+        #expect(try fm.contentsOfDirectory(atPath: UnfinishedFiles(store: w.store).directory.path).count == 1)
+        // The daemon's own clean-up at its start tells them apart the same way, by the last name on the path.
+        if kind != "outside", kind != "link on the way" {
+            #expect(UnfinishedFiles(store: w.store).removeLeft() == [named.path])
+            #expect((try? fm.attributesOfItem(atPath: named.path)) != nil)
+        }
+    }
+
+    @Test func theDaemonRemovesWhatItLeftWhenItStartsAgain() throws {
+        let w = try World()
+        defer { w.linux.remove() }
+        let left = try leave("# Managed", of: w.usersPolicies, in: w)
+        _ = try leave(nil, of: w.usersPolicies, in: w)
+        #expect(UnfinishedFiles(store: w.store).removeLeft() == [])
+        #expect(!FileManager.default.fileExists(atPath: left.path))
+        #expect(!FileManager.default.fileExists(atPath: UnfinishedFiles(store: w.store).directory.path))
     }
 
     @Test func thePinGoesWithoutDnscryptProxyAndStaysWithIt() throws {
