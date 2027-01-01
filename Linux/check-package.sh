@@ -25,7 +25,9 @@ done < <(grep -rhoP '^ExecStart=\K\S+' "$root/usr/lib/systemd")
 # namcap warns without a fault here about the programs corn-control starts instead of linking to ("may not be needed":
 # dnscrypt-proxy, nftables, iproute2, systemd, util-linux and the scripts' tools; at-spi2-core is asked over D-Bus) and
 # about libraries GTK's pkg-config names for the window ("Unused shared library"). It has no error to explain.
-report=$(namcap "$package")
+# It looks for a script's interpreter in PATH and then for that path in the installed packages. In the image's own PATH
+# bash comes first as /usr/sbin/bash, through the link /usr/sbin, which no package lists: "uninstalled dependency".
+report=$(PATH=/usr/bin namcap "$package")
 sed 's/^/namcap: /' <<<"$report"
 if grep -q ' E: ' <<<"$report"; then fail "namcap found an error"; fi
 exit $bad

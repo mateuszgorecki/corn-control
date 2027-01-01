@@ -16,8 +16,13 @@
 # are the same; CornLinuxTests/ReleaseScriptTests.swift runs this script on files those write.
 set -uo pipefail
 
-# Tests only: a folder that stands for /, with the system's programs replaced through PATH.
+# Tests only: a folder that stands for /, also for /proc/uptime, with the system's programs replaced through PATH.
+# Never the real /, so nothing in the environment changes the programs or the waiting of a run on the system itself.
 root=${CORN_RELEASE_ROOT:-}
+if [ -n "$root" ] && { [ ! -d "$root" ] || [ "$root" -ef / ]; }; then
+  echo "corn-control: CORN_RELEASE_ROOT is a test's folder, not $root" >&2
+  exit 2
+fi
 [ -n "$root" ] || export PATH=/usr/bin:/usr/sbin
 export LC_ALL=C.UTF-8
 
@@ -47,30 +52,112 @@ restart_resolved() {
   systemctl start systemd-resolved.service && active systemd-resolved.service
 }
 
-# The strings inside a JSON array ($1), into the array `strings`. The JSON here is JSONEncoder's: links' names,
-# addresses and domains, and folders.
-json_string='"(([^"\\]|\\.)*)"'
+# The JSON here is what the daemon's JSONEncoder writes, without spaces: a list of strings, or of flat records.
+json_string='"([^"\\]|\\.)*"'
+json_strings="\\[($json_string(,$json_string)*)?\\]"
+# Braces inside a string belong to the string: a link may be called `wg{vpn`.
+json_record="\\{($json_string|[^\"{}])*\\}"
+
+# What the JSON string $1 (with its quotes) says, into `text`; fails where it is no valid string.
+text=''
+unquote() {
+  local in=${1#\"} c low
+  in=${in%\"}
+  text=''
+  while [[ $in == *\\* ]]; do
+    text+=${in%%\\*}; in=${in#*\\}
+    c=${in:0:1}; in=${in:1}
+    case "$c" in
+      '"' | \\ | /) ;;
+      b) c=$'\b' ;;
+      f) c=$'\f' ;;
+      n) c=$'\n' ;;
+      r) c=$'\r' ;;
+      t) c=$'\t' ;;
+      u)
+        c=${in:0:4}; in=${in:4}
+        [[ $c =~ ^[0-9A-Fa-f]{4}$ && $c != 0000 ]] || return 1
+        c=$((16#$c))
+        if [ $((c >> 10)) = 54 ]; then
+          # A character in two halves: D800 to DBFF, then DC00 to DFFF.
+          [[ $in =~ ^\\u([dD][c-fC-F][0-9A-Fa-f]{2}) ]] || return 1
+          low=$((16#${BASH_REMATCH[1]})); in=${in:6}
+          c=$((0x10000 + ((c & 0x3FF) << 10) + (low & 0x3FF)))
+        fi
+        printf -v c '%08x' "$c"
+        # shellcheck disable=SC2059
+        printf -v c "\\U$c"
+        ;;
+      *) return 1 ;;
+    esac
+    text+=$c
+  done
+  text+=$in
+}
+
+# The strings of the JSON list $1, into `strings`; fails where it is anything else.
 strings=()
 read_strings() {
   local rest=$1 s
   strings=()
+  [[ $rest =~ ^$json_strings$ ]] || return 1
   while [[ $rest =~ $json_string ]]; do
-    s=${BASH_REMATCH[1]}
-    rest=${rest#*"${BASH_REMATCH[0]}"}
-    s=${s//\\\//\/}; s=${s//\\\"/\"}; s=${s//\\\\/\\}
-    strings+=("$s")
+    s=${BASH_REMATCH[0]}
+    rest=${rest#*"$s"}
+    unquote "$s" || return 1
+    strings+=("$text")
   done
+}
+
+# The record $1 of a cleared link (`LinkDNS`), into the caller's index, name, servers, domains and route. Fails where it
+# can't be read, with what could be.
+read_link() {
+  local rest=${1#\{} key value have=''
+  local field="^,?\"([A-Za-z]+)\":($json_string|$json_strings|[0-9]+|true|false|null)"
+  index=''; name=''; servers=''; domains=''; route=''
+  while [[ $rest =~ $field ]]; do
+    key=${BASH_REMATCH[1]}; value=${BASH_REMATCH[2]}
+    rest=${rest#"${BASH_REMATCH[0]}"}
+    case "$key" in
+      index) index=$value ;;
+      name) unquote "$value" || return 1; name=$text ;;
+      servers) read_strings "$value" || return 1; servers=${strings[*]}; have+=s ;;
+      domains) read_strings "$value" || return 1; domains=${strings[*]}; have+=d ;;
+      defaultRoute) route=$value ;;
+    esac
+  done
+  [[ $rest == '}' && $index =~ ^[0-9]+$ && -n $name && ${#have} = 2 ]]
+}
+
+# Which VPNs to reconnect: those named in the JSON $1, whatever else of it can't be read.
+links_named() {
+  local rest=$1 value names='' field="\"name\":($json_string)"
+  while [[ $rest =~ $field ]]; do
+    value=${BASH_REMATCH[1]}
+    rest=${rest#*"${BASH_REMATCH[0]}"}
+    unquote "$value" || text=$value
+    names+="$text, "
+  done
+  if [ -n "$names" ]; then echo "${names%, } and any other VPN that is up"; else echo "every VPN that is up"; fi
 }
 
 # The values of link $2 named $3 in the `resolvectl dns|domain|default-route` output $1; fails without that link.
 link_values() {
-  local line
-  line=$(grep -E "^ *Link $2 \(" <<<"$1" | head -1)
-  line=${line#"${line%%[! ]*}"}
-  [[ $line == "Link $2 ($3):"* ]] || return 1
-  line=${line#"Link $2 ($3):"}
-  read -r line <<<"$line"
-  echo "$line"
+  local line name unknown=$'\uFFFD'
+  while IFS= read -r line; do
+    line=${line#"${line%%[! ]*}"}
+    [[ $line == "Link $2 ("*"):"* ]] || continue
+    # The kernel allows no colon in a name, so the first "):" ends it.
+    name=${line#"Link $2 ("}; name=${name%%"):"*}
+    if [ "$name" != "$3" ]; then
+      # The daemon saves a byte that isn't UTF-8 as U+FFFD; resolvectl prints the byte.
+      [[ $3 == *"$unknown"* && $name == "${3%%"$unknown"*}"*"${3##*"$unknown"}" ]] || return 1
+    fi
+    read -r line <<<"${line#*"):"}"
+    printf '%s\n' "$line"
+    return 0
+  done <<<"$1"
+  return 1
 }
 same_words() { [ "$(tr ' ' '\n' <<<"$1" | sort -u)" = "$(tr ' ' '\n' <<<"$2" | sort -u)" ]; }
 
@@ -99,29 +186,46 @@ give_back_link() {
   fi
 }
 
+# Gives every cleared link its DNS back and forgets it. A link that can't have it back, or whose record can't be read, is
+# named and its record stays; a list that can't be read to its end stays as it is.
 give_back_links() {
   [ -f "$cleared_links" ] || return 0
-  local json object index name servers domains route try
-  local name_field='"name":("([^"\\]|\\.)*")'
-  local servers_field='"servers":\[(("([^"\\]|\\.)*",?)*)\]' domains_field='"domains":\[(("([^"\\]|\\.)*",?)*)\]'
+  local json rest record kept='' tmp='' try index name servers domains route
   json=$(<"$cleared_links")
-  while [[ $json =~ \{([^{}]*)\} ]]; do
-    object=${BASH_REMATCH[1]}
-    json=${json#*"${BASH_REMATCH[0]}"}
-    [[ $object =~ \"index\":([0-9]+) ]] || continue
-    index=${BASH_REMATCH[1]}
-    [[ $object =~ $name_field ]] || continue
-    read_strings "${BASH_REMATCH[1]}"; name=${strings[0]}
-    servers=''; domains=''; route=''
-    if [[ $object =~ $servers_field ]]; then read_strings "${BASH_REMATCH[1]}"; servers=${strings[*]}; fi
-    if [[ $object =~ $domains_field ]]; then read_strings "${BASH_REMATCH[1]}"; domains=${strings[*]}; fi
-    if [[ $object =~ \"defaultRoute\":(true|false) ]]; then route=${BASH_REMATCH[1]}; fi
+  if ! active systemd-resolved.service; then
+    problem "systemd-resolved isn't running, so no link has its DNS back: reconnect $(links_named "$json") ($cleared_links stays)"
+    return
+  fi
+  rest=${json#\[}
+  while [[ $rest =~ ^$json_record ]]; do
+    record=${BASH_REMATCH[0]}
+    rest=${rest#"$record"}
+    if [[ $rest == ,\{* ]]; then rest=${rest#,}; fi
+    if ! read_link "$record"; then
+      problem "can't read what DNS ${name:-a link} had: reconnect ${name:-every VPN that is up} (its record stays in $cleared_links)"
+      kept+=,$record
+      continue
+    fi
     for try in 1 2 3; do
       if give_back_link "$index" "$name" "$servers" "$domains" "$route"; then break; fi
-      if [ "$try" = 3 ]; then problem "can't give $name its DNS back: reconnect it"; else sleep 1; fi
+      if [ "$try" = 3 ]; then
+        problem "can't give $name its DNS back: reconnect it (its record stays in $cleared_links)"
+        kept+=,$record
+      else
+        sleep 1
+      fi
     done
   done
-  rm -f "$cleared_links"
+  if [[ $json != '['* || $rest != ']' ]]; then
+    problem "can't read all of $cleared_links, so it stays: reconnect $(links_named "$rest")"
+  elif [ -z "$kept" ]; then
+    rm -f "$cleared_links" || problem "can't remove $cleared_links"
+  elif [ "[${kept#,}]" != "$json" ]; then
+    if ! { tmp=$(mktemp "$cleared_links.XXXXXX") && printf '[%s]' "${kept#,}" >"$tmp" && mv -fT "$tmp" "$cleared_links"; }; then
+      if [ -n "$tmp" ]; then rm -f "$tmp"; fi
+      problem "can't write $cleared_links: it stays as it was"
+    fi
+  fi
 }
 
 # The daemon's order: the firewall, NetworkManager, systemd-resolved, the links, and the resolver last, when nothing
@@ -142,7 +246,8 @@ release_dns() {
     if [ -n "$resolved" ] || { active systemd-resolved.service && only_local; }; then
       restart_resolved || problem "systemd-resolved doesn't start: see journalctl -u systemd-resolved"
     fi
-    if active systemd-resolved.service; then give_back_links; resolvectl flush-caches; fi
+    give_back_links
+    if active systemd-resolved.service; then resolvectl flush-caches; fi
     systemctl stop corn-control-dns.service 2>/dev/null
     systemctl reset-failed corn-control-dns.service 2>/dev/null
   fi
@@ -165,32 +270,35 @@ answers() {
   [ "$reply" = CC ]
 }
 
+# Whole seconds since boot. Not bash's SECONDS, which follow the clock: network time may set that by hours at boot.
+uptime_now() { local up; read -r up _ <"$root/proc/uptime" && echo "${up%.*}"; }
+
 # The daemon has run for 20 s in one go: it starts, so the pin is its business again and it fails closed.
 settle=20
 daemon_settled() {
-  local state='' started=0 up line
+  local state='' started=0 line
   while IFS= read -r line; do
     case "$line" in
       ActiveState=*) state=${line#*=} ;;
       ExecMainStartTimestampMonotonic=*) started=${line#*=} ;;
     esac
   done < <(systemctl show -p ActiveState -p ExecMainStartTimestampMonotonic corn-controld.service)
-  read -r up _ </proc/uptime
-  [ "$state" = active ] && [ $((${up%.*} - started / 1000000)) -ge $settle ]
+  [ "$state" = active ] && [ $(($(uptime_now) - started / 1000000)) -ge $settle ]
 }
 
 # Longer than one restart of the daemon plus `settle`, so a daemon killed once while the system boots keeps the pin.
 patience=45
 boot() {
-  local since=$SECONDS
+  local began since
+  began=$(uptime_now); since=$began
   while pinned; do
     if answers; then
       # Names work. A daemon that doesn't last may still leave them dead, so look on for a while.
-      since=$SECONDS
-      if daemon_settled || [ $SECONDS -ge 300 ]; then return; fi
+      since=$(uptime_now)
+      if daemon_settled || [ $((since - began)) -ge 300 ]; then return; fi
     elif resolver_usable && daemon_settled; then
       return
-    elif [ $((SECONDS - since)) -ge $patience ]; then
+    elif [ $(($(uptime_now) - since)) -ge $patience ]; then
       if resolver_usable; then
         say "corn-controld doesn't run and nothing answers DNS on 127.0.0.1: giving system DNS back"
       else
@@ -271,7 +379,8 @@ plain_path() {
 }
 
 # Puts back every browser policy file the daemon took over, byte for byte and with its mode, or removes it where there
-# was none; then removes the folders the daemon made, where they are empty.
+# was none; then removes the folders the daemon made, where they are empty. What can't be put back is named and stays in
+# the store.
 release_policies() {
   local policies=$store/policies originals=$store/policies/originals record name file original folder tmp failed='' i
   for record in "$originals"/*.file; do
@@ -279,12 +388,15 @@ release_policies() {
     name=$(basename "$record" .file)
     file=$(<"$record")
     original=$originals/$name.json.orig
-    if ! plain_path "$file"; then problem "$file is behind a link: left as it is"; failed=1; continue; fi
+    if ! plain_path "$file"; then
+      problem "${file:-the file $record should name} is behind a link or not below /etc: left as it is"; failed=1; continue
+    fi
     if [ -f "$original" ]; then
-      folder=$(dirname "$file"); tmp=$folder/.corn-control.tmp
+      folder=$(dirname "$file"); tmp=''
       [ -d "$folder" ] || install -d -m 0755 "$folder"
-      if ! { cp --preserve=mode "$original" "$tmp" && mv -fT "$tmp" "$file"; }; then
-        rm -f "$tmp"
+      # A new file under a name nothing else has, so nobody's file is overwritten or written through.
+      if ! { tmp=$(mktemp "$folder/.corn-control.XXXXXX") && cp --preserve=mode "$original" "$tmp" && mv -fT "$tmp" "$file"; }; then
+        if [ -n "$tmp" ]; then rm -f "$tmp"; fi
         problem "can't put $file back (it is kept in $original)"; failed=1; continue
       fi
     elif [ -f "$originals/$name.none" ]; then
@@ -292,15 +404,28 @@ release_policies() {
     fi
     rm -f "$original" "$originals/$name.none" "$policies/$name.json" "$policies/$name.user.json" "$record"
   done
+  # A damaged store: an original, or the note that there was none, without the record of its place.
+  for record in "$originals"/*.orig "$originals"/*.none; do
+    name=$(basename "${record%.*}" .json)
+    if [ ! -f "$record" ] || [ -f "$originals/$name.file" ]; then continue; fi
+    if [[ $record == *.orig ]]; then
+      problem "can't tell where the browser policy kept in $record belongs: put it back by hand"
+    else
+      problem "can't tell where the daemon's browser policy for $name is ($originals/$name.file is missing): remove it by hand"
+    fi
+    failed=1
+  done
   if [ -f "$policies/folders.json" ]; then
     # Written outermost first, so they go in reverse.
-    read_strings "$(<"$policies/folders.json")"
+    if ! read_strings "$(<"$policies/folders.json")"; then
+      problem "can't read which policy folders the daemon made ($policies/folders.json): they stay"; failed=1; strings=()
+    fi
     for ((i = ${#strings[@]} - 1; i >= 0; i--)); do
       folder=${strings[i]}
       if plain_path "$folder/x" && [ -d "$folder" ]; then rmdir --ignore-fail-on-non-empty "$folder"; fi
     done
   fi
-  if [ -z "$failed" ]; then rm -rf "$policies"; fi
+  if [ -z "$failed" ]; then rm -rf "$policies"; else say "$policies stays, with what couldn't be put back" >&2; fi
 }
 
 release_all() {
@@ -316,8 +441,8 @@ release_all() {
   release_policies
   if live; then systemctl clean --what=cache corn-control-dns.service 2>/dev/null; fi
   rm -rf "$root/var/cache/corn-control-dns" "$root/var/cache/private/corn-control-dns" "$root/run/corn-control"
-  # The daemon's unit makes this folder where it is missing.
-  if [ -d "$root/etc/systemd/resolved.conf.d" ]; then rmdir --ignore-fail-on-non-empty "$root/etc/systemd/resolved.conf.d"; fi
+  # /etc/systemd/resolved.conf.d stays, also empty: the daemon's unit makes it where it is missing, but nothing tells
+  # afterwards who made it.
 }
 
 [ -n "$root" ] || [ "$(id -u)" = 0 ] || { say "run it as root" >&2; exit 2; }

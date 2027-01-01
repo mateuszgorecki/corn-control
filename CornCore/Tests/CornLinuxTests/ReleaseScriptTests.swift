@@ -20,6 +20,7 @@ import Testing
         var store: URL { root.appendingPathComponent("var/lib/corn-control") }
         var usersPolicies: URL { root.appendingPathComponent("etc/firefox/policies/policies.json") }
         var proxy: URL { root.appendingPathComponent("usr/bin/dnscrypt-proxy") }
+        var clearedLinks: URL { linux.system.clearedLinks }
         static let users = "{\"policies\": {\"DisableTelemetry\": true}}\n"
 
         init() throws {
@@ -35,9 +36,20 @@ import Testing
             resolver = linux.newGuard()
             linux.host.links[5] = FakeHost.vpnLink
             linux.host.links[6] = (name: "tun-a.b", servers: ["10.98.0.1"], domains: ["~.", "corp.example"], route: false)
-            for folder in [tools, state, proxy.deletingLastPathComponent()] {
+            for folder in [tools, state, proxy.deletingLastPathComponent(), uptimeFile.deletingLastPathComponent()] {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             }
+            // The script's clock: only its own waiting moves it on, so a wait takes no time here.
+            try "\(Self.startUptime).00 0.00\n".write(to: uptimeFile, atomically: true, encoding: .utf8)
+            try tool("sleep", """
+                read -r up _ <"$root/proc/uptime"; wait=${1%.*}
+                echo "$((${up%.*} + ${wait:-0})).00 0.00" >"$root/proc/uptime"
+                """)
+            // The question to 127.0.0.1:53 goes to the test, not to this computer's resolver.
+            try tool("timeout", """
+                if [[ "$*" != */dev/udp/* ]]; then exec /usr/bin/timeout "$@"; fi
+                if [ -e "$state/answers" ]; then printf CC; else exit 1; fi
+                """)
             try tool("nft", """
                 case "$1" in
                   list) [ -e "$state/table" ] ;;
@@ -49,7 +61,10 @@ import Testing
                   is-active) unit=${!#}; if [ -e "$state/$unit" ]; then echo active; else echo inactive; exit 3; fi ;;
                   stop) rm -f "$state/${!#}" ;;
                   start | restart) touch "$state/${!#}" ;;
-                  show) cat "$state/show" ;;
+                  show)
+                    read -r up _ <"$root/proc/uptime"; from=$(cat "$state/daemon-from" 2>/dev/null)
+                    if [ -n "$from" ] && [ "${up%.*}" -ge "$from" ]; then echo ActiveState=active; else echo ActiveState=inactive; fi
+                    echo "ExecMainStartTimestampMonotonic=$((${from:-0} * 1000000))" ;;
                 esac
                 """)
             // `resolvectl WHAT` prints every link's line; `resolvectl WHAT INDEX VALUE...` sets one.
@@ -110,6 +125,24 @@ import Testing
             }
         }
 
+        static let startUptime = 1000
+        var uptimeFile: URL { root.appendingPathComponent("proc/uptime") }
+        /// Seconds the script has waited.
+        func waited() throws -> Int {
+            let text = try String(contentsOf: uptimeFile, encoding: .utf8)
+            return try #require(Int(text.prefix { $0 != "." })) - Self.startUptime
+        }
+
+        /// The daemon runs from `seconds` after the script starts (before it, if negative).
+        func daemonRuns(from seconds: Int) throws {
+            try "\(Self.startUptime + seconds)".write(to: state.appendingPathComponent("daemon-from"), atomically: true, encoding: .utf8)
+        }
+
+        /// Whether DNS is still sent to 127.0.0.1, whatever links wait for theirs.
+        var dropInsThere: Bool {
+            [linux.system.resolvedDropIn, linux.system.networkManagerDropIn].contains { FileManager.default.fileExists(atPath: $0.path) }
+        }
+
         var log: String { (try? String(contentsOf: state.appendingPathComponent("log"), encoding: .utf8)) ?? "" }
         var tableThere: Bool { FileManager.default.fileExists(atPath: state.appendingPathComponent("table").path) }
 
@@ -142,6 +175,8 @@ import Testing
     @Test func aRemovalBringsBackEverythingTheDaemonChanged() throws {
         let w = try World()
         defer { w.linux.remove() }
+        // Empty and not the daemon's: it stays.
+        try FileManager.default.createDirectory(at: w.linux.system.resolvedDropIn.deletingLastPathComponent(), withIntermediateDirectories: true)
         let before = try w.etc()
         try w.protect()
         let (status, output) = try w.release("all")
@@ -176,7 +211,133 @@ import Testing
         let (status, output) = try failing.release("dns")
         #expect(status != 0 && output.contains("can't give wgvpn its DNS back: reconnect it"))
         #expect(failing.link(6) == ["10.98.0.1", "~. corp.example", "no"], "the other link has its DNS back")
+        #expect(!failing.dropInsThere && !failing.tableThere)
+        // Only that link is remembered, and the next run gives it its DNS.
+        #expect(try JSONDecoder().decode([LinkDNS].self, from: Data(contentsOf: failing.clearedLinks)).map(\.name) == ["wgvpn"])
+        try FileManager.default.removeItem(at: failing.state.appendingPathComponent("fails-5"))
+        #expect(try failing.release("dns").status == 0)
+        #expect(failing.link(5) == ["10.99.0.1 fd99::1", "~.", "yes"])
         #expect(!failing.linux.system.dnsPinned())
+    }
+
+    /// Names the kernel takes (at most 15 bytes, no space, slash or colon), with what JSON, bash and patterns treat
+    /// specially.
+    @Test func linksWithAnyNameTheKernelAllowsGetTheirDNSBack() throws {
+        let names = ["wg{vpn", "wg}vpn", "a\"b\\c\\", "],{\"x\":[", "$(id)`*?'", "a)b(c", "wg-\u{17C}\u{F3}\u{142}", "wg\u{1F980}", "\u{1}a\u{1B}\u{7F}", "\\u0041", "-n"]
+        let w = try World()
+        defer { w.linux.remove() }
+        for (i, name) in names.enumerated() {
+            w.linux.host.links[10 + i] = (name: name, servers: ["10.90.0.\(i)", "fd90::\(i)%\(i)#dns.example"], domains: ["~.", "x\(i).example"], route: i % 2 == 0)
+        }
+        try w.protect()
+        #expect(w.link(10) == ["", "", "no"])
+        let (status, output) = try w.release("dns")
+        #expect(status == 0, "\(output)")
+        for (i, name) in names.enumerated() {
+            #expect(w.link(10 + i) == ["10.90.0.\(i) fd90::\(i)%\(i)#dns.example", "~. x\(i).example", i % 2 == 0 ? "yes" : "no"], "\(name)")
+        }
+        #expect(w.link(5) == ["10.99.0.1 fd99::1", "~.", "yes"])
+        #expect(!FileManager.default.fileExists(atPath: w.clearedLinks.path))
+    }
+
+    @Test func aLinkWhoseNameIsNotUTF8GetsItsDNSBack() throws {
+        let w = try World()
+        defer { w.linux.remove() }
+        // What the daemon makes of the byte FF.
+        w.linux.host.links[5]!.name = "wg\u{FFFD}vpn"
+        try w.protect()
+        try (Data("2 eth0\n5 wg".utf8) + [0xFF] + Data("vpn\n6 tun-a.b\n".utf8)).write(to: w.state.appendingPathComponent("links"))
+        let (status, output) = try w.release("dns")
+        #expect(status == 0, "\(output)")
+        #expect(w.link(5) == ["10.99.0.1 fd99::1", "~.", "yes"])
+        #expect(w.link(6) == ["10.98.0.1", "~. corp.example", "no"])
+    }
+
+    @Test func aRecordThatCannotBeReadIsNamedAndKept() throws {
+        let w = try World()
+        defer { w.linux.remove() }
+        w.linux.host.links[5]!.name = "wg{vpn"
+        try w.protect()
+        let good = #"{"index":6,"name":"tun-a.b","servers":["10.98.0.1"],"domains":["~.","corp.example"],"defaultRoute":false}"#
+        for bad in [#"{"index":5,"name":"wg{vpn","servers":7,"domains":["~."]}"#, #"{"name":"wg{vpn","servers":[],"domains":[]}"#,
+                    #"{"index":5,"name":"wg{vpn","domains":["~."]}"#, #"{"index":5,"name":"wg{vpn","servers":["\u12"],"domains":["~."]}"#] {
+            try w.set(6, (name: "tun-a.b", servers: [], domains: [], route: false))
+            try "[\(bad),\(good)]".write(to: w.clearedLinks, atomically: true, encoding: .utf8)
+            let (status, output) = try w.release("dns")
+            #expect(status != 0 && output.contains("can't read what DNS wg{vpn had: reconnect wg{vpn"), "\(output)")
+            #expect(w.link(6) == ["10.98.0.1", "~. corp.example", "no"])
+            #expect(try String(contentsOf: w.clearedLinks, encoding: .utf8) == "[\(bad)]")
+        }
+    }
+
+    @Test func aListThatCannotBeReadStaysAndTheVPNsToReconnectAreNamed() throws {
+        let first = #"{"defaultRoute":true,"domains":["~."],"index":5,"name":"wgvpn","servers":["10.99.0.1","fd99::1"]}"#
+        for (list, said) in [("[\(first),{\"index\":6,\"name\":\"tun{b\",\"servers\":[\"10.9", "reconnect tun{b and any other VPN that is up"),
+                             ("[\(first)", "reconnect every VPN that is up"), ("[\(first),]", "reconnect every VPN that is up"),
+                             ("", "reconnect every VPN that is up"), ("\u{1}garbage}{\"", "reconnect every VPN that is up")] {
+            let w = try World()
+            defer { w.linux.remove() }
+            try w.protect()
+            try list.write(to: w.clearedLinks, atomically: true, encoding: .utf8)
+            let (status, output) = try w.release("all")
+            #expect(status != 0 && output.contains("can't read all of") && output.contains(said), "\(output)")
+            #expect(try String(contentsOf: w.clearedLinks, encoding: .utf8) == list)
+            #expect(w.link(5) == (list.contains(first) ? ["10.99.0.1 fd99::1", "~.", "yes"] : ["", "", "no"]))
+            // The rest of the removal went on.
+            #expect(!w.dropInsThere && !w.tableThere)
+            #expect(try String(contentsOf: w.usersPolicies, encoding: .utf8) == World.users)
+        }
+    }
+
+    @Test func withoutSystemdResolvedTheVPNsAreNamed() throws {
+        let w = try World()
+        defer { w.linux.remove() }
+        try w.protect()
+        try w.tool("systemctl", "[ \"$1\" != is-active ] || exit 3")
+        let (status, output) = try w.release("dns")
+        #expect(status != 0 && output.contains("reconnect wgvpn, tun-a.b and any other VPN that is up"), "\(output)")
+        #expect(FileManager.default.fileExists(atPath: w.clearedLinks.path) && !w.dropInsThere)
+    }
+
+    @Test(arguments: [false, true]) func aRestoredPolicyOverwritesNobodysFile(link: Bool) throws {
+        let w = try World()
+        defer { w.linux.remove() }
+        try w.protect()
+        let folder = w.usersPolicies.deletingLastPathComponent()
+        // The name the script once wrote through.
+        let taken = folder.appendingPathComponent(".corn-control.tmp")
+        let unrelated = w.root.appendingPathComponent("unrelated")
+        try "unrelated\n".write(to: unrelated, atomically: true, encoding: .utf8)
+        if link {
+            try FileManager.default.createSymbolicLink(at: taken, withDestinationURL: unrelated)
+        } else {
+            try "someone's\n".write(to: taken, atomically: true, encoding: .utf8)
+        }
+        let (status, output) = try w.release("all")
+        #expect(status == 0, "\(output)")
+        #expect(try String(contentsOf: unrelated, encoding: .utf8) == "unrelated\n")
+        #expect(try String(contentsOf: taken, encoding: .utf8) == (link ? "unrelated\n" : "someone's\n"))
+        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: taken.path)) == (link ? unrelated.path : nil))
+        let attributes = try FileManager.default.attributesOfItem(atPath: w.usersPolicies.path)
+        #expect(attributes[.type] as? FileAttributeType == .typeRegular && attributes[.posixPermissions] as? Int == 0o640)
+        #expect(try String(contentsOf: w.usersPolicies, encoding: .utf8) == World.users)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted() == [".corn-control.tmp", "policies.json"])
+    }
+
+    @Test func aPolicyWhosePlaceIsNotRecordedIsNamedAndKept() throws {
+        let w = try World()
+        defer { w.linux.remove() }
+        try w.protect()
+        let originals = w.store.appendingPathComponent("policies/originals")
+        for name in ["firefox.file", "chromium.file"] { try FileManager.default.removeItem(at: originals.appendingPathComponent(name)) }
+        let (status, output) = try w.release("all")
+        #expect(status != 0)
+        #expect(output.contains("\(originals.path)/firefox.json.orig belongs: put it back by hand"), "\(output)")
+        #expect(output.contains("the daemon's browser policy for chromium is"))
+        #expect(try String(contentsOf: originals.appendingPathComponent("firefox.json.orig"), encoding: .utf8) == World.users)
+        // The others are put back all the same.
+        #expect(try FileManager.default.contentsOfDirectory(atPath: originals.path).sorted() == ["chromium.none", "firefox.json.orig"])
+        #expect(!FileManager.default.fileExists(atPath: w.root.appendingPathComponent("etc/zen").path))
     }
 
     @Test func filesOfOthersStay() throws {
@@ -211,9 +372,106 @@ import Testing
         defer { w.linux.remove() }
         try w.protect()
         try w.program(w.proxy, "")
-        try "ActiveState=active\nExecMainStartTimestampMonotonic=1\n"
-            .write(to: w.state.appendingPathComponent("show"), atomically: true, encoding: .utf8)
+        try w.daemonRuns(from: -900)
         #expect(try w.release("boot").status == 0)
         #expect(w.linux.system.dnsPinned() && w.tableThere)
+        #expect(try w.waited() == 0)
+    }
+
+    /// Killed once while the system boots, it is back before the wait ends.
+    @Test func atBootADaemonThatComesLateKeepsThePin() throws {
+        let w = try World()
+        defer { w.linux.remove() }
+        try w.protect()
+        try w.program(w.proxy, "")
+        try w.daemonRuns(from: 20)
+        #expect(try w.release("boot").status == 0)
+        #expect(w.linux.system.dnsPinned() && w.tableThere)
+        #expect(try w.waited() == 40)
+    }
+
+    @Test(arguments: [false, true]) func atBootWithoutADaemonOrResolverThePinGoesAfterAWait(daemon: Bool) throws {
+        let w = try World()
+        defer { w.linux.remove() }
+        try w.protect()
+        // Either the daemon doesn't run, or it runs and dnscrypt-proxy is gone.
+        if daemon { try w.daemonRuns(from: -900) } else { try w.program(w.proxy, "") }
+        let (status, output) = try w.release("boot")
+        #expect(status == 0 && output.contains("giving system DNS back"), "\(output)")
+        #expect(!w.linux.system.dnsPinned() && !w.tableThere)
+        #expect(w.link(5) == ["10.99.0.1 fd99::1", "~.", "yes"])
+        #expect(try w.waited() == 45)
+    }
+
+    @Test func atBootAResolverThatAnswersKeepsThePinForAsLongAsItDoes() throws {
+        let w = try World()
+        defer { w.linux.remove() }
+        try w.protect()
+        try w.program(w.proxy, "")
+        try "".write(to: w.state.appendingPathComponent("answers"), atomically: true, encoding: .utf8)
+        #expect(try w.release("boot").status == 0)
+        #expect(w.linux.system.dnsPinned() && w.tableThere)
+        #expect(try w.waited() == 300)
+    }
+
+    /// The stand-ins and the clock are a test's: the variable can't point the script at the system itself.
+    @Test func theTestFolderIsNeverTheSystem() throws {
+        for root in ["/", "/usr/..", "/nonexistent-folder"] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/bash")
+            p.arguments = [Self.script.path, "boot"]
+            p.environment = ["CORN_RELEASE_ROOT": root, "PATH": "/usr/bin:/bin"]
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            p.waitUntilExit()
+            #expect(p.terminationStatus == 2, "\(root)")
+        }
+    }
+}
+
+/// `corn-control-setup --check ROOT` names what would win over the package's programs.
+@Suite struct SetupCheckTests {
+    static let script = ReleaseScriptTests.script.deletingLastPathComponent().appendingPathComponent("corn-control-setup.sh")
+
+    func check(_ files: [String: String]) throws -> (status: Int32, output: String) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("corn-setup-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for (path, contents) in files {
+            let file = root.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try contents.write(to: file, atomically: true, encoding: .utf8)
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/bash")
+        p.arguments = [Self.script.path, "--check", root.path]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        try p.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: data, as: UTF8.self).replacingOccurrences(of: root.path, with: ""))
+    }
+
+    @Test func aCleanSystemAndDropInsThatStartNothingElsePass() throws {
+        let r = try check(["etc/systemd/system/corn-controld.service.d/env.conf": "[Service]\n# ExecStart=/x\nEnvironment=A=1\nExecStartPre=/usr/bin/true\n",
+                           "etc/systemd/system/other.service.d/x.conf": "[Service]\nExecStart=/opt/x\n"])
+        #expect(r.status == 0 && r.output.isEmpty, "\(r.output)")
+    }
+
+    @Test(arguments: ["etc/systemd/system/corn-controld.service.d/override.conf", "run/systemd/system/corn-control-dns.service.d/50-x.conf",
+                      "etc/systemd/system/corn-control-rescue.service.d/x.conf", "etc/systemd/user/corn-control-agent.service.d/override.conf",
+                      "run/systemd/user/corn-control-agent.service.d/x.conf"])
+    func aDropInThatStartsSomethingElseIsNamed(path: String) throws {
+        let r = try check([path: "[Service]\nExecStart=\n ExecStart = /opt/other\n"])
+        #expect(r.status == 1 && r.output.contains("  /\(path)\n") && r.output.contains("ExecStart"), "\(r.output)")
+        #expect(!r.output.contains("installed by hand"))
+    }
+
+    @Test func anInstallationByHandIsNamedWithItsCommand() throws {
+        let r = try check(["usr/local/bin/corn-controld": "", "etc/systemd/system/corn-controld.service": ""])
+        #expect(r.status == 1 && r.output.contains("  sudo rm /usr/local/bin/corn-controld \\\n    /etc/systemd/system/corn-controld.service\n"), "\(r.output)")
+        #expect(r.output.contains("  sudo systemctl disable --now corn-controld\n"))
     }
 }

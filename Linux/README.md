@@ -43,8 +43,9 @@ pacman orders them that way. `CORN_PKGREL=2` packs the same version again as a n
 
 **Installed by hand before?** Files in `/usr/local` and `/etc/systemd` win over the package's, so an old daemon would
 keep running unnoticed. `pacman -U` names the ones it finds with the command that removes them, `corn-control-setup`
-refuses to go on while they are there, and `corn-control-setup --check` looks again. The configuration and the locks
-stay.
+refuses to go on while they are there, and `corn-control-setup --check` looks again. The same goes for systemd
+drop-ins in `/etc/systemd` and `/run/systemd` that change which program a unit of corn-control starts (`ExecStart`).
+The configuration and the locks stay.
 
 ### Update
 
@@ -58,6 +59,10 @@ neither the session nor a browser is closed. An open window goes on with its old
 on, a VPN up, a daemon that hangs, is disabled or can't start): the daemon and the agent, the firewall table, the DNS
 drop-ins, a VPN's cleared DNS, the resolver with its cache, and the browser policies. A lock doesn't refuse it: who
 removes packages is root. `/usr/lib/corn-control/release`, a shell script, does it without the daemon.
+
+What it can't give back it names, and the removal goes on: reconnect a VPN it names, and that VPN has its DNS again. An
+original browser policy it can't put back stays in `/var/lib/corn-control/policies`. An empty
+`/etc/systemd/resolved.conf.d` may stay too, since nothing tells who made it.
 
 `/var/lib/corn-control` stays: the configuration, the locks and the statistics. A new installation goes on with them,
 locks included, after `sudo corn-control-setup`. To delete them too: `sudo rm -r /var/lib/corn-control`.
@@ -73,6 +78,15 @@ nothing about DNS. So that names still resolve when the resolver can't come back
   of a reboot without the daemon drops the pin.
 - **`dnscrypt-proxy` is forced out** (`pacman -Rdd dnscrypt-proxy`; without `-dd` pacman refuses): a pacman hook gives
   system DNS back at once. Installed again, the filters come back by themselves.
+- **The daemon runs but hangs**, and nothing answers on 127.0.0.1: the pin stays, also after a boot, because a daemon
+  that runs counts as working. `sudo systemctl restart corn-controld` brings the filters back. If it doesn't, stop the
+  daemon and give DNS back:
+
+  ```sh
+  sudo systemctl disable --now corn-controld
+  sudo /usr/lib/corn-control/release dns
+  ```
+
 - **By hand**: `sudo /usr/lib/corn-control/release dns`. A running daemon pins DNS again within 30 s.
 
 Everything here needs root, and so does getting around it: root can remove the package anyway.
