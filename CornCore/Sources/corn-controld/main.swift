@@ -43,6 +43,9 @@ func serve(store: Store, socket: String, access: @escaping @Sendable () -> PeerP
         exit(1)
     }
     let paths = ResolverPaths.linux(store: store.directory)
+    if system {
+        for path in UnfinishedFiles(store: store.directory).removeLeft() { say("left \(path) as it is: it can't be told to be mine, or removed") }
+    }
     let linux = system ? LinuxResolverSystem(paths: paths) : nil
     let policies = system
         ? PolicyGuard(paths: PolicyPaths(store: store.directory, fileExtension: "json"), files: BrowserPolicies.linux(), system: LinuxPolicySystem())

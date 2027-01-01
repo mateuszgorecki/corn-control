@@ -322,6 +322,11 @@ public struct DaemonController: Sendable {
             }
         case let .importConfiguration(new):
             return importConfiguration(new, at: now)
+        case let .checkImport(new):
+            var copy = self
+            let reply = copy.importConfiguration(new, at: now)
+            if case .done = reply { return .done("this can be imported; nothing was changed") }
+            return reply
         case let .saveBlock(block):
             return save(block, at: now)
         case let .deleteBlock(ref):

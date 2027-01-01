@@ -294,6 +294,39 @@ chromium "$other/"
 if measure "Other page - Chromium" 20 10 chromium; then ok "Chromium: a page outside the exception goes"; timings+=("chromium-exception:$last_timing"); else fail "Chromium: a page outside the exception goes"; fi
 check "Chromium still runs" pid_running "$chrome_pid"
 
+step "how long a browser that just started takes until the agent reads it"
+# From the start, with nothing of the browser in memory and a new profile. A browser that doesn't answer is closed after
+# two reads without an answer in time or ten that show no page (`TierTracker`), also right after its start, as on macOS.
+runs() { main_pid "$1" >/dev/null; }
+# cold_start NAME COMMAND...: prints the times.
+cold_start() {
+  local name=$1 from pid seen read
+  shift
+  pkill -u "$owner" -xo "$name"; within 20 bash -c "! pgrep -u $owner -x $name >/dev/null"
+  sync; echo 3 >/proc/sys/vm/drop_caches
+  from=$(ms)
+  launch "$*"
+  within 30 runs "$name" || { note "COLD $name didn't start"; return; }
+  pid=$(main_pid "$name")
+  # Until it is read, or closed.
+  within 60 bash -c "! kill -0 $pid 2>/dev/null || journalctl -b --no-pager -o cat _SYSTEMD_USER_UNIT=corn-control-agent.service | grep -q '$name (pid $pid): reading its pages'"
+  seen=$(journalctl -b --no-pager -o short-unix _SYSTEMD_USER_UNIT=corn-control-agent.service | awk -v p="browser $name (pid $pid," 'index($0, p) {printf "%d", $1 * 1000; exit}')
+  read=$(journalctl -b --no-pager -o short-unix _SYSTEMD_USER_UNIT=corn-control-agent.service | awk -v p="$name (pid $pid): reading its pages" 'index($0, p) {printf "%d", $1 * 1000; exit}')
+  if [ -z "$read" ]; then note "COLD $name: closed before it was read: $(agent_journal | grep "pid $pid" | tail -1)"; return; fi
+  note "COLD $name: the agent saw it after $((seen - from)) ms and read its pages after $((read - from)) ms"
+}
+for run in 1 2 3; do
+  rm -rf "$chrome_dir-cold" "$zen_profile-cold"
+  install -d -o "$owner" "$zen_profile-cold"; install -o "$owner" -m 644 "$zen_profile/user.js" "$zen_profile-cold/"
+  cold_start zen-bin "zen-browser --profile $zen_profile-cold $site/ok/"
+  cold_start chromium "chromium --user-data-dir=$chrome_dir-cold --no-first-run --password-store=basic --force-renderer-accessibility $site/ok/"
+done
+pkill -u "$owner" -xo zen-bin; pkill -u "$owner" -xo chromium
+within 20 bash -c "! pgrep -u $owner -x 'zen-bin|chromium' >/dev/null"
+chromium "$site/ok/"
+check "the first Chromium is open again" within 60 has_title "OK page - Chromium"
+chrome_pid=$(pgrep -u "$owner" -fo "user-data-dir=$chrome_dir ")
+
 step "a browser started without the accessibility switch"
 plain() { launch "chromium --user-data-dir=$chrome_dir-plain --no-first-run --password-store=basic $*"; }
 plain "$site/ok/"

@@ -174,10 +174,10 @@ public struct EditorSession: Sendable {
 
     // MARK: Apps on Linux
 
-    /// What the editor says under each app rule that closes nothing on Linux (as `cornctl list` says it).
-    public static func appNote(_ rule: AppRule, resolve: (String) -> String = LinuxAppRules.resolvingSymlinks,
-                               isScript: (String) -> Bool = { LinuxLaunchers.isScript($0) }) -> String? {
-        LinuxAppRules.notEnforced(rule, resolve: resolve, isScript: isScript).map { "not enforced on Linux: \($0)" }
+    /// What the editor says under each app rule that closes nothing here (as `cornctl list` says it); such a rule is
+    /// offered "Choose App…", which adds the app it stands for on this computer.
+    public static func appNote(_ rule: AppRule, local: LocalApps = .here) -> String? {
+        local.note(rule).map { "\(LocalApps.heading($0)): \($0)" }
     }
 
     /// Adds `rule` unless it is there already.

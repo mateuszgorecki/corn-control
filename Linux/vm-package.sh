@@ -200,6 +200,14 @@ phase1)
   bash /root/leftovers.sh
   systemctl daemon-reload
   check "after the printed command nothing by hand is left" corn-control-setup --check
+  own=$(getent passwd "$owner" | cut -d: -f6)/.config/systemd/user/corn-.service.d
+  as_owner mkdir -p "$own"; printf '[Service]\nExecStart=\nExecStart=/usr/bin/true\n' >"$own/x.conf"
+  check "a drop-in in the owner's home folder that starts something else: the owner step names it and refuses" \
+    bash -c "! SUDO_USER=$owner corn-control-setup >/root/own.log && grep -q '^  $own/x.conf' /root/own.log"
+  rm -r "$own"
+  mkdir -p /root/stand-in
+  check "root can't point the release script at another folder" \
+    bash -c "CORN_RELEASE_ROOT=/root/stand-in /usr/lib/corn-control/release dns 2>/dev/null; [ \$? = 2 ]"
 
   step "installed only: nothing runs, DNS is as before"
   check "the message names the owner step" grep -q 'sudo corn-control-setup' /root/install.log

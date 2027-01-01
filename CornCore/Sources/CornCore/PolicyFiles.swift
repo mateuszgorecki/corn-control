@@ -109,7 +109,7 @@ extension PolicyGuard {
         }
         if current != data {
             try makeFolder(folder, below: t.root, record: true)
-            try AtomicFile.write(data, to: dst, mode: 0o644)
+            try paths.unfinished.replace(dst, with: data, mode: 0o644)
         }
         if lastWritten != data { try AtomicFile.write(data, to: paths.copy(name), mode: 0o600) }
         return current != data
@@ -131,7 +131,7 @@ extension PolicyGuard {
         if fm.fileExists(atPath: original.path) {
             // The folder was there before the daemon came: it is made again, but not removed later.
             try makeFolder(folder, below: root, record: false)
-            try AtomicFile.write(try Data(contentsOf: original), to: dst, mode: Self.mode(original) ?? 0o644)
+            try paths.unfinished.replace(dst, with: try Data(contentsOf: original), mode: Self.mode(original) ?? 0o644)
             try fm.removeItem(at: original)
         } else {
             if Self.read(dst) != .absent {

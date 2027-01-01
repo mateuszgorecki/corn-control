@@ -331,6 +331,7 @@ extension DaemonRequest {
     var summary: String {
         switch self {
         case let .importConfiguration(c): "import of \(c.blocks.count) blocks"
+        case let .checkImport(c): "check of an import of \(c.blocks.count) blocks"
         case let .unlock(block, text): "unlock \(block)" + (text == nil ? "" : " (answer)")
         case let .saveBlock(block): "save \(block.name)"
         case let .deleteBlock(block): "delete \(block)"

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # The guest side of the VM test (Linux/vm-test.sh): runs as root in a CachyOS live session whose overlay survives a
 # reboot. Phase 1 installs the daemon, checks that its first start changes nothing (its built-in filters start off),
-# switches Adult and Protection on and checks DNS filtering, the firewall, repairs, a hung resolver, being offline,
-# NetworkManager, WireGuard, a VPN with DNS for every domain on its link (a kill switch, a rewritten
-# /etc/resolv.conf, uninstalling with it up) and uninstalling, then sets up again and forces a reboot in the middle of it. Phase 2 checks the recovery, a kill -9 in
-# the middle of a setup, and a last uninstall. Each phase ends with `PHASEn passed=N failed=M`.
+# imports a file from a Mac (synthetic) that switches Adult and Protection on and checks DNS filtering, the firewall,
+# repairs, a hung resolver, being offline, NetworkManager, WireGuard, a VPN with DNS for every domain on its link (a
+# kill switch, a rewritten /etc/resolv.conf, uninstalling with it up) and uninstalling, then sets up again and forces a
+# reboot in the middle of it. Phase 2 checks the recovery, a kill -9 in the middle of a setup, and a last uninstall.
+# Each phase ends with `PHASEn passed=N failed=M`.
 #
 # Checks that need the internet (packages, the encrypted upstream, the block lists) say so. Synthetic data only.
 set -uo pipefail
@@ -191,11 +192,27 @@ if [ "$phase" = phase1 ]; then
   check "names resolve as before (internet)" resolves "$free"
   check "the daemon's log says it added the built-in filters" bash -c "journalctl -b --no-pager -o cat -u corn-controld | grep -q 'added the built-in filters: Adult, Ads & trackers, Malware, Protection'"
 
-  step "switching the filters on, while something else holds port 53"
+  step "a file from a Mac imported into this fresh installation, while something else holds port 53"
   # Something else holds port 53 when the filters come on: the resolver waits for it instead of taking it over.
   systemctl start dnscrypt-proxy.service
   within 20 bash -c 'ss -Hlnu "sport = :53" | grep -q 127.0.0.1:53' || echo "note: the distribution's dnscrypt-proxy did not listen"
-  check "Adult and Protection switched on" filters_on
+  # What a Mac exports (synthetic): its Adult and Protection are on, and a block closes a macOS app.
+  as_owner cornctl export --to "/home/$owner/mac.json" >/dev/null || fail "the export of the fresh configuration"
+  json_edit "/home/$owner/mac.json" '
+for f in d["filters"]:
+    f["enabled"] = f["name"] in ("Adult", "Protection")
+d["blocks"] = [{"id": "00000000-0000-4000-8000-0000000000a2", "name": "From a Mac", "enabled": True, "mode": "continuous",
+                "web": ["mac.example.org"], "exceptions": [], "segments": [], "continuousBreak": {"none": {}}, "lock": {"none": {}},
+                "apps": [{"bundle": {"id": "com.example.chat", "path": "/Applications/Example Chat.app"}}]}]'
+  chown "$owner:" "/home/$owner/mac.json"
+  as_owner cornctl import --check --from "/home/$owner/mac.json" >/root/import-check.txt 2>&1
+  check "cornctl import --check says DNS will be filtered" grep -q "^DNS will be filtered on this computer: the import switches on Adult, Protection" /root/import-check.txt
+  check "and switches nothing on" presets_off
+  check "cornctl import takes it" bash -c "runuser -u $owner -- cornctl import --from /home/$owner/mac.json >/root/import.txt 2>&1"
+  sed 's/^/note: import: /' /root/import.txt
+  check "it says DNS is now filtered, and which rule closes nothing here" \
+    bash -c 'grep -q "^DNS is now filtered on this computer: the import switched on Adult, Protection" /root/import.txt && grep -q "From a Mac: Example Chat.app (com.example.chat): a macOS app rule" /root/import.txt'
+  check "Adult and Protection are on" bash -c "runuser -u $owner -- cornctl filters | grep -q '^Adult: on' && runuser -u $owner -- cornctl filters | grep -q '^Protection: on'"
 
   step "a block with a domain and an app folder (synthetic) while something else holds port 53"
   mkdir -p "/home/$owner/blocked"

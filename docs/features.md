@@ -20,6 +20,8 @@ A block is a named set of rules with its own schedule, breaks and lock. Blocks a
 
 **Apps** (MVP): an `.app` (matched by bundle ID, so moving or renaming doesn't help), a whole folder, or a single executable.
 
+The whole configuration goes to a file and back with `cornctl export` and `cornctl import`, also between macOS and Linux: an app rule of the other system is kept and closes nothing until its app is chosen. A list address with a sign-in is exported only with `--with-sign-ins`; without it the export stops and names the filter.
+
 Later: ready-made categories, import and export of rule lists, search keywords.
 
 ### When a block is active

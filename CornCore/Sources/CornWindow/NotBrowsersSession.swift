@@ -37,6 +37,13 @@ public struct NotBrowsersSession: Sendable {
         apps.first { LinuxBrowsers.listed(executable: $0.executable, desktopID: $0.id, notBrowsers: [entry]) }?.name
     }
 
+    /// The line under an entry: the installed app it names, or why it matches nothing here (`needsApp`: it is offered
+    /// "Choose App…", as an entry brought over from another system).
+    public static func line(_ entry: String, apps: [DesktopApp], local: LocalApps = .here) -> (text: String, needsApp: Bool)? {
+        if let name = appName(entry, apps: apps) { return (name, false) }
+        return local.note(notBrowser: entry).map { ("Matches nothing here: \($0)", true) }
+    }
+
     /// The request of "Add" for what is typed, `nil` while nothing is.
     public var addRequest: DaemonRequest? {
         let entry = typed.trimmingCharacters(in: .whitespacesAndNewlines)

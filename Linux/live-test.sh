@@ -136,6 +136,39 @@ grep -q "not enforced on Linux: folder /bin (a folder the whole system shares)" 
   || fail "list presents a rule on /bin as enforced: $out"
 grep -q "not enforced on Linux: folder /usr/lib/examplegame" <<<"$out" && fail "list marks an app's own folder: $out"
 ok "cornctl list works as the owner and marks the rules that close nothing"
+
+# The configuration as a file: what it exports it takes back unchanged, and a check changes nothing.
+as $owner cornctl export --to /home/owner/export.json >/dev/null || fail "export failed"
+[ "$(stat -c %a /home/owner/export.json)" = 600 ] || fail "others may read the exported file"
+out=$(as $owner cornctl import --from /home/owner/export.json 2>&1) || fail "the own export is refused: $out"
+grep -q "blocks: 3 (unchanged: 3)" <<<"$out" || fail "the own export changes something: $out"
+grep -q "Mac only: Example Game.app (com.example.game): a macOS app rule" <<<"$out" || fail "import doesn't name the macOS rule: $out"
+[ "$(as $owner cornctl export)" = "$(cat /home/owner/export.json)" ] || fail "an export, import and export differ"
+echo '{"version": 1, "blocks": []}' >/home/owner/empty.json
+out=$(as $owner cornctl import --check --from /home/owner/empty.json 2>&1) && fail "a check of a loosening import passed: $out"
+grep -q "would be refused: .*Games" <<<"$out" || fail "the check doesn't name the locked block: $out"
+[ "$(as $owner cornctl export)" = "$(cat /home/owner/export.json)" ] || fail "a check changed the configuration"
+ok "an export imports unchanged, rules for macOS apps are named, and a check changes nothing"
+
+# A list address with a sign-in leaves only when asked for, and never through a file that was there.
+sed 's#"filters" : \[#&{"id": "0B7F9A52-0000-4000-8000-00000000F001", "name": "Signed", "enabled": false, "sources": [{"url": "https://lists.example/b.txt?token=hush", "format": "domains"}]},#' \
+  /home/owner/export.json >/home/owner/signed.json
+out=$(as $owner cornctl import --from /home/owner/signed.json 2>&1) || fail "the filter with a sign-in is refused: $out"
+echo before >/home/owner/kept.json; chown owner:owner /home/owner/kept.json
+for to in "" "--to /home/owner/kept.json"; do
+  # shellcheck disable=SC2086
+  out=$(as $owner cornctl export $to 2>&1) && fail "an export with a sign-in passed: $out"
+  grep -q "nothing was exported: a list address of Signed holds a sign-in" <<<"$out" || fail "the refusal doesn't name the filter: $out"
+  if grep -q "hush\|blocks" <<<"$out"; then fail "the refusal shows the sign-in or the configuration: $out"; fi
+done
+[ "$(cat /home/owner/kept.json)" = before ] || fail "a refused export changed the file"
+out=$(as $owner cornctl export --with-sign-ins --to /home/owner/kept.json 2>&1) || fail "--with-sign-ins is refused: $out"
+grep -q "a list address of Signed holds a sign-in, which is exported too" <<<"$out" || fail "--with-sign-ins doesn't say so: $out"
+grep -q "token=hush" /home/owner/kept.json && [ "$(stat -c '%a %U' /home/owner/kept.json)" = "600 owner" ] || fail "the exported file: $(ls -l /home/owner/kept.json)"
+null=$(stat -Lc %a /dev/null)
+cornctl export --with-sign-ins --to /dev/null >/dev/null 2>&1 && [ "$(stat -Lc %a /dev/null)" = "$null" ] || fail "an export to /dev/null changed its mode"
+out=$(as $owner cornctl import --from /home/owner/export.json 2>&1) || fail "the import without the filter is refused: $out"
+ok "an export with a sign-in stops and names the filter, and goes on with --with-sign-ins"
 out=$(as $owner cornctl status 2>&1) || fail "status failed: $out"
 grep -q "Games: blocking · locked" <<<"$out" || fail "status doesn't show the block blocking and locked: $out"
 ok "cornctl status works as the owner"

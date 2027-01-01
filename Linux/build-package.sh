@@ -75,6 +75,9 @@ docker run --rm --init --name "$name" "${user[@]}" -e CORN_VERSION="$version" -e
   -e SOURCE_DATE_EPOCH="$(git -C "$top" show -s --format=%ct "$commit")" -e PKGEXT=.pkg.tar.zst \
   -e PACKAGER='corn-control <https://github.com/mateuszgorecki/corn-control>' \
   -v "$work/stage:/stage:ro" -v "$work/pack:/pack" -w /pack "$package_image" bash -euo pipefail -c '
+    # Each of the four programs holds the same 35 MB of Swift runtime, most of it ICU tables. A window longer than one
+    # program packs the repeats once: 30 MB instead of 96. 2^27 is the longest pacman unpacks.
+    echo "COMPRESSZST=(zstd -c -19 --long=27 -)" >/tmp/.makepkg.conf
     makepkg --nodeps --noconfirm >/tmp/log 2>&1 || { cat /tmp/log; exit 1; }
     bash /stage/Linux/check-package.sh *.pkg.tar.zst'
 package=$(cd "$work/pack" && echo *.pkg.tar.zst)

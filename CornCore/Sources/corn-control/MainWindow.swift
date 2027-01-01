@@ -25,6 +25,7 @@ final class MainWindow {
 
     private let daemonBanner: OpaquePointer
     private let agentBanner: OpaquePointer
+    private let browserBanner: OpaquePointer
     private let sections: OpaquePointer
     private let newButton: Widget
     private let refreshLists: Widget
@@ -36,9 +37,15 @@ final class MainWindow {
     private var closeAfterEditor = false
     /// The window's `close-request` is being emitted (Ctrl+W, the title bar's close button, the window manager).
     private var closing = false
-    private var dialogOpen: Bool { editor != nil || unlock != nil || notBrowsers != nil }
+    private var dialogOpen: Bool { editor != nil || unlock != nil || notBrowsers != nil || importing != nil || uninstalling != nil || browsers != nil }
     private var unlock: UnlockDialog?
     private var notBrowsers: NotBrowsersDialog?
+    private var importing: ImportDialog?
+    private var uninstalling: UninstallDialog?
+    private var browsers: BrowsersDialog?
+    private let switchFiles = SwitchFiles()
+    /// The browsers that can't be read for want of their start switch, as of the last refresh.
+    private(set) var switchOffers: [AccessibilitySwitch] = []
 
     init(application: Ptr, link: DaemonLink) {
         self.link = link
@@ -59,12 +66,21 @@ final class MainWindow {
         let notBrowsersButton = gtk_button_new_with_mnemonic("N_ot Browsers…")!
         cc_accessible_label(notBrowsersButton, "Not Browsers")
         gtk_widget_set_tooltip_text(notBrowsersButton, "Apps that are never treated as browsers")
+        let menu = gtk_menu_button_new()!
+        gtk_menu_button_set_icon_name(c(menu), "open-menu-symbolic")
+        gtk_menu_button_set_primary(c(menu), 1)
+        gtk_widget_set_tooltip_text(menu, "Main Menu (F10)")
+        cc_accessible_label(menu, "Main Menu")
+        adw_header_bar_pack_end(c(header), menu)
         adw_header_bar_pack_end(c(header), notBrowsersButton)
 
         daemonBanner = c(adw_banner_new("")!)
         adw_banner_set_use_markup(daemonBanner, 0)
         agentBanner = c(adw_banner_new("")!)
         adw_banner_set_use_markup(agentBanner, 0)
+        browserBanner = c(adw_banner_new("")!)
+        adw_banner_set_use_markup(browserBanner, 0)
+        adw_banner_set_button_label(browserBanner, "Fix…")
 
         sections = c(adw_view_stack_new()!)
         let switcher = adw_view_switcher_new()!
@@ -84,7 +100,7 @@ final class MainWindow {
         }
         gtk_widget_set_vexpand(w(sections), 1)
 
-        let content = box(true, spacing: 0, [w(daemonBanner), w(agentBanner), w(sections)])
+        let content = box(true, spacing: 0, [w(daemonBanner), w(agentBanner), w(browserBanner), w(sections)])
         let toolbar = adw_toolbar_view_new()!
         adw_toolbar_view_add_top_bar(c(toolbar), header)
         adw_toolbar_view_set_content(c(toolbar), content)
@@ -96,6 +112,19 @@ final class MainWindow {
         on(newButton, "clicked") { [unowned self] in newInSection() }
         on(refreshLists, "clicked") { [unowned self] in refreshFilterLists() }
         on(notBrowsersButton, "clicked") { [unowned self] in openNotBrowsers() }
+        on(browserBanner, "button-clicked") { [unowned self] in openBrowsers() }
+        let items = g_menu_new()!
+        for (title, name, open) in [("_Import Configuration…", "import", { [unowned self] in openImport() }),
+                                    ("_Browsers…", "browsers", { [unowned self] in openBrowsers() }),
+                                    ("_Uninstall…", "uninstall", { [unowned self] in openUninstall() })] as [(String, String, () -> Void)] {
+            let action = g_simple_action_new(name, nil)!
+            onPointer(action, "activate") { _ in open() }
+            g_action_map_add_action(c(window), c(action))
+            g_object_unref(c(action))
+            g_menu_append(items, title, "win.\(name)")
+        }
+        gtk_menu_button_set_menu_model(c(menu), c(items))
+        g_object_unref(c(items))
         onPointer(sections, "notify::visible-child-name") { [unowned self] _ in sectionChanged() }
         for section in WindowSection.allCases {
             shortcut(section.shortcut) { [unowned self] in if !dialogOpen { showSection(section) } }
@@ -243,18 +272,27 @@ final class MainWindow {
         unlock?.render()
     }
 
-    private func render() {
+    func render() {
         let daemon = state.daemonLine
         adw_banner_set_title(daemonBanner, daemon ?? "")
         adw_banner_set_revealed(daemonBanner, daemon == nil ? 0 : 1)
         let agent = state.agentLine
         adw_banner_set_title(agentBanner, agent ?? "")
         adw_banner_set_revealed(agentBanner, agent == nil ? 0 : 1)
+        switchOffers = state.reach == .answering
+            ? AccessibilitySwitch.offers(state.status?.agentBrowsers ?? [], folder: switchFiles.folder,
+                                         executable: SwitchFiles.executable, read: switchFiles.read) : []
+        let browserLine = AccessibilitySwitch.line(switchOffers)
+        if let browserLine { adw_banner_set_title(browserBanner, browserLine) }
+        adw_banner_set_revealed(browserBanner, browserLine == nil ? 0 : 1)
         blocks.render(state, now: now)
         filters.render(state, now: now)
         editor?.render()
         unlock?.render()
         notBrowsers?.render()
+        importing?.render()
+        uninstalling?.render()
+        browsers?.render()
     }
 
     // MARK: Dialogs
@@ -336,10 +374,31 @@ final class MainWindow {
     }
 
     func openNotBrowsers() {
-        guard notBrowsers == nil else { return }
+        guard !dialogOpen else { return }
         let dialog = NotBrowsersDialog(window: self)
         notBrowsers = dialog
         dialog.present(over: window) { [unowned self] in notBrowsers = nil }
+    }
+
+    private func openImport() {
+        guard !dialogOpen else { return }
+        let dialog = ImportDialog(window: self)
+        importing = dialog
+        dialog.present(over: window) { [unowned self] in importing = nil }
+    }
+
+    private func openUninstall() {
+        guard !dialogOpen else { return }
+        let dialog = UninstallDialog(window: self)
+        uninstalling = dialog
+        dialog.present(over: window) { [unowned self] in uninstalling = nil }
+    }
+
+    private func openBrowsers() {
+        guard !dialogOpen else { return }
+        let dialog = BrowsersDialog(window: self, files: switchFiles)
+        browsers = dialog
+        dialog.present(over: window) { [unowned self] in browsers = nil }
     }
 }
 

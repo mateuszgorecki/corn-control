@@ -16,11 +16,12 @@
 # are the same; CornLinuxTests/ReleaseScriptTests.swift runs this script on files those write.
 set -uo pipefail
 
-# Tests only: a folder that stands for /, also for /proc/uptime, with the system's programs replaced through PATH.
-# Never the real /, so nothing in the environment changes the programs or the waiting of a run on the system itself.
+# Tests only: a folder that stands for /, also for /proc/timer_list, with the system's programs replaced through PATH.
+# Never the real / and never for root, so nothing in the environment changes the programs or the waiting of a run on the
+# system itself.
 root=${CORN_RELEASE_ROOT:-}
-if [ -n "$root" ] && { [ ! -d "$root" ] || [ "$root" -ef / ]; }; then
-  echo "corn-control: CORN_RELEASE_ROOT is a test's folder, not $root" >&2
+if [ -n "$root" ] && { [ "$(/usr/bin/id -u)" = 0 ] || [ ! -d "$root" ] || [ "$root" -ef / ]; }; then
+  echo "corn-control: CORN_RELEASE_ROOT is a test's folder, not $root, and never for root" >&2
   exit 2
 fi
 [ -n "$root" ] || export PATH=/usr/bin:/usr/sbin
@@ -61,6 +62,8 @@ json_record="\\{($json_string|[^\"{}])*\\}"
 # What the JSON string $1 (with its quotes) says, into `text`; fails where it is no valid string.
 text=''
 unquote() {
+  # A number or null is no name.
+  [[ $1 == \"*\" && ${#1} -ge 2 ]] || return 1
   local in=${1#\"} c low
   in=${in%\"}
   text=''
@@ -115,8 +118,9 @@ read_link() {
   local rest=${1#\{} key value have=''
   local field="^,?\"([A-Za-z]+)\":($json_string|$json_strings|[0-9]+|true|false|null)"
   index=''; name=''; servers=''; domains=''; route=''
-  # The name first: the keys come in any order, and a record that can't be read is still named.
+  # The name and the index first: the keys come in any order, and a record that can't be read is still named.
   if [[ $rest =~ \"name\":($json_string) ]] && unquote "${BASH_REMATCH[1]}"; then name=$text; fi
+  if [[ $rest =~ \"index\":([0-9]+) ]]; then index=${BASH_REMATCH[1]}; fi
   while [[ $rest =~ $field ]]; do
     key=${BASH_REMATCH[1]}; value=${BASH_REMATCH[2]}
     rest=${rest#"${BASH_REMATCH[0]}"}
@@ -204,7 +208,7 @@ give_back_links() {
     rest=${rest#"$record"}
     if [[ $rest == ,\{* ]]; then rest=${rest#,}; fi
     if ! read_link "$record"; then
-      problem "can't read what DNS ${name:-a link} had: reconnect ${name:-every VPN that is up} (its record stays in $cleared_links)"
+      problem "can't read what DNS ${name:-link ${index:-of an unknown number}} had: reconnect ${name:-every VPN that is up} (its record stays in $cleared_links)"
       kept+=,$record
       continue
     fi
@@ -272,8 +276,18 @@ answers() {
   [ "$reply" = CC ]
 }
 
-# Whole seconds since boot. Not bash's SECONDS, which follow the clock: network time may set that by hours at boot.
-uptime_now() { local up; read -r up _ <"$root/proc/uptime" && echo "${up%.*}"; }
+# Whole seconds the system has been awake since boot: the clock of systemd's ...TimestampMonotonic, which the daemon's
+# start is compared with. /proc/uptime also counts the time asleep, so after a suspend a daemon that just started would
+# look as if it had run for long, and the wait below would be over at once. Not bash's SECONDS either, which follow the
+# clock: network time may set that by hours at boot.
+uptime_now() {
+  local now at ns rest
+  while read -r now at ns rest; do
+    if [ "$now $at $rest" = "now at nsecs" ]; then echo $((ns / 1000000000)); return; fi
+  done <"$root/proc/timer_list"
+  # Every kernel has the file above; without it a wait that may end early is better than one that never does.
+  read -r ns _ <"$root/proc/uptime" && echo "${ns%.*}"
+}
 
 # The daemon has run for 20 s in one go: it starts, so the pin is its business again and it fails closed.
 settle=20
@@ -380,6 +394,31 @@ plain_path() {
   done
 }
 
+# Removes the files a killed daemon had not renamed into place yet. It writes each under a random name that it records
+# in the store before it makes the file (`UnfinishedFiles`), so what such a record names is the daemon's own, also cut
+# off or empty. Anything else stays, and is named: a file without a record under a name like it isn't even looked at.
+release_unfinished() {
+  local record id file
+  for record in "$store"/unfinished/*; do
+    [ -f "$record" ] || continue
+    id=$(basename "$record")
+    file=$(<"$record")
+    if ! [[ $id =~ ^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$ && ${file##*/} = ".corn-control-$id.tmp" ]] || ! plain_path "$file"; then
+      problem "$record names no unfinished file of the daemon's (${file:-it is empty}): left as it is"; continue
+    fi
+    if [ -L "$file" ] || [ -e "$file" ]; then
+      if [ -L "$file" ] || [ ! -f "$file" ] || [ ! -O "$file" ]; then
+        problem "$file isn't the file the daemon was writing: left as it is"; continue
+      fi
+      if ! rm -f "$file"; then problem "can't remove $file"; continue; fi
+    fi
+    rm -f "$record"
+  done
+  # A record that was itself being written: no file was made for it yet.
+  rm -f "$store"/unfinished/.*.tmp
+  if [ -d "$store/unfinished" ]; then rmdir --ignore-fail-on-non-empty "$store/unfinished"; fi
+}
+
 # Puts back every browser policy file the daemon took over, byte for byte and with its mode, or removes it where there
 # was none; then removes the folders the daemon made, where they are empty. What can't be put back is named and stays in
 # the store.
@@ -440,6 +479,8 @@ release_all() {
   systemctl disable corn-controld.service 2>/dev/null
   release_agents
   release_dns
+  # Only here, where the daemon is stopped: a running one may be about to rename them.
+  release_unfinished
   release_policies
   if live; then systemctl clean --what=cache corn-control-dns.service 2>/dev/null; fi
   rm -rf "$root/var/cache/corn-control-dns" "$root/var/cache/private/corn-control-dns" "$root/run/corn-control"

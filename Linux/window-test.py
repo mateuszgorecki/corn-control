@@ -6,6 +6,8 @@ import json
 import os
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -82,10 +84,10 @@ def shot(name):
 # MARK: Daemon and window
 
 
-def start_daemon():
+def start_daemon(*arguments):
     global daemon
     os.makedirs(DEV, exist_ok=True)
-    daemon = subprocess.Popen([f"{BIN}/corn-controld", "--dev", DEV], stdout=open(LOGS["daemon"], "a"), stderr=subprocess.STDOUT)
+    daemon = subprocess.Popen([f"{BIN}/corn-controld", "--dev", DEV, *map(str, arguments)], stdout=open(LOGS["daemon"], "a"), stderr=subprocess.STDOUT)
     until(lambda: cornctl("status").returncode == 0, "the dev daemon to answer")
 
 
@@ -599,6 +601,8 @@ def main():
     segment_focus()
     filters()
     statistics()
+    import_from_mac()
+    browser_switch()
 
     # One instance: a second launch raises the first and ends.
     second = subprocess.Popen([f"{BIN}/corn-control", "--dev", DEV], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -612,6 +616,7 @@ def main():
     ok("a second launch hands over to the first window and ends")
 
     screenshots()
+    uninstall()
 
     # Closing the window with an editor's changes unsaved asks as Cancel does; Discard closes it and the process ends.
     press(find("New Block", role="button"))
@@ -867,6 +872,233 @@ def not_browsers():
     find("No apps are on the list.", root=dialog)
     close_dialog(dialog)
     ok("both entries are removed from the not-a-browser list, as cornctl shows")
+
+
+def menu(mnemonic, title):
+    """Opens the main menu with F10 and chooses an item by its underlined letter (GTK keeps a menu's items off the
+    accessibility bus); returns the dialog named `title`."""
+    key("76")  # F10 by its key code: by name xdotool presses Alt with it on this keyboard map
+    time.sleep(0.5)
+    shot("menu")
+    key(mnemonic)
+    return find(title, role="dialog")
+
+
+def choose_file(name, dialog):
+    """Picks the file `name` of the home folder in GTK's file chooser, a window of its own."""
+    press(find("Choose File", root=dialog))
+    title = "Choose a configuration file"
+
+    def chooser():
+        return run("xdotool", "search", "--onlyvisible", "--name", title, check=False).stdout.split()
+
+    until(chooser, "the file chooser")
+    time.sleep(0.5)
+    click(find("Home", role="label"))
+    click(find(name, role="label"))
+    time.sleep(0.3)
+    press(find("Open", role="button"))
+    until(lambda: not chooser(), "the file chooser to close")
+
+
+def import_from_mac():
+    """A file from a Mac: refused while a block is locked, then imported, and the app its rule stands for chosen, in the
+    import dialog and in the editor."""
+    apps = os.path.expanduser("~/.local/share/applications")
+    os.makedirs(apps, exist_ok=True)
+    with open(f"{apps}/example-viewer.desktop", "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=Example Viewer\nExec=/usr/bin/true %U\nIcon=image-x-generic\n")
+    program = os.path.realpath("/usr/bin/true")
+    # What was set up before is put back for the steps that follow.
+    stop_daemon()
+    os.rename(DEV, f"{DEV}-before")
+    start_daemon()
+    config([block_json(6, "Guarded", web=["guarded.test"], lock={"delay": {"minutes": 60}})], filters=[filter_json(6, "Extra")])
+    chat = {"bundle": {"id": "com.example.chat", "path": "/Applications/Example Chat.app"}}
+    path = os.path.expanduser("~/mac.json")
+    with open(path, "w") as f:
+        json.dump({"version": 1, "blocks": [block_json(7, "From Mac", web=["mac.test"], apps=[chat], lock={"delay": {"minutes": 60}})],
+                   "filters": [filter_json(7, "Mac Filter", extraDomains=["ads.test"])], "notBrowsers": ["com.example.viewer"]}, f)
+
+    dialog = menu("i", "Import Configuration")
+    if enabled(find("Import", role="button", root=dialog)):
+        fail("Import is on before a file is chosen")
+    choose_file("mac.json", dialog)
+    refused = until(lambda: says("Refused: "), "the daemon to refuse the import over a locked block")
+    if "Guarded" not in refused[0] or enabled(find("Import", role="button", root=dialog)) or "From Mac" in cornctl("list").stdout:
+        fail(f"the import over a locked block: {refused[0]}")
+    press(find("Close", role="button", root=dialog))  # the file chooser took the keyboard focus, which no window manager gives back
+    until(no_dialog, "the dialog to close")
+    ok(f"an import that would remove a locked block is refused in the window: {refused[0]}")
+
+    stop_daemon()
+    shutil.rmtree(DEV)
+    start_daemon()
+    find("No blocks")
+    dialog = menu("i", "Import Configuration")
+    notes = os.path.expanduser("~/notes.json")
+    with open(notes, "w") as f:
+        f.write("not a configuration")
+    choose_file("notes.json", dialog)
+    until(lambda: says("notes.json can't be imported: "), "the window to say the file is no configuration")
+    choose_file("mac.json", dialog)
+    until(lambda: says("Blocks: 1 (new: From Mac)."), "the summary")
+    if not says("2 app entries of another system do nothing here") or not says("DNS isn't filtered on this computer: Mac Filter is on"):
+        fail(f"the summary: {row_lines()}")
+    if "From Mac" in cornctl("list").stdout:
+        fail("the file was imported before Import was pressed")
+    button = until(lambda: (lambda b: b if enabled(b) else None)(find("Import", role="button", root=dialog)), "Import to be offered")
+    shot("import-summary")
+    press(button)
+    until(lambda: says("Imported mac.json."), "the import")
+    if "From Mac" not in cornctl("list").stdout or "com.example.viewer" not in cornctl("not-browsers").stdout:
+        fail(f"cornctl list: {cornctl('list').stdout}")
+    press(until(lambda: find_now(lambda n: (n.get_name() or "").startswith("Choose the app for ") and n.get_name().endswith(" in From Mac"), dialog),
+                "the rule's Choose App"))
+    chooser = find("Choose App", role="dialog")
+    focus(find("Search apps", root=chooser))
+    type_text("Example Viewer")
+    click(find("Example Viewer", role="list item", root=chooser))
+    until(lambda: says("From Mac: Example Viewer added"), "the chosen app beside the rule")
+    rules = json.loads(cornctl("export").stdout)["blocks"][0]["apps"]
+    if rules != [chat, {"binary": {"path": program}}]:
+        fail(f"the block's app rules: {rules}")
+    shot("import-done")
+    close_dialog(dialog)
+    ok("a file from a Mac is read, summed up and imported; its app rule is kept and the app chosen here is added beside it")
+
+    # The same offer in the editor and in the not-a-browser list, where the locked block has the daemon refuse it.
+    press(find("Edit From Mac"))
+    editor = find("Edit Block", role="dialog")
+    press(until(lambda: find_now(lambda n: (n.get_name() or "").startswith("Choose the app for "), editor), "the editor's Choose App"))
+    press(find("Close", role="button", root=find("Choose App", role="dialog")))
+    gone("Choose App")
+    press(find("Cancel", root=editor))
+    until(no_dialog, "the editor to close")
+    press(find("Not Browsers", role="button"))
+    dialog = find("Not Browsers", role="dialog")
+    press(find("Choose the app for com.example.viewer", root=dialog))
+    chooser = find("Choose App", role="dialog")
+    focus(find("Search apps", root=chooser))
+    type_text("Example Viewer")
+    click(find("Example Viewer", role="list item", root=chooser))
+    until(lambda: says("Refused: "), "the refusal of a not-a-browser entry")
+    close_dialog(dialog)
+    ok("the editor and the not-a-browser list offer the app too; a locked block refuses the entry, as the daemon words it")
+
+    stop_daemon()
+    shutil.rmtree(DEV)
+    os.rename(f"{DEV}-before", DEV)
+    start_daemon()
+    until(lambda: not find_now(lambda n: n.get_name() == "Switch From Mac" and showing(n)), "the window to show what was there before")
+
+
+def report(browsers):
+    """A usage report to the daemon as the agent sends it, with `browsers` as the ones it sees."""
+    now = time.time() - 978307200  # Foundation's dates count from 2001
+    body = json.dumps({"reportUsage": {"_0": {"seconds": [], "at": now, "enforcing": True, "browsers": [], "seen": browsers}}}).encode()
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(f"{DEV}/daemon.sock")
+        s.sendall(struct.pack(">I", len(body)) + body)
+        size = struct.unpack(">I", s.recv(4, socket.MSG_WAITALL))[0]
+        answer = json.loads(s.recv(size, socket.MSG_WAITALL))
+    if "snapshot" not in answer:
+        fail(f"the daemon's answer to the report: {answer}")
+
+
+def browser_switch():
+    """A browser the agent reports unreadable for want of its start switch: one click adds the line to the user's file,
+    another takes it out; Ardia, which has no such file, gets the commands to copy. `window-test.sh` puts programs that
+    only wait where the two browsers' packages put theirs."""
+    why = "unreadable: started without --force-renderer-accessibility"
+    running = [subprocess.Popen([p, "-c", "read line"], stdin=subprocess.PIPE) for p in ("/usr/lib/chromium/chromium", "/usr/lib/ardia/ardia")]
+    flags = os.path.expanduser("~/.config/chromium-flags.conf")
+    os.makedirs(os.path.dirname(flags), exist_ok=True)
+    before = "# mine\n--ozone-platform=wayland"
+    with open(flags, "w") as f:
+        f.write(before)
+    try:
+        report([{"name": name, "pid": p.pid, "reading": why, "unreadable": True} for name, p in zip(("chromium", "ardia"), running)])
+        until(lambda: says("Chromium and Ardia can't be read: they were started without"), "the line about the browsers")
+        press(find("Fix…", role="button"))
+        dialog = find("Browsers", role="dialog")
+        steps = until(lambda: says("mkdir -p ~/.local/share/applications"), "the commands for Ardia")[0]
+        press(find("Copy the steps for Ardia", root=dialog))
+        until(lambda: run("xclip", "-selection", "clipboard", "-o", check=False).stdout == steps, "the commands in the clipboard")
+        if open(flags).read() != before:
+            fail("the file was changed without a click")
+        shot("browsers")
+        press(find("Add the switch for Chromium", root=dialog))
+        until(lambda: says(f"The switch is in {flags}."), "the window to say the switch is in the file")
+        if open(flags).read() != before + "\n--force-renderer-accessibility\n":
+            fail(f"the file after Add: {open(flags).read()!r}")
+        if not says(f"{flags} starts Chromium with the switch. Undo takes its line out, also one you wrote yourself."):
+            fail("the dialog doesn't say what Undo takes out")
+        press(find("Take the switch for Chromium out", root=dialog))
+        find("Add the switch for Chromium", root=dialog)
+        if open(flags).read() != before + "\n":
+            fail(f"the file after Undo: {open(flags).read()!r}")
+        close_dialog(dialog)
+        report([])
+        until(lambda: not says("Chromium and Ardia can't be read"), "the line to go")
+        menu("b", "Browsers")
+        find("No running browser lacks it.")
+        close_dialog(find("Browsers", role="dialog"))
+        ok("the switch of an unreadable browser is added to the user's file by a click and taken out by another; Ardia gets commands")
+    finally:
+        for p in running:
+            p.kill()
+            p.wait()
+
+
+def uninstall():
+    """Refused under a locked block, waiting out Protection's cooldown, cancelled, done, and set up again."""
+    protection = filter_json(8, "Shield", resolver={"upstream": "example", "bootstrap": ["192.0.2.1"], "safeSearch": False})
+
+    def fresh(block, *arguments):
+        stop_daemon()
+        shutil.rmtree(DEV)
+        start_daemon(*arguments)
+        config([block], filters=[protection])
+        find(f"Switch {block['name']}")
+        return menu("u", "Uninstall corn-control")
+
+    def press_uninstall(dialog):
+        """Once it is on: the window may still show the last daemon's Held for a moment."""
+        press(until(lambda: find_now(lambda n: n.get_name() == "Uninstall" and n.get_role_name() == "button" and showing(n) and enabled(n), dialog),
+                    "Uninstall to be on"))
+
+    dialog = fresh(block_json(8, "Held", web=["held.test"], lock={"delay": {"minutes": 60}}))
+    why = until(lambda: says("Not possible now: Held is active and locked"), "the refusal")[0]
+    if enabled(find("Uninstall", role="button", root=dialog)):
+        fail("Uninstall is offered while a locked block is active")
+    close_dialog(dialog)
+    ok(f"uninstalling is off while a locked block is active: {why}")
+
+    dialog = fresh(block_json(8, "Held", web=["held.test"]))
+    press_uninstall(dialog)
+    until(lambda: says("Protection goes away at "), "the cooldown")
+    shot("uninstall-waiting")
+    press(find("Cancel Uninstalling", root=dialog))
+    until(lambda: says("uninstalling cancelled"), "the cancelled uninstall")
+    find("Uninstall", role="button", root=dialog)
+    if "held.test" not in cornctl("list").stdout or "uninstalling" in cornctl("status").stdout:
+        fail(f"after the cancel: {cornctl('status').stdout}")
+    close_dialog(dialog)
+    ok("an uninstall waits out Protection's cooldown, shows when it ends, and can be cancelled")
+
+    dialog = fresh(block_json(8, "Held", web=["held.test"]), "--cooldown", 2)
+    press_uninstall(dialog)
+    until(lambda: says("corn-control is uninstalled: "), "the finished uninstall", 30)
+    if not says("sudo pacman -R corn-control") or "uninstalled at" not in cornctl("status").stdout:
+        fail(f"after the uninstall: {row_lines()}; {cornctl('status').stdout}")
+    shot("uninstall-done")
+    press(find("Set Up Again", root=dialog))
+    until(lambda: says("set up again"), "the daemon to be set up again")
+    if "uninstalled" in cornctl("status").stdout:
+        fail(f"after Set Up Again: {cornctl('status').stdout}")
+    close_dialog(dialog)
+    ok("the uninstall ends with the package's command, and Set Up Again starts the daemon's setup anew")
 
 
 def segment_focus():

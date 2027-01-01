@@ -172,9 +172,13 @@ import Testing
     }
 
     @Test func linuxAppRulesThatCloseNothingAreNamed() {
-        #expect(EditorSession.appNote(.folder(path: "/usr/bin"), resolve: { $0 }) == "not enforced on Linux: a folder the whole system shares")
-        #expect(EditorSession.appNote(.bundle(id: "com.example", path: "/Applications/Example.app"), resolve: { $0 }) == "not enforced on Linux: a macOS app rule")
-        #expect(EditorSession.appNote(.binary(path: "/usr/lib/game/game"), resolve: { $0 }) == nil)
+        let local = LocalApps(system: .linux, exists: { $0 == "/usr/lib/game/game" || $0 == "/usr/bin" }, notEnforced: {
+            LinuxAppRules.notEnforced($0, resolve: { $0 }, isScript: { _ in false })
+        })
+        #expect(EditorSession.appNote(.folder(path: "/usr/bin"), local: local) == "not enforced on Linux: a folder the whole system shares")
+        #expect(EditorSession.appNote(.bundle(id: "com.example", path: "/Applications/Example.app"), local: local) == "not enforced on Linux: a macOS app rule")
+        #expect(EditorSession.appNote(.binary(path: "/usr/lib/game/game"), local: local) == nil)
+        #expect(EditorSession.appNote(.binary(path: "/usr/lib/gone/gone"), local: local) == "closes nothing now: not on this computer")
         var editor = EditorSession()
         editor.add(.binary(path: "/opt/x/x"))
         editor.add(.binary(path: "/opt/x/x"))
