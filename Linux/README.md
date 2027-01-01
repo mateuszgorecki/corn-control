@@ -37,6 +37,11 @@ processor, also one without AVX2. It checks the programs' instructions (`Linux/c
 the units' paths and the package with `namcap` (`Linux/check-package.sh`, which explains the warnings that stay).
 What it needs from the distribution are the package's dependencies, `dnscrypt-proxy` and `nftables` among them.
 
+Each of the four programs carries Swift's runtime (about 62 MB a program, most of it the same Unicode tables; no debug
+data). The package is packed so that those repeats count once: about 30 MB to download, 250 MB installed. One shared copy
+of the runtime would save the disk space too, but then a program could start between two versions of it during an update,
+or not at all without it. A blocker must come up at boot, so each program stands on its own.
+
 The version is the repository's (`MARKETING_VERSION` in `project.yml`): `0.2.6` for the commit tagged `v0.2.6`,
 `0.2.6.r12.gabc1234` for one 12 commits later, `0.2.7pre.r345.gabc1234` once the version was raised but not tagged.
 pacman orders them that way. `CORN_PKGREL=2` packs the same version again as a newer package.
@@ -49,6 +54,22 @@ drop-ins that change which program a unit of corn-control starts (`ExecStart`), 
 `~/.config/systemd/user`, where an agent's unit of your own counts too.
 The configuration and the locks stay.
 
+### Moving from a Mac
+
+1. On the Mac: `cornctl export --to corn-control.json`. It is the whole configuration (blocks, locks, filters, "not
+   browsers") without statistics, running unlocks or secrets. Copy the file over.
+2. Here, after `sudo corn-control-setup`: open `corn-control`, main menu → **Import Configuration…**, choose the file,
+   read the summary and press **Import**. In a terminal: `cornctl import --check --from corn-control.json` says what
+   would happen and changes nothing, without `--check` it imports.
+3. If Protection is on in the file, **DNS is filtered here from then on** (the summary says so first), and only an
+   uninstall takes that down.
+4. Choose the Linux app for each app rule of the Mac: **Choose App…** in the import's result, or later in the block's
+   editor and in "Not Browsers…". Until then such a rule closes nothing. The Mac's rule stays beside the new one, so
+   the file can go back to the Mac.
+
+An import replaces the configuration that is here. It is refused, with the reason, where that would loosen a locked
+block or filter.
+
 ### Update
 
 `sudo pacman -U` with the newer package is all. The daemon and the agent go over to their new programs by themselves,
@@ -57,7 +78,11 @@ neither the session nor a browser is closed. An open window goes on with its old
 
 ### Remove
 
-`sudo pacman -R corn-control` takes everything down before its files go, whatever state it is in (blocks and filters
+The window's main menu → **Uninstall…** (or `cornctl uninstall`) takes the blocks, the filters and the configuration
+down by the rules of the locks: refused while something is locked, Protection with its 30-minute cooldown, which can be
+cancelled. Then `sudo pacman -R corn-control` removes the package.
+
+`sudo pacman -R corn-control` alone takes everything down before its files go, whatever state it is in (blocks and filters
 on, a VPN up, a daemon that hangs, is disabled or can't start): the daemon and the agent, the firewall table, the DNS
 drop-ins, a VPN's cleared DNS, the resolver with its cache, and the browser policies. A lock doesn't refuse it: who
 removes packages is root. `/usr/lib/corn-control/release`, a shell script, does it without the daemon.
@@ -117,7 +142,7 @@ sudo systemctl daemon-reload && sudo systemctl enable corn-control-rescue
 ```
 
 `--set-owner` writes the one user besides root the daemon serves to `/var/lib/corn-control/owner` (root only).
-Configurations exported on macOS import here (`cornctl import --from FILE`). To take such an installation down, run
+To take such an installation down, run
 `sudo /usr/local/lib/corn-control/release all` and delete the files.
 
 ## The window
@@ -134,6 +159,10 @@ and Ctrl+3 (Ctrl+N makes a new block or filter in the one shown):
   a pattern per block so it reads without colour; every value is also text (the chart's description, a tooltip per
   bar and the "Values" list) for screen readers. Below are the blocks' totals, the sites and apps stopped most, and
   the last stops. The section asks the daemon for new numbers every 5 s only while it is shown.
+
+The main menu (F10) has **Import Configuration…** (see "Moving from a Mac"), **Browsers…** (the browsers the agent can't
+read for want of their switch, see "Chromium's switch") and **Uninstall…** (its state and cooldown, cancelling, setting
+up again, and the command that removes the package).
 
 "Not Browsers…" in the header lists the apps that are never treated as browsers, and adds one typed or chosen from
 the installed apps; what is stored is the program's real path, which is what the agent and the daemon match. Every
@@ -164,7 +193,7 @@ script is listed with "a rule would close nothing" and adds no rule. "Add Runnin
 programs (by their real executable, without interpreters and browsers' helper programs), and "Add Executable…" treats
 a chosen script the same way.
 Rules that don't close anything on Linux (a folder the whole system shares, a macOS app, an interpreter, a script)
-say so in the editor.
+say so in the editor; a macOS app's has "Choose App…" beside it.
 
 ## Files
 
@@ -213,10 +242,36 @@ cornctl status
 with it) and `ACCESSIBILITY_ENABLED=1` (Chromium comes onto the accessibility bus only with it) from the next login.
 For the session already running, the agent sets both in Hyprland itself (`hl.env`, or the `env` keyword of a classic
 configuration; it asks again every 5 s while Hyprland is too busy to answer), so a browser Hyprland starts from then on
-has them; a browser started earlier is read only after a restart. Chromium shows its pages only with `--force-renderer-accessibility` on its command line; on Arch its launcher
-reads that from `~/.config/chromium-flags.conf` (one switch per line). The agent never changes a browser's files or a
-package's: a browser started without what it needs counts as unreadable (below), and `cornctl status` and the log say
-what it lacks.
+has them; a browser started earlier is read only after a restart. Chromium shows its pages only with a switch on its
+command line (next section).
+The agent never changes a browser's files or a package's: a browser started without what it needs counts as unreadable
+(below), and `cornctl status` and the log say what it lacks.
+
+### Chromium's switch
+
+Chromium browsers show their pages only when they are started with `--force-renderer-accessibility`. While one runs
+without it, the window says so: **Fix…** opens "Browsers", where one click adds the switch as a line to your own file of
+that browser. What is in the file stays, **Undo** takes the line out again, and nothing changes without a click. Restart
+the browser afterwards. What works depends on how the package starts its browser:
+
+| Browser (package) | Your file in `~/.config` |
+|---|---|
+| Chromium (`chromium`) | `chromium-flags.conf` |
+| Google Chrome (`google-chrome`) | `chrome-flags.conf` |
+| Brave (`brave-bin`) | `brave-flags.conf` |
+| Brave Origin (`brave-origin-bin`) | `brave-origin-flags.conf` |
+| Microsoft Edge (`microsoft-edge-stable-bin`) | `microsoft-edge-stable-flags.conf` |
+| Ardia (`ardia-bin`) | none: start it with the switch |
+
+Ardia reads no such file, and its `ARDIA_SWITCHES` variable doesn't bring the switch to the pages. The window gives the
+commands to copy, which make a desktop entry of your own that starts it with the switch:
+
+```sh
+mkdir -p ~/.local/share/applications
+sed 's/^Exec=ardia/& --force-renderer-accessibility/' /usr/share/applications/ardia.desktop > ~/.local/share/applications/ardia.desktop
+```
+
+Key bindings and scripts that start it need the switch as well. Any other Chromium browser gets the same advice in words.
 
 The unit restarts the agent a second after it ends (`Restart=always`). It runs with `CAP_WAKE_ALARM` as an ambient
 capability: the processes of a systemd session carry it, and the kernel hides a process's executable and environment
@@ -432,6 +487,8 @@ Limitations:
   of a tab.
 - A browser engine other than Gecko or Chromium is read only if a `.desktop` file names it as a browser and its
   documents carry `DocURL` or `URI`.
+- A browser gets no extra time after its start, as on macOS: after two reads in a row without an answer in time, or ten
+  that show no page, it counts as unreadable.
 
 ## DNS filters and the firewall
 
@@ -441,9 +498,9 @@ The daemon's first start with an empty store adds the built-in filters (Adult, A
 each of them off, and says so in its log. macOS switches Adult and Protection on at once; on Linux nothing changes
 until the user does: no resolver runs, systemd-resolved, NetworkManager, nftables and `/etc/resolv.conf` stay as they
 were, and `cornctl status` says `resolver: off`. Switch a filter on in the window's Filters or with
-`cornctl filters enable Adult`. A store that already holds filters gets only the Protection filter if it has none
-(it can't be deleted), switched off too; a filter the user removed doesn't come back. After `cornctl uninstall
---cancel` the built-in filters come back the same way, off.
+`cornctl filters enable Adult`. Importing a file in which filters are on switches them on too, and says so.
+A store that already holds filters gets only the Protection filter if it has none (it can't be deleted), switched off
+too; a filter the user removed doesn't come back. After `cornctl uninstall --cancel` the built-in filters come back the same way, off.
 
 ### While a filter is on
 
@@ -526,9 +583,8 @@ Limitations:
   only 127.0.0.1, the resolver itself. Status then says `failed: only the firewall is on`. Otherwise status says
   `failed: DNS protection is off` with the reason, and the firewall stays off.
 - If `dnscrypt-proxy` is removed, or the daemon is disabled and the machine reboots, while DNS is pinned, the
-  drop-ins keep system DNS on 127.0.0.1 where nothing answers, so names don't resolve until the daemon runs with
-  the resolver again or the drop-ins are removed. The package will handle that when it is removed; for now, run
-  `cornctl uninstall` first.
+  drop-ins keep system DNS on 127.0.0.1 where nothing answers. The package handles both (see "No dead DNS"); an
+  installation by hand needs `corn-control-rescue.service` for the reboot.
 - After a reboot, the table and the resolver come back when the daemon starts (`multi-user.target`), not earlier.
 - A DNS server that a program asks directly on a port other than 53/853, or DoH to a server not on the list, is not
   refused (as on macOS).
@@ -587,8 +643,9 @@ Limitations:
   folder (`/usr/lib/<app>`, `/opt/<app>`, a game library). A `.folder` rule on a folder the whole system shares
   (`/`, `/usr`, `/usr/bin`, `/usr/lib`, `/usr/share`, `/bin`, `/opt`, `/etc` and the like, also when the rule's
   folder is a symlink to one) closes nothing: `cornctl list` marks it as not enforced on Linux.
-- `.bundle` rules match their path only. A rule imported from macOS names an `.app`, which never runs here:
-  `cornctl list` marks it as not enforced on Linux.
+- `.bundle` rules match their path only. A rule imported from macOS names an `.app`, which never runs here: it is
+  kept, `cornctl list` and the import say that it closes nothing, and "Choose App…" in the window adds the Linux app
+  beside it.
 - Paths are compared without regard to case, as on macOS, so a rule can catch more on Linux's case-sensitive file
   systems than its exact spelling, never less.
 
@@ -653,7 +710,9 @@ session.
   second start, the keyboard and closing are checked too. It creates, edits, locks, is refused, unlocks and deletes
   a filter, checked with `cornctl`; reads statistics drawn from synthetic data back from the chart's description and
   the values list; adds and removes a "not browser"; checks that an app started by a script it doesn't know adds no rule and says
-  so in the chooser and the editor; and closes the window with an unsaved editor (asked first). With
+  so in the chooser and the editor; imports a file from a Mac (synthetic), refused over a locked block and then taken,
+  and chooses the app its rule stands for; adds and takes out an unreadable browser's switch; uninstalls, cancels and
+  sets up again; and closes the window with an unsaved editor (asked first). With
   `--shots` it leaves screenshots of the list, the editor, the unlock dialog, the filters, the filter editor and the
   statistics, light and dark.
 - `Linux/build-package.sh` checks each package it builds (see "Build and install").
@@ -662,7 +721,8 @@ session.
 - `Linux/vm-test.sh ISO [OUT]` is the live test of DNS filters and the firewall on a real systemd system: it boots
   an Arch-based live ISO (CachyOS) in QEMU/KVM inside a Docker container, installs the daemon and both units in the
   guest and checks that the first start changes nothing (with `dnscrypt-proxy` installed: systemd-resolved,
-  NetworkManager, nftables and `/etc/resolv.conf` stay as they were until a filter is switched on), then blocking,
+  NetworkManager, nftables and `/etc/resolv.conf` stay as they were until a filter is switched on), that importing
+  a file from a Mac (synthetic) switches its filters on and says so, then blocking,
   refusals, repairs, ufw, NetworkManager, a WireGuard VPN with its own DNS server, a NetworkManager WireGuard VPN
   with an IPv4 and an IPv6 server for every domain (up before the filters, down, up and reconnected while DNS is
   pinned, a kill switch, `/etc/resolv.conf` as a plain file rewritten, uninstalling with it up), repairs while there
@@ -707,5 +767,7 @@ session.
   window, a click on the icon opening it too, the window in a scope of its own, the icon coming back after the agent
   and Waybar restart, going grey while the daemon is stopped, and the agent's CPU and wake-ups with the bar (a run
   that had to use the stand-in watcher fails: Waybar's checks were skipped);
-  screenshots of Waybar's menu, dark and light, go to `OUT`. Then a shorter run under Noctalia when it can be
-  installed: the icon registered with it and Noctalia reading the menu.
+  screenshots of Waybar's menu, dark and light, go to `OUT`. Then a real Chromium started as its package does, which the
+  agent can't read: a click in the window adds the switch, Chromium started again is read, and another click takes it
+  out (`Linux/vm-press.py`). Last a shorter run under Noctalia when it can be installed: the icon
+  registered with it and Noctalia reading the menu.

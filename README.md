@@ -127,6 +127,10 @@ Stage 0 is in place: the shared `CornCore` package (data model, rule matching, w
 3. Back in the app, each service shows `running`; the app starts the agent right after you allow it. Until then the window says which one is still waiting for approval, or that the agent is allowed but not running.
 4. `cornctl` comes with the app: once the daemon runs, type `cornctl status` (or `cornctl migrate`, below) in Terminal, nothing to build. The daemon keeps `/usr/local/bin/cornctl` linked to the copy inside the app (`Contents/Helpers/cornctl`), and the window says whether it is. It never replaces a `cornctl` there that it didn't put there.
 
+### Move to another computer
+
+`cornctl export --to corn-control.json` writes the whole configuration to a file (blocks, locks and filters; no statistics, running unlocks or secrets), and `cornctl import --from corn-control.json` takes it in on the other computer, a Mac or Linux. With `--check` the import only says what it would change. An import that would loosen a locked block or filter is refused. On Linux, app rules for Mac apps are kept but close nothing until you choose the Linux app for each: see [Moving from a Mac](Linux/README.md#moving-from-a-mac).
+
 ### Uninstall
 
 Choose **Uninstall…** in the app's toolbar (or run `cornctl uninstall`). The daemon decides, the same way it decides every change:
@@ -135,7 +139,7 @@ Choose **Uninstall…** in the app's toolbar (or run `cornctl uninstall`). The d
 - Otherwise it starts right away. Protection goes the way it goes when it is switched off: after its 30-minute cooldown, which a restart doesn't shorten. Until then you can cancel (**Cancel Uninstalling**, or `cornctl uninstall --cancel`) and everything stays as it was.
 - Then the daemon stops enforcing blocks, takes down the resolver, pf, the DNS settings and the browser policies, removes its files and the `cornctl` link in `/usr/local/bin` and leaves a tombstone, so it sets nothing up again. Only then does the app unregister the daemon and the agent (if the app isn't running, the next time you open it). Move `CornControl.app` to the Trash afterwards.
 
-What stays: the tombstone and the daemon's clock in `/Library/Application Support/corn-control`, pf switched on if it was on before, the agent's notices and logs in your Library, and the Automation and Accessibility permissions (remove them in **System Settings → Privacy & Security**). Your configuration is not kept: the blocks, the filters and their settings, the locks and the allowance use are all gone after an uninstall. To use corn-control again, open the app and choose **Uninstall… → Set Up Again**. It starts from the built-in filters and no blocks, so note your setup first (`cornctl list`, `cornctl filters`) if you want it back.
+What stays: the tombstone and the daemon's clock in `/Library/Application Support/corn-control`, pf switched on if it was on before, the agent's notices and logs in your Library, and the Automation and Accessibility permissions (remove them in **System Settings → Privacy & Security**). Your configuration is not kept: the blocks, the filters and their settings, the locks and the allowance use are all gone after an uninstall. To use corn-control again, open the app and choose **Uninstall… → Set Up Again**. It starts from the built-in filters and no blocks, so save your setup first (`cornctl export --to FILE`) if you want it back.
 
 If the app goes to the Trash without uninstalling, the daemon's files stay locked on disk and its resolver keeps running until the next restart. After that restart no name resolves, because DNS still points at 127.0.0.1. To recover:
 

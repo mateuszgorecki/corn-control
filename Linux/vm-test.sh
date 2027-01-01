@@ -15,7 +15,8 @@
 #                                       (Release, in CORN_GTK_IMAGE, default corn-control-swift:6.4-gtk from
 #                                       Linux/gtk.Dockerfile), opens it once with synthetic blocks and prints its
 #                                       start time and memory use; then the agent's tray icon on waybar, and
-#                                       shorter on Noctalia (Linux/vm-tray.py), with screenshots of the menu in OUT
+#                                       shorter on Noctalia (Linux/vm-tray.py), with screenshots of the menu in OUT;
+#                                       and a real Chromium whose missing switch the window adds (Linux/vm-press.py)
 #   Linux/vm-test.sh --package ISO [OUT]  the pacman package's test instead (Linux/vm-package.sh), on a processor
 #                                       without AVX2 (QEMU's SandyBridge): installing, the owner step, an update,
 #                                       removal in every state, and reboots where the daemon or the resolver can't
@@ -118,7 +119,7 @@ fi
 if [ "$mode" = window ]; then
   cp "$window_bin/corn-control" "$here/vm-window.sh" "$here/pl.mateusz.corncontrol.desktop" "$here/pl.mateusz.corncontrol.svg" \
     "$here/pl.mateusz.corncontrol-offline.svg" "$release/corn-control-agent" "$here/corn-control-agent.service" \
-    "$here/60-corn-control.conf" "$here/vm-tray.py" "$work/payload/"
+    "$here/60-corn-control.conf" "$here/vm-tray.py" "$here/vm-press.py" "$work/payload/"
 fi
 # The persistent overlay of the live session (sparse; archiso finds it by its label). The agent's test installs
 # Hyprland and two browsers into it.

@@ -7,8 +7,9 @@
 # Linux/vm-tray.py takes its place and the run fails, as waybar's checks are skipped): registered with the watcher,
 # its menu lists an active block, it refuses another connection, waybar asks for the menu on a right click, "Open
 # corn-control" chosen in it opens one window, a click on the icon opens it too, and the icon comes back after the
-# agent restarts and after waybar restarts; screenshots of waybar's menu, dark and light, go to OUT. Then a shorter
-# run under Noctalia, when it can be installed: the icon registers with it and it reads the menu. Ends with `PHASEW passed=N failed=M`.
+# agent restarts and after waybar restarts; screenshots of waybar's menu, dark and light, go to OUT. Then a real
+# Chromium that the agent can't read: "Fix…" in the window adds the switch to the user's file, and Chromium started
+# again is read. Last a shorter run under Noctalia, when it can be installed: the icon registers with it and it reads the menu. Ends with `PHASEW passed=N failed=M`.
 #
 # The packages need the internet. GTK pulls a newer GStreamer than the ISO has, so its plugins are upgraded with it.
 set -uo pipefail
@@ -153,7 +154,7 @@ tray() { as_owner python3 /usr/local/share/corn-vm/vm-tray.py "$@"; }
 # NAME.ppm to /tmp.
 shot() { echo "shot: $1.png"; sleep 3; note "screenshot $1.png"; }
 grab() { echo "shot: $1.ppm"; rm -f "/tmp/$1.ppm"; within 20 curl -fsS "$payload/shots/$1.ppm" -o "/tmp/$1.ppm"; }
-for f in corn-control-agent corn-control-agent.service 60-corn-control.conf pl.mateusz.corncontrol-offline.svg vm-tray.py; do
+for f in corn-control-agent corn-control-agent.service 60-corn-control.conf pl.mateusz.corncontrol-offline.svg vm-tray.py vm-press.py; do
   curl -fsS "$payload/$f" -o "/root/$f" || fail "download $f"
 done
 # Where the owner can read it (/root can't be).
@@ -408,6 +409,48 @@ tray_threads=$(for t in /proc/"$pid"/task/*; do [ "$(cat "$t/comm")" = tray ] &&
 note "the tray thread's context switches since the agent started: ${tray_threads:-none}"
 journalctl -b --no-pager -o cat _SYSTEMD_USER_UNIT=corn-control-agent.service | grep 'tray' | tail -12 | sed 's/^/note: agent: /'
 stop_bar
+
+step "Chromium without its switch, put right in the window"
+if install_packages chromium >>/root/pacman.log 2>&1; then
+  note "$(pacman -Q chromium)"
+  install -Dm 755 /root/vm-press.py /usr/local/share/corn-vm/vm-press.py
+  page=/usr/local/share/corn-vm/page.html
+  echo '<!doctype html><title>Test page</title><p>test' >"$page"
+  flags=/home/$owner/.config/chromium-flags.conf
+  printf '# mine\n--disable-sync\n' >/root/flags-before
+  install -D -o "$owner" -g "$owner" -m 600 /root/flags-before "$flags"
+  press() { as_owner python3 /usr/local/share/corn-vm/vm-press.py "$@" | sed 's/^/note: /'; return "${PIPESTATUS[0]}"; }
+  chromium_says() { as_owner cornctl status | grep -q "chromium (pid [0-9]*): $1"; }
+  # As the package starts it: no switch for the agent on the command line.
+  chromium() { launch "chromium --no-first-run --password-store=basic file://$page"; }
+  no_chromium() { ! pgrep -u "$owner" -f /usr/lib/chromium/chromium >/dev/null; }
+  quit_chromium() { pkill -u "$owner" -of /usr/lib/chromium/chromium; within 20 no_chromium; }
+  chromium
+  check "the agent can't read a Chromium started as the package does" within 60 chromium_says "unreadable: started without --force-renderer-accessibility"
+  launch "corn-control"
+  check "the window offers to fix it" press "Fix…" 40
+  check "the file is unchanged until a click" cmp -s "$flags" /root/flags-before
+  shot browsers-chromium
+  check "a click adds the switch" press "Add the switch for Chromium"
+  check "on a line of its own, after what was there" within 5 bash -c "{ cat /root/flags-before; echo --force-renderer-accessibility; } | cmp -s - '$flags'"
+  quit_chromium
+  # From now on a block needs to see addresses: an unreadable browser would be closed.
+  sed 's|"social.test"|"social.test/feed"|' "/home/$owner/window-blocks.json" >"/home/$owner/window-paths.json"
+  chown "$owner:" "/home/$owner/window-paths.json"
+  as_owner cornctl import --from "/home/$owner/window-paths.json" >/root/import.log 2>&1 || { fail "a block with a path imported"; note "$(tail -1 /root/import.log)"; }
+  chromium
+  check "Chromium's own launcher starts it with the switch: the agent reads its pages" within 60 chromium_says "reading its pages"
+  sleep 12
+  check "and it stays open under a block with a path" chromium_says "reading its pages"
+  as_owner cornctl status | grep 'chromium (pid' | sed 's/^/note: /'
+  check "another click takes the switch out" press "Take the switch for Chromium out"
+  check "and leaves the file as it was" within 5 cmp -s "$flags" /root/flags-before
+  check "Chromium quits" quit_chromium
+  check "the window ends" bash -c "pkill -u $owner -x corn-control; sleep 2; ! pgrep -u $owner -x corn-control >/dev/null"
+  rm -f "$flags"
+else
+  fail "Chromium installed (internet)"; tail -3 /root/pacman.log | sed 's/^/note: /'
+fi
 
 # Noctalia, shorter: the icon registers with it after waybar went, and it reads the menu on a right click.
 step "Noctalia"
