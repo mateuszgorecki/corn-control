@@ -369,6 +369,23 @@ import Testing
         #expect(!w.dropInsThere && !w.tableThere)
     }
 
+    @Test func whatAKilledDaemonHadNotRenamedYetGoes() throws {
+        let w = try World()
+        defer { w.linux.remove() }
+        try w.protect()
+        let etc = w.root.appendingPathComponent("etc")
+        for file in [w.linux.system.resolvedDropIn, w.linux.system.networkManagerDropIn, w.usersPolicies,
+                     etc.appendingPathComponent("zen/policies/policies.json")] {
+            let unfinished = file.deletingLastPathComponent().appendingPathComponent(".\(file.lastPathComponent).tmp")
+            try "half".write(to: unfinished, atomically: false, encoding: .utf8)
+        }
+        let (status, output) = try w.release("all")
+        #expect(status == 0, "\(output)")
+        #expect(try FileManager.default.subpathsOfDirectory(atPath: etc.path).filter { $0.hasSuffix(".tmp") } == [])
+        // The daemon's folder is empty then, so it goes too.
+        #expect(!FileManager.default.fileExists(atPath: etc.appendingPathComponent("zen").path))
+    }
+
     @Test func filesOfOthersStay() throws {
         let w = try World()
         defer { w.linux.remove() }

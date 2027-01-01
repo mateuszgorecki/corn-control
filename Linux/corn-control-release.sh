@@ -394,6 +394,9 @@ plain_path() {
   done
 }
 
+# Where the daemon writes file $1 before it renames it into place: a daemon killed in between leaves that.
+unfinished() { echo "$(dirname "$1")/.$(basename "$1").tmp"; }
+
 # Puts back every browser policy file the daemon took over, byte for byte and with its mode, or removes it where there
 # was none; then removes the folders the daemon made, where they are empty. What can't be put back is named and stays in
 # the store.
@@ -418,6 +421,7 @@ release_policies() {
     elif [ -f "$originals/$name.none" ]; then
       if ! rm -f "$file"; then problem "can't remove $file"; failed=1; continue; fi
     fi
+    rm -f "$(unfinished "$file")"
     rm -f "$original" "$originals/$name.none" "$policies/$name.json" "$policies/$name.user.json" "$record"
   done
   # A damaged store: an original, or the note that there was none, without the record of its place.
@@ -454,6 +458,8 @@ release_all() {
   systemctl disable corn-controld.service 2>/dev/null
   release_agents
   release_dns
+  # Only here, where the daemon is stopped: a running one may be about to rename them.
+  rm -f "$(unfinished "$resolved_dropin")" "$(unfinished "$nm_dropin")"
   release_policies
   if live; then systemctl clean --what=cache corn-control-dns.service 2>/dev/null; fi
   rm -rf "$root/var/cache/corn-control-dns" "$root/var/cache/private/corn-control-dns" "$root/run/corn-control"
