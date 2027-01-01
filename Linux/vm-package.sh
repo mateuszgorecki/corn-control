@@ -5,7 +5,8 @@
 #
 #   1  installing changes nothing; files of an installation by hand are named; removal before any filter; the owner
 #      step; the four programs run; a locked block, the filters and a VPN; an update with a sampler on the pin and an
-#      open browser; kill -9; removal with everything on, with the daemon frozen, and in the middle of a setup
+#      open browser; kill -9; removal with everything on, with the daemon frozen and a VPN with an odd name, and in the
+#      middle of a setup
 #   2  a boot with the daemon killed again and again keeps the pin; then the daemon is disabled
 #   3  names resolve without it; then it is masked
 #   4  names resolve; then its executable is garbage
@@ -73,6 +74,17 @@ links_as_before() {
   check "$1: every link's DNS servers are as before" within 30 dns_as_before
   dns_as_before || diff <(resolvectl dns) /root/baseline-dns-all.txt | note
 }
+# A link whose name holds what JSON and patterns treat specially, with DNS for every domain as a VPN client sets it.
+odd='wg{"v\[*'
+odd_up() {
+  ip link add "$odd" type dummy && nmcli device set "$odd" managed no >/dev/null 2>&1
+  ip addr add 10.96.0.2/24 dev "$odd" && ip link set "$odd" up && odd_index=$(cat "/sys/class/net/$odd/ifindex") \
+    && resolvectl dns "$odd_index" 10.96.0.1 && resolvectl domain "$odd_index" '~.' corp.example && resolvectl default-route "$odd_index" yes
+}
+odd_dns() { resolvectl dns "$odd_index"; resolvectl domain "$odd_index"; resolvectl default-route "$odd_index"; }
+odd_cleared() { ! resolvectl dns "$odd_index" | grep -q '10\.96\.0\.1'; }
+odd_as_before() { [ "$(odd_dns)" = "$odd_before" ]; }
+
 # The block is there, blocks and is locked.
 locked() { ! as_owner cornctl disable "VM test" >/root/disable.log 2>&1 && as_owner cornctl list | grep -q "VM test"; }
 goes_on() {
@@ -326,10 +338,17 @@ EOF
   check "the agent runs again" within 40 agent_runs
   in_session pkill firefox
 
-  step "removal with the daemon frozen"
+  step "removal with the daemon frozen, and a VPN with an odd name"
+  check "the link $odd has DNS of its own" odd_up
+  odd_before=$(odd_dns); note <<<"$odd_before"
+  check "the daemon takes it off the link" within 60 odd_cleared
   freeze_daemon
+  note <"$kept/resolver/cleared-links.json"
   check "pacman -R" remove_package
   note </root/remove.log
+  check "the link has its DNS back" odd_as_before
+  odd_as_before || odd_dns | note
+  ip link del "$odd"
   gone "frozen"
   links_as_before "frozen"
 
