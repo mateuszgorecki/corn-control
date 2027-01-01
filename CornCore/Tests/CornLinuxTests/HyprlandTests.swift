@@ -1,6 +1,7 @@
 import CornAgent
 import Foundation
 import Glibc
+import Synchronization
 import Testing
 
 /// A stand-in for Hyprland's request socket (`.socket.sock`) in a temporary runtime folder: one request per
@@ -130,6 +131,31 @@ final class FakeHyprland: @unchecked Sendable {
         #expect(try hyprland.activeWindow() == nil)
         try hyprland.setEnvironment(["GNOME_ACCESSIBILITY": "1"])
         #expect(fake.requests.last == "eval hl.env(\"GNOME_ACCESSIBILITY\", \"1\")")
+    }
+
+    @Test func aHyprlandBusyAtLoginIsGivenTheEnvironmentAtALaterLook() throws {
+        let busy = Mutex(true)
+        let fake = try FakeHyprland { _ in busy.withLock { $0 } ? nil : "ok" }
+        let hyprland = HyprlandSockets(environment: fake.environment)
+        hyprland.timeout = 0.2
+        var gift = EnvironmentGift()
+        #expect(gift.give(["A": "1", "B": "1"], to: hyprland)?.contains("yet: no answer") == true)
+        // The same reason is logged once.
+        #expect(gift.give(["A": "1", "B": "1"], to: hyprland) == nil)
+        busy.withLock { $0 = false }
+        #expect(gift.give(["A": "1", "B": "1"], to: hyprland) == "Hyprland starts programs with A=1 and B=1 from now on")
+        let asked = fake.requests.count
+        #expect(gift.give(["A": "1", "B": "1"], to: hyprland) == nil)
+        #expect(fake.requests.count == asked)
+    }
+
+    @Test func aHyprlandThatRefusesTheEnvironmentIsAskedOnce() throws {
+        let fake = try FakeHyprland { _ in "unknown request" }
+        let hyprland = HyprlandSockets(environment: fake.environment)
+        var gift = EnvironmentGift()
+        #expect(gift.give(["A": "1"], to: hyprland)?.hasPrefix("can't give Hyprland the accessibility settings: env A") == true)
+        #expect(gift.give(["A": "1"], to: hyprland) == nil)
+        #expect(fake.requests.count == 2)
     }
 
     @Test func aHyprlandThatDoesntAnswerFailsWithinTheTimeout() throws {
