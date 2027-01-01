@@ -5,7 +5,7 @@ corn-control has two parts:
 - **DNS filter** (`corn-control-macos.sh`, works today): blocks adult content at the DNS level for the **whole system**, in every browser and every app, with no extensions.
 - **Native app** (in development): a Swift app for blocking distractions. Custom blocks for sites, URL paths and apps; weekly schedules; daily allowances; random-text and delay locks; and it works in **any browser**, Firefox and Zen included, without extensions. See [docs/features.md](docs/features.md) and [docs/architecture.md](docs/architecture.md).
 
-> **Arch Linux**: the Linux installer (`corn-control-arch.sh`) lives on the [`linux` branch](https://github.com/mateuszgorecki/corn-control/tree/linux).
+> **Arch Linux**: the Linux installer (`corn-control-arch.sh`) lives on the [`linux` branch](https://github.com/mateuszgorecki/corn-control/tree/linux). On Arch-based systems the native app installs as a pacman package built from this branch: see [Linux/README.md](Linux/README.md).
 
 ## DNS filter
 
