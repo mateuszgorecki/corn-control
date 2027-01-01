@@ -260,7 +260,8 @@ import Testing
         try w.protect()
         let good = #"{"index":6,"name":"tun-a.b","servers":["10.98.0.1"],"domains":["~.","corp.example"],"defaultRoute":false}"#
         for bad in [#"{"index":5,"name":"wg{vpn","servers":7,"domains":["~."]}"#, #"{"name":"wg{vpn","servers":[],"domains":[]}"#,
-                    #"{"index":5,"name":"wg{vpn","domains":["~."]}"#, #"{"index":5,"name":"wg{vpn","servers":["\u12"],"domains":["~."]}"#] {
+                    #"{"index":5,"name":"wg{vpn","domains":["~."]}"#, #"{"servers":[1],"domains":["~."],"index":5,"name":"wg{vpn"}"#,
+                    #"{"index":5,"name":"wg{vpn","servers":["\u12"],"domains":["~."]}"#] {
             try w.set(6, (name: "tun-a.b", servers: [], domains: [], route: false))
             try "[\(bad),\(good)]".write(to: w.clearedLinks, atomically: true, encoding: .utf8)
             let (status, output) = try w.release("dns")

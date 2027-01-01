@@ -115,6 +115,8 @@ read_link() {
   local rest=${1#\{} key value have=''
   local field="^,?\"([A-Za-z]+)\":($json_string|$json_strings|[0-9]+|true|false|null)"
   index=''; name=''; servers=''; domains=''; route=''
+  # The name first: the keys come in any order, and a record that can't be read is still named.
+  if [[ $rest =~ \"name\":($json_string) ]] && unquote "${BASH_REMATCH[1]}"; then name=$text; fi
   while [[ $rest =~ $field ]]; do
     key=${BASH_REMATCH[1]}; value=${BASH_REMATCH[2]}
     rest=${rest#"${BASH_REMATCH[0]}"}
