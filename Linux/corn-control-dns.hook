@@ -1,0 +1,11 @@
+# pacman keeps dnscrypt-proxy while corn-control needs it. Forced out anyway (pacman -Rdd), it would leave system DNS
+# pointing at a resolver that can't start any more: this gives system DNS back at once.
+[Trigger]
+Type = Path
+Operation = Remove
+Target = usr/bin/dnscrypt-proxy
+
+[Action]
+Description = Giving system DNS back from corn-control...
+When = PostTransaction
+Exec = /usr/lib/corn-control/release no-resolver

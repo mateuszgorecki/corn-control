@@ -1,0 +1,72 @@
+# What pacman runs around the package's files. Nothing here fails a transaction.
+
+_check() {
+  /usr/bin/corn-control-setup --check || true
+}
+
+post_install() {
+  if [ -f /var/lib/corn-control/state.json ]; then
+    echo "corn-control goes on with the configuration and the locks in /var/lib/corn-control once it is set up:"
+  else
+    echo "corn-control does nothing yet. One step sets you as its owner and starts it (DNS stays as it is until you"
+    echo "switch a filter on):"
+  fi
+  echo
+  echo "  sudo corn-control-setup"
+  echo
+  _check
+}
+
+# The daemon and the agent notice their new executables and exit by themselves, saving what they count first; systemd
+# starts the new ones. The DNS filter's own process, the firewall and the DNS settings aren't touched by that. What is
+# left to do here: they must start with the new units.
+post_upgrade() {
+  _check
+  [ -d /run/systemd/system ] || return 0
+  systemctl daemon-reload
+  if systemctl is-active -q corn-controld.service; then
+    local pid
+    pid=$(systemctl show -p MainPID --value corn-controld.service)
+    case "$(readlink "/proc/$pid/exe")" in
+      *' (deleted)')
+        # Not gone yet: it goes within seconds, now to the new unit.
+        for _ in $(seq 60); do
+          [ "$(systemctl show -p MainPID --value corn-controld.service)" = "$pid" ] || break
+          sleep 0.5
+        done
+        [ "$(systemctl show -p MainPID --value corn-controld.service)" != "$pid" ] || systemctl restart corn-controld.service
+        ;;
+      *)
+        # Back already, while pacman was still unpacking: perhaps with the old unit.
+        systemctl restart corn-controld.service
+        ;;
+    esac
+  elif systemctl is-failed -q corn-controld.service && systemctl is-enabled -q corn-controld.service; then
+    # systemd gave up on it: its program was still being written at every start (a slow disk), or the old one was broken.
+    systemctl reset-failed corn-controld.service
+    systemctl restart corn-controld.service
+  fi
+  local runtime uid
+  for runtime in /run/user/*/; do
+    uid=$(basename "$runtime")
+    [ -S "$runtime/systemd/private" ] || continue
+    timeout 20 runuser -u "$(id -nu "$uid")" -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+      sh -c 'u=corn-control-agent.service; systemctl --user daemon-reload
+        if systemctl --user is-failed -q $u && systemctl --user is-enabled -q $u; then
+          systemctl --user reset-failed $u; systemctl --user restart $u
+        else systemctl --user try-restart $u; fi' || true
+  done
+}
+
+# Before the files go, whatever state things are in.
+pre_remove() {
+  /usr/lib/corn-control/release all || true
+}
+
+post_remove() {
+  if [ -d /run/systemd/system ]; then systemctl daemon-reload; fi
+  if [ -d /var/lib/corn-control ]; then
+    echo "The configuration, the locks and the statistics stay in /var/lib/corn-control, and a new installation goes on"
+    echo "with them. To delete them: sudo rm -r /var/lib/corn-control"
+  fi
+}
