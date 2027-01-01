@@ -16,24 +16,10 @@ final class FakeHyprland: @unchecked Sendable {
     var requests: [String] { lock.withLock { log } }
 
     init(reply: @escaping @Sendable (String) -> String?) throws {
-        // Short: a socket path has to fit in 108 bytes.
-        var template = Array("/tmp/corn-hypr-XXXXXX".utf8CString)
-        guard let dir = mkdtemp(&template) else { throw HyprlandError("no temporary folder") }
-        runtime = String(cString: dir)
+        runtime = try TestSocket.folder().path
         let folder = "\(runtime)/hypr/\(signature)"
         try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
-        fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let bytes = Array((folder + "/.socket.sock").utf8)
-        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-            raw.copyBytes(from: bytes)
-            raw[bytes.count] = 0
-        }
-        let bound = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
-        }
-        guard bound == 0, listen(fd, 8) == 0 else { throw HyprlandError("can't listen") }
+        fd = try TestSocket.listen(at: folder + "/.socket.sock", backlog: 8)
         let listener = fd
         Thread.detachNewThread { [self] in
             while true {

@@ -447,8 +447,7 @@ struct TrayBusTests {
         let folder: URL
 
         init() throws {
-            folder = FileManager.default.temporaryDirectory.appendingPathComponent("corn-tray-\(UUID().uuidString)")
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            folder = try TestSocket.folder()
             let config = folder.appendingPathComponent("bus.conf")
             try """
                 <busconfig><type>session</type><listen>unix:path=\(folder.path)/bus</listen><auth>ANONYMOUS</auth><allow_anonymous/>
@@ -458,8 +457,9 @@ struct TrayBusTests {
             process.arguments = ["--config-file=\(config.path)", "--nofork", "--nopidfile"]
             try process.run()
             address = "unix:path=\(folder.path)/bus"
-            let until = Date().addingTimeInterval(5)
-            while !FileManager.default.fileExists(atPath: folder.path + "/bus"), Date() < until { Thread.sleep(forTimeInterval: 0.02) }
+            // Until it takes a connection: its socket's file is there a moment before it listens.
+            let until = Date().addingTimeInterval(30)
+            while try !TestSocket.answers(at: folder.path + "/bus"), Date() < until { Thread.sleep(forTimeInterval: 0.02) }
         }
 
         deinit {

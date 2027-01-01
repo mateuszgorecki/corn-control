@@ -44,22 +44,27 @@ import Testing
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("corn proc (\(UUID().uuidString.prefix(6)))")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        // Named `sleep`: the system's coreutils may be one program that picks its tool by its own name.
-        let copy = folder.appendingPathComponent("sleep")
-        try ExecutableCopy.make(from: "/usr/bin/sleep", to: copy)
+        // Named `cat`: the system's coreutils may be one program that picks its tool by its own name.
+        let copy = folder.appendingPathComponent("cat")
+        try ExecutableCopy.make(from: "/usr/bin/cat", to: copy)
         let child = Process()
+        let input = Pipe(), output = Pipe()
         child.executableURL = copy
-        child.arguments = ["10"]
+        child.standardInput = input
+        child.standardOutput = output
         try child.run()
         defer { kill(child.processIdentifier, SIGKILL) }
-        usleep(100_000)
+        // Its echo says it is up: such a coreutils looks at its own path when it starts, and ends when that file is
+        // deleted by then.
+        try input.fileHandleForWriting.write(contentsOf: Data("x".utf8))
+        #expect(output.fileHandleForReading.availableData == Data("x".utf8))
         let proc = ProcFS()
         let real = copy.resolvingSymlinksInPath().path
         let entry = try #require(proc.entry(child.processIdentifier))
         #expect(entry.path == real)
         #expect(entry.uid == getuid())
         #expect(entry.euid == geteuid())
-        #expect(proc.procStat(child.processIdentifier)?.name == "sleep")
+        #expect(proc.procStat(child.processIdentifier)?.name == "cat")
         try FileManager.default.removeItem(at: copy)
         let after = try #require(proc.entry(child.processIdentifier))
         #expect(after.path == real)

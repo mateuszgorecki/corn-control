@@ -10,8 +10,7 @@ import Testing
     let folder: URL
 
     init() throws {
-        folder = FileManager.default.temporaryDirectory.appendingPathComponent("corn-socket-\(UUID().uuidString.prefix(8))")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        folder = try TestSocket.folder()
     }
 
     var path: String { folder.appendingPathComponent("daemon.sock").path }

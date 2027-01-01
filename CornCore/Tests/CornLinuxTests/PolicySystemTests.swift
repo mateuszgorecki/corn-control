@@ -179,13 +179,15 @@ struct LinuxPolicyWorld {
             try? FileManager.default.removeItem(at: dir)
         }
 
-        /// The status once a guard pass has reported the policies.
-        func policyStatus() -> String? {
-            for _ in 0..<200 {
-                if let p = queue.sync(execute: { service.status().policies }) { return p }
+        /// The status once the first guard pass has reported the policies: before it, "off". The pass runs on a queue
+        /// of its own and writes files, so on a loaded machine it can take seconds; the wait only bounds a hang.
+        func statusAfterAPass() -> String? {
+            let until = Date().addingTimeInterval(60)
+            while true {
+                let status = queue.sync { service.status().policies }
+                if status != PolicyGuard.State.off.summary || Date() >= until { return status }
                 Thread.sleep(forTimeInterval: 0.01)
             }
-            return nil
         }
 
         func takeDown() -> Bool {
@@ -201,12 +203,7 @@ struct LinuxPolicyWorld {
         let w = try World()
         defer { w.remove() }
         w.queue.sync { w.service.sync() }
-        var status = w.policyStatus()
-        for _ in 0..<200 where status == "off (Protection is not on)" {
-            Thread.sleep(forTimeInterval: 0.01)
-            status = w.policyStatus()
-        }
-        #expect(status == "written")
+        #expect(w.statusAfterAPass() == "written")
         #expect(w.policies.targets.allSatisfy { w.policies.exists($0.file) })
         w.uninstalled.on = true
         w.policies.systemd.failing = ["systemd-run --wait --quiet --collect --pipe --property=UMask=0022 /usr/bin/rmdir"]
