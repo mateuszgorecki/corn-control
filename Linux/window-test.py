@@ -1061,6 +1061,11 @@ def uninstall():
         find(f"Switch {block['name']}")
         return menu("u", "Uninstall corn-control")
 
+    def press_uninstall(dialog):
+        """Once it is on: the window may still show the last daemon's Held for a moment."""
+        press(until(lambda: find_now(lambda n: n.get_name() == "Uninstall" and n.get_role_name() == "button" and showing(n) and enabled(n), dialog),
+                    "Uninstall to be on"))
+
     dialog = fresh(block_json(8, "Held", web=["held.test"], lock={"delay": {"minutes": 60}}))
     why = until(lambda: says("Not possible now: Held is active and locked"), "the refusal")[0]
     if enabled(find("Uninstall", role="button", root=dialog)):
@@ -1069,7 +1074,7 @@ def uninstall():
     ok(f"uninstalling is off while a locked block is active: {why}")
 
     dialog = fresh(block_json(8, "Held", web=["held.test"]))
-    press(find("Uninstall", role="button", root=dialog))
+    press_uninstall(dialog)
     until(lambda: says("Protection goes away at "), "the cooldown")
     shot("uninstall-waiting")
     press(find("Cancel Uninstalling", root=dialog))
@@ -1081,7 +1086,7 @@ def uninstall():
     ok("an uninstall waits out Protection's cooldown, shows when it ends, and can be cancelled")
 
     dialog = fresh(block_json(8, "Held", web=["held.test"]), "--cooldown", 2)
-    press(find("Uninstall", role="button", root=dialog))
+    press_uninstall(dialog)
     until(lambda: says("corn-control is uninstalled: "), "the finished uninstall", 30)
     if not says("sudo pacman -R corn-control") or "uninstalled at" not in cornctl("status").stdout:
         fail(f"after the uninstall: {row_lines()}; {cornctl('status').stdout}")
