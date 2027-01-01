@@ -57,7 +57,10 @@ The configuration and the locks stay.
 ### Moving from a Mac
 
 1. On the Mac: `cornctl export --to corn-control.json`. It is the whole configuration (blocks, locks, filters, "not
-   browsers") without statistics, running unlocks or secrets. Copy the file over.
+   browsers") without statistics or running unlocks. If a filter's list address holds a sign-in (a user name or
+   password, or a parameter named like a token, key or password), it writes nothing and names the filter;
+   `--with-sign-ins` exports the address with its sign-in, so keep that file to yourself. A secret in the address's path
+   isn't recognized. Copy the file over.
 2. Here, after `sudo corn-control-setup`: open `corn-control`, main menu → **Import Configuration…**, choose the file,
    read the summary and press **Import**. In a terminal: `cornctl import --check --from corn-control.json` says what
    would happen and changes nothing, without `--check` it imports.
@@ -205,6 +208,7 @@ say so in the editor; a macOS app's has "Choose App…" beside it.
 | `/var/cache/corn-control-dns` | the resolver unit's cache (the public resolver list) |
 | `/etc/systemd/resolved.conf.d/zz-corn-control.conf`, `/etc/NetworkManager/conf.d/zz-corn-control.conf` | the DNS drop-ins while DNS protection is on |
 | `/etc/{firefox,zen}/policies/policies.json`, `/etc/{chromium,brave,opt/chrome,opt/edge}/policies/managed/corn-control.json` | the browser policies while DNS protection is on |
+| `/var/lib/corn-control/unfinished` | while the daemon writes a file below `/etc`: the temporary file's path, so one that a killed daemon left can be told from yours and removed |
 | `/var/lib/corn-control/policies` | what the daemon needs to put the policy files back: the originals, its last copy, the user's layer, the folders it made |
 | `/usr/lib/corn-control/release`, `corn-control-rescue.service` | give system DNS back without the daemon (see "No dead DNS"), and take everything down for `pacman -R` |
 | `corn-controld --dev DIR` | a dev daemon in the foreground as the current user, store and socket (`DIR/daemon.sock`) in `DIR`; `cornctl --dev DIR` reaches it |
@@ -251,8 +255,8 @@ The agent never changes a browser's files or a package's: a browser started with
 
 Chromium browsers show their pages only when they are started with `--force-renderer-accessibility`. While one runs
 without it, the window says so: **Fix…** opens "Browsers", where one click adds the switch as a line to your own file of
-that browser. What is in the file stays, **Undo** takes the line out again, and nothing changes without a click. Restart
-the browser afterwards. What works depends on how the package starts its browser:
+that browser. What is in the file stays, **Undo** takes the line out again (also one you wrote yourself; the file stays,
+even empty), and nothing changes without a click. Restart the browser afterwards. What works depends on how the package starts its browser:
 
 | Browser (package) | Your file in `~/.config` |
 |---|---|
@@ -268,7 +272,7 @@ commands to copy, which make a desktop entry of your own that starts it with the
 
 ```sh
 mkdir -p ~/.local/share/applications
-sed 's/^Exec=ardia/& --force-renderer-accessibility/' /usr/share/applications/ardia.desktop > ~/.local/share/applications/ardia.desktop
+sed -E 's#^(Exec=(/usr/bin/)?ardia)( .*)?$#\1 --force-renderer-accessibility\3#' /usr/share/applications/ardia.desktop > ~/.local/share/applications/ardia.desktop
 ```
 
 Key bindings and scripts that start it need the switch as well. Any other Chromium browser gets the same advice in words.

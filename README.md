@@ -129,7 +129,7 @@ Stage 0 is in place: the shared `CornCore` package (data model, rule matching, w
 
 ### Move to another computer
 
-`cornctl export --to corn-control.json` writes the whole configuration to a file (blocks, locks and filters; no statistics, running unlocks or secrets), and `cornctl import --from corn-control.json` takes it in on the other computer, a Mac or Linux. With `--check` the import only says what it would change. An import that would loosen a locked block or filter is refused. On Linux, app rules for Mac apps are kept but close nothing until you choose the Linux app for each: see [Moving from a Mac](Linux/README.md#moving-from-a-mac).
+`cornctl export --to corn-control.json` writes the whole configuration to a file (blocks, locks and filters; no statistics or running unlocks), and `cornctl import --from corn-control.json` takes it in on the other computer, a Mac or Linux. If a filter's list address holds a sign-in (a user name or password, or a parameter named like a token, key or password), the export writes nothing and names the filter; `--with-sign-ins` exports the address with its sign-in, so keep that file to yourself. A secret in the address's path isn't recognized. With `--check` the import only says what it would change. An import that would loosen a locked block or filter is refused. On Linux, app rules for Mac apps are kept but close nothing until you choose the Linux app for each: see [Moving from a Mac](Linux/README.md#moving-from-a-mac).
 
 ### Uninstall
 
