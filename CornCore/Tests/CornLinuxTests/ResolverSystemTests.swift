@@ -159,7 +159,7 @@ struct LinuxWorld {
     let paths: ResolverPaths
     let settings = ResolverSettings(upstream: "example-filter", bootstrap: ["192.0.2.53", "2001:db8::53"], safeSearch: false)
 
-    init() throws {
+    init(store: String = "store") throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("corn-linux-resolver-\(UUID().uuidString)")
         let etc = dir.appendingPathComponent("root/etc")
         for sub in ["systemd", "NetworkManager/conf.d"] {
@@ -170,7 +170,7 @@ struct LinuxWorld {
         try FileManager.default.createDirectory(at: stub.deletingLastPathComponent(), withIntermediateDirectories: true)
         try "nameserver 127.0.0.53\noptions edns0 trust-ad\n".write(to: stub, atomically: true, encoding: .utf8)
         try FileManager.default.createSymbolicLink(atPath: etc.appendingPathComponent("resolv.conf").path, withDestinationPath: stub.path)
-        var p = ResolverPaths.linux(store: dir.appendingPathComponent("store"))
+        var p = ResolverPaths.linux(store: dir.appendingPathComponent(store))
         p.binary = dir.appendingPathComponent("bin/dnscrypt-proxy")
         p.resolverCache = dir.appendingPathComponent("root/var/cache/corn-control-dns/public-resolvers.md")
         try FileManager.default.createDirectory(at: p.resolverCache.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -922,6 +922,93 @@ struct LinuxWorld {
             #expect(w.host.links[6]!.domains == ["~."], "the other link has its DNS back at the first pass")
         }
         #expect(passes == LinuxResolverSystem.giveUpGivingBackAfter)
+    }
+
+    @Test func aFailedGivingBackCountsAlsoWhenTheLinksLeftCantBeSaved() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        w.host.links[5] = FakeHost.vpnLink
+        w.host.links[6] = (name: "wgother", servers: ["10.98.0.1"], domains: ["~."], route: true)
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        // One link takes its DNS back, so the list changes, but its new version can't be written: a folder that can't be
+        // removed is in the place of the temporary file (as root nothing stops the write, so there is nothing to see).
+        try #require(getuid() != 0)
+        let inTheWay = w.system.clearedLinks.deletingLastPathComponent().appendingPathComponent(".cleared-links.json.tmp/locked")
+        try FileManager.default.createDirectory(at: inTheWay.appendingPathComponent("x"), withIntermediateDirectories: true)
+        try #require(chmod(inTheWay.path, 0o555) == 0)
+        defer { chmod(inTheWay.path, 0o755) }
+        w.host.failing = ["resolvectl domain 5"]
+        var passes = 0
+        while !g.isDown, passes < 10 {
+            passes += 1
+            g.reconcile(settings: nil, at: t0 + Double(30 * passes))
+        }
+        #expect(g.isDown && passes == LinuxResolverSystem.giveUpGivingBackAfter)
+        #expect(w.host.links[6]!.domains == ["~."], "the other link has its DNS back")
+    }
+
+    @Test func aLinkThatNeverTakesItsDNSBackWhileProtectionWaitsIsLoggedEveryFiveMinutes() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        var lines: [String] = []
+        w.system.log = { lines.append($0) }
+        w.host.links[5] = FakeHost.vpnLink
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        #expect(w.host.links[5]!.servers.isEmpty)
+        // Another program's servers in /etc/resolv.conf: the daemon lets go of system DNS, but the link won't take its own.
+        try w.plainResolvConf("nameserver 192.0.2.1\n")
+        w.host.failing = ["resolvectl domain 5"]
+        func passes(_ n: Int) -> Int {
+            lines = []
+            for _ in 0..<n {
+                w.host.uptime += 30
+                g.reconcile(settings: w.settings, at: t0 + w.host.uptime)
+            }
+            return lines.filter { $0.contains("can't give links their DNS back yet") && $0.contains("wgvpn") }.count
+        }
+        #expect(passes(10) == 1)
+        #expect(passes(10) == 1)
+        #expect(FileManager.default.fileExists(atPath: w.system.clearedLinks.path), "it is still tried")
+        w.host.failing = []
+        #expect(passes(2) == 0 && w.host.links[5]! == FakeHost.vpnLink)
+    }
+
+    @Test func aResolverStartedInThisPassThatDoesntAnswerYetIsNotOffline() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        // It ends right after every start: each pass starts it and gets no answer, not even for a name of its own.
+        w.host.resolverWorks = false
+        w.host.table = nil
+        for i in 1...4 {
+            w.host.active.remove(ResolverNames.linux.label)
+            g.reconcile(settings: w.settings, at: t0 + Double(30 * i))
+            // Offline would mean: the firewall loaded again, and a status that blames the way out.
+            #expect(w.host.table == nil && g.state != .failed(ResolverGuard.noWayOut), "pass \(i)")
+        }
+        w.host.resolverWorks = true
+        g.reconcile(settings: w.settings, at: t0 + 150)
+        #expect(w.host.table != nil && g.state == .running)
+    }
+
+    @Test func aRestartedResolverIsAskedAFreshNameAtTheNextPass() throws {
+        let w = try LinuxWorld()
+        defer { w.remove() }
+        let g = w.newGuard()
+        g.reconcile(settings: w.settings, at: t0)
+        g.reconcile(settings: w.settings, at: t0 + 30)
+        #expect(w.host.freshNames == 1)
+        // Other settings restart it; whether it reaches its (new) upstream isn't known.
+        let other = ResolverSettings(upstream: "example-other", bootstrap: ["192.0.2.54"], safeSearch: false)
+        g.reconcile(settings: other, at: t0 + 60)
+        #expect(w.changes.contains("systemctl restart \(ResolverNames.linux.label)"))
+        g.reconcile(settings: other, at: t0 + 90)
+        #expect(w.host.freshNames == 2)
+        g.reconcile(settings: other, at: t0 + 120)
+        #expect(w.host.freshNames == 2)
     }
 
     @Test func aLinkThatGoesOrIsSetByOthersWhileGivingBackFailsIsForgotten() throws {
