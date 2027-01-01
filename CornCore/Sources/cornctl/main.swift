@@ -18,8 +18,11 @@ let usage = """
       unlock BLOCK [--text TEXT]   Start an unlock; answer a random-text challenge with --text. An unlock has
                                    no end: the block stays unlocked until it is locked again.
       lock BLOCK                   Lock a block again: end its unlock or cancel a pending one (always allowed).
-      import --from FILE           Replace the configuration with FILE (JSON); locked blocks and filters can't
-                                   get looser. A file without filters keeps the current ones.
+      export [--to FILE]           Write the configuration (blocks, filters, locks' settings, not-browsers) as
+                                   JSON for `import`, here or on another computer; to the terminal without --to.
+      import --from FILE [--check] Replace the configuration with FILE (JSON); locked blocks and filters can't
+                                   get looser. A file without filters keeps the current ones. Says which apps
+                                   need a choice here. --check says what would happen and changes nothing.
       filters                      All filters: on or off, lock, list sources (last refresh, entries, last
                                    error), allowlist and extra domains.
       filters enable FILTER | filters disable FILTER
@@ -179,7 +182,10 @@ func list(_ client: DaemonClient) throws {
     for b in state.configuration.blocks {
         print(Describe.block(b))
         #if os(Linux)
-        linuxRuleNotes(b).forEach { print($0) }
+        for rule in b.apps {
+            guard let why = LocalApps.here.note(rule) else { continue }
+            print("  \(LocalApps.heading(why)): \(Describe.app(rule)) (\(why))")
+        }
         #endif
         print("  id: \(b.id.uuidString)")
     }
@@ -288,15 +294,54 @@ func notBrowsers(_ args: inout [String], _ client: DaemonClient) throws {
     }
 }
 
+/// Writes the configuration as JSON, to a file only its owner may read (it lists what the user blocks) or the terminal.
+func exportConfiguration(_ args: inout [String], _ client: DaemonClient) throws {
+    let path = try value(after: "--to", in: &args)
+    try noMoreArguments(args)
+    let config = try ConfigurationFile.exported(snapshot(client))
+    let data = try ConfigurationFile.encode(config)
+    if let path {
+        let url = URL(fileURLWithPath: path)
+        try data.write(to: url)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        print("exported \(config.blocks.count) block\(config.blocks.count == 1 ? "" : "s") and \(config.filters.count) filter\(config.filters.count == 1 ? "" : "s") to \(path)")
+    } else {
+        FileHandle.standardOutput.write(data)
+    }
+    let names = ConfigurationFile.filtersWithSignIn(config)
+    if !names.isEmpty {
+        FileHandle.standardError.write(Data("cornctl: a list address of \(names.joined(separator: ", ")) holds a sign-in, which is in the file too\n".utf8))
+    }
+}
+
+/// Imports a configuration, or with `--check` only says what that would do, and what needs a choice here.
 func importConfiguration(_ args: inout [String], _ client: DaemonClient) throws {
+    let check = args.contains("--check")
+    args.removeAll { $0 == "--check" }
     guard let path = try value(after: "--from", in: &args) else { throw Failure(description: "--from FILE is required") }
     try noMoreArguments(args)
     let data = try Data(contentsOf: URL(fileURLWithPath: path))
     let config: Configuration
-    do { config = try JSONDecoder().decode(Configuration.self, from: data) } catch {
+    do { config = try ConfigurationFile.decode(data) } catch {
         throw Failure(description: "\(path) is not a valid configuration: \(error)")
     }
+    let report = ImportReport(config, over: try snapshot(client).configuration)
+    if check {
+        report.lines(done: false).forEach { print($0) }
+        let reply = try client.send(.checkImport(config))
+        // A daemon from before the check can't decode the request.
+        if case let .failed(why) = reply, why.hasPrefix("bad request") {
+            throw Failure(description: "this corn-controld can't check an import; update corn-control")
+        }
+        switch reply {
+        case let .refused(why): throw Failure(description: "the import would be refused: \(why)")
+        case let .failed(why): throw Failure(description: why)
+        default: printMessage(reply)
+        }
+        return
+    }
     printMessage(try send(.importConfiguration(config), client))
+    report.lines(done: true).forEach { print($0) }
 }
 
 /// Prints the statistics of the last `--days` days, as text or as JSON.
@@ -393,6 +438,8 @@ do {
     case "lock":
         let a = try positional(&args, "BLOCK")
         printMessage(try send(.lock(block: a[0]), client))
+    case "export":
+        try exportConfiguration(&args, client)
     case "import":
         try importConfiguration(&args, client)
     case "filters":

@@ -41,8 +41,7 @@ public enum LinuxAppRules {
                                    isScript: (String) -> Bool = { LinuxLaunchers.isScript($0) }) -> String? {
         switch rule {
         case let .bundle(_, path):
-            let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
-            return trimmed.isEmpty || trimmed.lowercased().hasSuffix(".app") ? "a macOS app rule" : nil
+            return LocalApps.isBundlePath(path) ? LocalApps.macApp : nil
         case let .folder(path):
             return isSharedFolder(path, resolve: resolve) ? "a folder the whole system shares" : nil
         case let .binary(path):

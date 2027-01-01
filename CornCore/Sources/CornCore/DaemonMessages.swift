@@ -14,6 +14,9 @@ public enum DaemonRequest: Codable, Hashable, Sendable {
     case lock(block: String)
     /// Replaces the whole configuration; every changed or removed block goes through the lock rules.
     case importConfiguration(Configuration)
+    /// Asks what `importConfiguration` would answer now, and changes nothing. A daemon from before this request
+    /// answers `failed`.
+    case checkImport(Configuration)
     /// Creates a block, or replaces the block with the same ID through the lock rules.
     case saveBlock(Block)
     /// Deletes a block; deleting a locked block needs an unlock.

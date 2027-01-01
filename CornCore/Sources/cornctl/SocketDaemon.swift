@@ -28,11 +28,4 @@ struct DaemonClient: DaemonConnection {
 
     func send(_ request: DaemonRequest) throws -> DaemonReply { try socket.send(request) }
 }
-
-/// App rules `list` must not present as enforced here (`LinuxAppRules`).
-func linuxRuleNotes(_ block: Block) -> [String] {
-    block.apps.compactMap { rule in
-        LinuxAppRules.notEnforced(rule).map { "  not enforced on Linux: \(Describe.app(rule)) (\($0))" }
-    }
-}
 #endif
