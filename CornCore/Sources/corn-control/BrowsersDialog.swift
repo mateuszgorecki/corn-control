@@ -84,7 +84,7 @@ final class BrowsersDialog {
             }
             if offers.isEmpty { append(content, label("No running browser lacks it.")) }
             for (name, path) in added {
-                let text = label("\(path) starts \(name) with the switch.")
+                let text = label("\(path) starts \(name) with the switch. Undo takes its line out, also one you wrote yourself.")
                 gtk_widget_set_hexpand(text, 1)
                 let undo = button("_Undo", name: "Take the switch for \(name) out") { [weak self] in self?.change { $0.remove(from: path) } }
                 gtk_widget_set_valign(undo, GTK_ALIGN_CENTER)

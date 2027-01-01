@@ -1032,6 +1032,8 @@ def browser_switch():
         until(lambda: says(f"The switch is in {flags}."), "the window to say the switch is in the file")
         if open(flags).read() != before + "\n--force-renderer-accessibility\n":
             fail(f"the file after Add: {open(flags).read()!r}")
+        if not says(f"{flags} starts Chromium with the switch. Undo takes its line out, also one you wrote yourself."):
+            fail("the dialog doesn't say what Undo takes out")
         press(find("Take the switch for Chromium out", root=dialog))
         find("Add the switch for Chromium", root=dialog)
         if open(flags).read() != before + "\n":

@@ -80,7 +80,8 @@ public struct AccessibilitySwitch: Equatable, Sendable {
         }
     }
 
-    /// The files of known browsers that hold the line on its own, for taking it out again.
+    /// The files of known browsers that hold the line on its own, for taking it out again. Nothing tells whether the
+    /// window or the user wrote it, and the dialog says so.
     public static func added(folder: String, read: (String) -> Data?) -> [(name: String, path: String)] {
         known.compactMap { k in
             guard let file = k.file, let data = read(folder + "/" + file), removing(from: data) != data else { return nil }
@@ -93,7 +94,7 @@ public struct AccessibilitySwitch: Equatable, Sendable {
     static func entryCommands(_ command: String) -> String {
         """
         mkdir -p ~/.local/share/applications
-        sed 's/^Exec=\(command)/& \(word)/' /usr/share/applications/\(command).desktop > ~/.local/share/applications/\(command).desktop
+        sed -E 's#^(Exec=(/usr/bin/)?\(command))( .*)?$#\\1 \(word)\\3#' /usr/share/applications/\(command).desktop > ~/.local/share/applications/\(command).desktop
         # a key binding or a script of yours starts it with:
         \(command) \(word)
         """
@@ -149,9 +150,11 @@ public struct SwitchFiles: Sendable {
     /// A real file holds a few switches: one larger than this isn't touched.
     static let maxSize = 64 << 10
 
+    /// The contents of a regular file; `nil` for anything else (reading a pipe would wait for its writer).
     public func read(_ path: String) -> Data? {
-        guard let size = (try? FileManager.default.attributesOfItem(atPath: real(path)))?[.size] as? NSNumber,
-              size.intValue <= Self.maxSize else { return nil }
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: real(path)),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? NSNumber, size.intValue <= Self.maxSize else { return nil }
         return FileManager.default.contents(atPath: path)
     }
 
@@ -184,28 +187,19 @@ public struct SwitchFiles: Sendable {
     }
 
     /// Takes the switch's line out of the file at `path`, keeping the rest and the file's permissions; a file that held
-    /// nothing else goes (unless it is a symlink). Returns why it couldn't, `nil` when it is out.
+    /// nothing else stays, empty: it may have been there before. Returns why it couldn't, `nil` when it is out.
     public func remove(from path: String) -> String? {
         do {
-            let fm = FileManager.default
             guard let data = read(path) else { return "\(path) can't be read, or isn't a file of switches" }
             let rest = AccessibilitySwitch.removing(from: data)
             guard rest != data else { return nil }
             let target = real(path)
-            if rest.isEmpty, target == path {
-                try fm.removeItem(atPath: path)
-                return nil
-            }
-            let mode = (try fm.attributesOfItem(atPath: target))[.posixPermissions]
-            // Written beside it and moved over it, so a crash leaves the old file or the new one.
-            let new = target + ".corn-control-new"
-            defer { try? fm.removeItem(atPath: new) }
-            try rest.write(to: URL(fileURLWithPath: new), options: .withoutOverwriting)
-            if let mode { try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: new) }
-            guard rename(new, target) == 0 else { return "\(path) can't be changed: \(String(cString: strerror(errno)))" }
+            let mode = try FileManager.default.attributesOfItem(atPath: target)[.posixPermissions] as? NSNumber
+            try NewFile.replace(target, with: rest, mode: mode?.intValue ?? 0o644)
             return nil
         } catch {
-            return "\(path) can't be changed: \(error.localizedDescription)"
+            let why = (error as? AtomicFileError).map { String(cString: strerror($0.code)) } ?? error.localizedDescription
+            return "\(path) can't be changed: \(why)"
         }
     }
 

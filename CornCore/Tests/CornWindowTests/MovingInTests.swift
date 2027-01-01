@@ -187,11 +187,12 @@ import Testing
         let path = files.folder + "/chromium-flags.conf"
         func text() -> String? { files.read(path).map { String(decoding: $0, as: UTF8.self) } }
 
-        // No file and no folder yet: made, and gone again after the undo.
+        // No file and no folder yet: made. The undo leaves the file, as it would one that was there and empty.
         #expect(files.add(to: path) == nil && text() == "--force-renderer-accessibility\n")
         #expect(AccessibilitySwitch.added(folder: files.folder, read: files.read).map(\.path) == [path])
         #expect(files.add(to: path) == nil && text() == "--force-renderer-accessibility\n")
-        #expect(files.remove(from: path) == nil && !fm.fileExists(atPath: path))
+        #expect(files.remove(from: path) == nil && text() == "")
+        #expect(files.add(to: path) == nil && text() == "--force-renderer-accessibility\n" && files.remove(from: path) == nil && text() == "")
 
         // What is there stays, a last line without its end and a comment too, and so do the permissions.
         let own = "# --force-renderer-accessibility\n--ozone-platform=wayland\n\n--enable-features=A,B"
@@ -217,5 +218,65 @@ import Testing
         #expect(files.remove(from: path) == nil && text() == "--a --force-renderer-accessibility\n")
         // A file that can't be changed says so.
         #expect(files.add(to: home.path + "/dotfiles") != nil)
+    }
+
+    private func folder() throws -> String {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("corn-switch-\(UUID().uuidString)").path
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    /// The name the window once wrote the new contents under, and removed afterwards whoever had made it.
+    @Test(arguments: [false, true]) func undoingLeavesWhatIsBesideTheFile(isFolder: Bool) throws {
+        let fm = FileManager.default
+        let folder = try folder()
+        defer { try? fm.removeItem(atPath: folder) }
+        let path = folder + "/chromium-flags.conf"
+        let beside = path + ".corn-control-new"
+        let mine = isFolder ? beside + "/mine" : beside
+        if isFolder { try fm.createDirectory(atPath: beside, withIntermediateDirectories: false) }
+        try Data("mine".utf8).write(to: URL(fileURLWithPath: mine))
+        try Data("--a\n--force-renderer-accessibility\n".utf8).write(to: URL(fileURLWithPath: path))
+        #expect(SwitchFiles(environment: ["XDG_CONFIG_HOME": folder]).remove(from: path) == nil)
+        #expect(fm.contents(atPath: path) == Data("--a\n".utf8))
+        #expect(fm.contents(atPath: mine) == Data("mine".utf8))
+        #expect(try fm.contentsOfDirectory(atPath: folder).count == 2)
+    }
+
+    /// Reading a pipe would wait for its writer, and the window with it.
+    @Test(.timeLimit(.minutes(1))) func aPipeIsNotRead() throws {
+        let folder = try folder()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let path = folder + "/chromium-flags.conf"
+        #expect(mkfifo(path, 0o600) == 0)
+        try FileManager.default.createSymbolicLink(atPath: folder + "/chrome-flags.conf", withDestinationPath: "chromium-flags.conf")
+        let files = SwitchFiles(environment: ["XDG_CONFIG_HOME": folder])
+        for file in [path, folder + "/chrome-flags.conf"] {
+            #expect(files.read(file) == nil)
+            #expect(files.add(to: file)?.contains("isn't a file of switches") == true && files.remove(from: file) != nil)
+        }
+        #expect(AccessibilitySwitch.added(folder: folder, read: files.read).isEmpty)
+    }
+
+    @Test(arguments: [("ardia", "ardia"), ("ardia %U", "ardia"), ("/usr/bin/ardia", "/usr/bin/ardia"), ("/usr/bin/ardia %U", "/usr/bin/ardia"),
+                      ("/usr/bin/ardia --profile-directory=Default %U", "/usr/bin/ardia")])
+    func theCopiedCommandsPutTheSwitchIntoArdiasEntry(exec: String, program: String) throws {
+        let home = try folder()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        let others = "[Desktop Entry]\nName=Ardia\nTryExec=/usr/bin/ardia\n"
+        let other = "[Desktop Action x]\nExec=/usr/bin/ardia-tool %U\n"
+        try Data("\(others)Exec=\(exec)\n\(other)".utf8).write(to: URL(fileURLWithPath: home + "/ardia.desktop"))
+        // The last line starts the browser.
+        let commands = AccessibilitySwitch.entryCommands("ardia").split(separator: "\n").dropLast().joined(separator: "\n")
+            .replacingOccurrences(of: "/usr/share/applications", with: home)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/bash")
+        p.arguments = ["-c", commands]
+        p.environment = ["HOME": home, "PATH": "/usr/bin:/bin"]
+        try p.run()
+        p.waitUntilExit()
+        #expect(p.terminationStatus == 0)
+        let changed = try String(contentsOfFile: home + "/.local/share/applications/ardia.desktop", encoding: .utf8)
+        #expect(changed == "\(others)Exec=\(program) --force-renderer-accessibility\(exec.dropFirst(program.count))\n\(other)")
     }
 }
