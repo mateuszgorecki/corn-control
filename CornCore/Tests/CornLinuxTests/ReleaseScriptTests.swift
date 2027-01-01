@@ -6,7 +6,7 @@ import Testing
 /// `Linux/corn-control-release.sh` takes down what the daemon set up without the daemon, so it repeats what
 /// `LinuxResolverSystem` and `PolicyGuard` write. Here those write it, under a temporary root, and the script (with
 /// stand-ins for systemctl, nft and resolvectl first in PATH) must bring everything back.
-@Suite struct ReleaseScriptTests {
+@Suite(.enabled(if: getuid() != 0, "the script takes no test folder from root")) struct ReleaseScriptTests {
     static let script = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Linux/corn-control-release.sh")
 
@@ -36,14 +36,14 @@ import Testing
             resolver = linux.newGuard()
             linux.host.links[5] = FakeHost.vpnLink
             linux.host.links[6] = (name: "tun-a.b", servers: ["10.98.0.1"], domains: ["~.", "corp.example"], route: false)
-            for folder in [tools, state, proxy.deletingLastPathComponent(), uptimeFile.deletingLastPathComponent()] {
+            for folder in [tools, state, proxy.deletingLastPathComponent(), clockFile.deletingLastPathComponent()] {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             }
             // The script's clock: only its own waiting moves it on, so a wait takes no time here.
-            try "\(Self.startUptime).00 0.00\n".write(to: uptimeFile, atomically: true, encoding: .utf8)
+            try "Timer List Version: v0.10\nnow at \(Self.startUptime)000000000 nsecs\n".write(to: clockFile, atomically: true, encoding: .utf8)
             try tool("sleep", """
-                read -r up _ <"$root/proc/uptime"; wait=${1%.*}
-                echo "$((${up%.*} + ${wait:-0})).00 0.00" >"$root/proc/uptime"
+                read -r _ _ now _ < <(grep '^now at' "$root/proc/timer_list"); wait=${1%.*}
+                printf 'Timer List Version: v0.10\nnow at %s nsecs\n' "$((now + ${wait:-0} * 1000000000))" >"$root/proc/timer_list"
                 """)
             // The question to 127.0.0.1:53 goes to the test, not to this computer's resolver.
             try tool("timeout", """
@@ -62,8 +62,8 @@ import Testing
                   stop) rm -f "$state/${!#}" ;;
                   start | restart) touch "$state/${!#}" ;;
                   show)
-                    read -r up _ <"$root/proc/uptime"; from=$(cat "$state/daemon-from" 2>/dev/null)
-                    if [ -n "$from" ] && [ "${up%.*}" -ge "$from" ]; then echo ActiveState=active; else echo ActiveState=inactive; fi
+                    read -r _ _ now _ < <(grep '^now at' "$root/proc/timer_list"); from=$(cat "$state/daemon-from" 2>/dev/null)
+                    if [ -n "$from" ] && [ $((now / 1000000000)) -ge "$from" ]; then echo ActiveState=active; else echo ActiveState=inactive; fi
                     echo "ExecMainStartTimestampMonotonic=$((${from:-0} * 1000000))" ;;
                 esac
                 """)
@@ -126,11 +126,12 @@ import Testing
         }
 
         static let startUptime = 1000
-        var uptimeFile: URL { root.appendingPathComponent("proc/uptime") }
+        /// The clock that stands still while the computer sleeps.
+        var clockFile: URL { root.appendingPathComponent("proc/timer_list") }
         /// Seconds the script has waited.
         func waited() throws -> Int {
-            let text = try String(contentsOf: uptimeFile, encoding: .utf8)
-            return try #require(Int(text.prefix { $0 != "." })) - Self.startUptime
+            let text = try String(contentsOf: clockFile, encoding: .utf8)
+            return try #require(text.split(separator: " ").compactMap { Int($0) }.first) / 1_000_000_000 - Self.startUptime
         }
 
         /// The daemon runs from `seconds` after the script starts (before it, if negative).
@@ -271,6 +272,17 @@ import Testing
         }
     }
 
+    @Test(arguments: ["5", "null", "true"]) func aRecordWhoseNameIsNoStringIsNamedByItsNumberAndKept(name: String) throws {
+        let w = try World()
+        defer { w.linux.remove() }
+        try w.protect()
+        let bad = "{\"domains\":[\"~.\"],\"index\":5,\"name\":\(name),\"servers\":[\"10.99.0.1\"]}"
+        try "[\(bad)]".write(to: w.clearedLinks, atomically: true, encoding: .utf8)
+        let (status, output) = try w.release("dns")
+        #expect(status != 0 && output.contains("can't read what DNS link 5 had: reconnect every VPN that is up (its record stays"), "\(output)")
+        #expect(try String(contentsOf: w.clearedLinks, encoding: .utf8) == "[\(bad)]")
+    }
+
     @Test func aListThatCannotBeReadStaysAndTheVPNsToReconnectAreNamed() throws {
         let first = #"{"defaultRoute":true,"domains":["~."],"index":5,"name":"wgvpn","servers":["10.99.0.1","fd99::1"]}"#
         for (list, said) in [("[\(first),{\"index\":6,\"name\":\"tun{b\",\"servers\":[\"10.9", "reconnect tun{b and any other VPN that is up"),
@@ -341,6 +353,22 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: w.root.appendingPathComponent("etc/zen").path))
     }
 
+    @Test(arguments: ["[\"/etc/zen\", 5]", "", nil]) func policyFoldersThatCannotBeReadStayAndAreNamed(list: String?) throws {
+        let w = try World()
+        defer { w.linux.remove() }
+        try w.protect()
+        let folders = w.store.appendingPathComponent("policies/folders.json")
+        // nil: a file nobody may read.
+        if let list { try list.write(to: folders, atomically: true, encoding: .utf8) } else { #expect(chmod(folders.path, 0) == 0) }
+        let (status, output) = try w.release("all")
+        #expect(status != 0 && output.contains("can't read which policy folders the daemon made (\(folders.path)): they stay"), "\(output)")
+        // The files are put back or gone, only the empty folders and the list stay.
+        #expect(try String(contentsOf: w.usersPolicies, encoding: .utf8) == World.users)
+        #expect(try FileManager.default.subpathsOfDirectory(atPath: w.root.appendingPathComponent("etc/zen").path) == ["policies"])
+        #expect(FileManager.default.fileExists(atPath: folders.path))
+        #expect(!w.dropInsThere && !w.tableThere)
+    }
+
     @Test func filesOfOthersStay() throws {
         let w = try World()
         defer { w.linux.remove() }
@@ -389,6 +417,20 @@ import Testing
         #expect(try w.release("boot").status == 0)
         #expect(w.linux.system.dnsPinned() && w.tableThere)
         #expect(try w.waited() == 40)
+    }
+
+    /// A daemon started 5 s ago on a computer that slept for hours since it booted hasn't run for long: the script still
+    /// waits for it to settle, and its own wait isn't over because of the sleep.
+    @Test func atBootTheTimeAsleepDoesNotCount() throws {
+        let w = try World()
+        defer { w.linux.remove() }
+        try w.protect()
+        try w.program(w.proxy, "")
+        try "\(World.startUptime + 20_000).00 0.00\n".write(to: w.root.appendingPathComponent("proc/uptime"), atomically: true, encoding: .utf8)
+        try w.daemonRuns(from: -5)
+        #expect(try w.release("boot").status == 0)
+        #expect(w.linux.system.dnsPinned() && w.tableThere)
+        #expect(try w.waited() == 15)
     }
 
     @Test(arguments: [false, true]) func atBootWithoutADaemonOrResolverThePinGoesAfterAWait(daemon: Bool) throws {
@@ -461,7 +503,29 @@ import Testing
         #expect(r.status == 0 && r.output.isEmpty, "\(r.output)")
     }
 
-    @Test(arguments: ["etc/systemd/system/corn-controld.service.d/override.conf", "run/systemd/system/corn-control-dns.service.d/50-x.conf",
+    /// What the owner (or whoever checks, when none is set) has for the agent in the own home folder.
+    static let passwd = "root:x:0:0::/root:/bin/bash\nme:x:\(getuid()):100::/home/me:/bin/bash\nowner:x:4242:100::/home/owner:/bin/bash\n"
+
+    @Test func theOwnersOwnUnitsAreLookedAt() throws {
+        let unit = ".config/systemd/user/corn-control-agent.service"
+        let store = ["etc/passwd": Self.passwd, "var/lib/corn-control/owner": "4242\n"]
+        let byHand = try check(store.merging(["home/owner/\(unit)": "", "home/me/\(unit)": ""]) { a, _ in a })
+        #expect(byHand.status == 1 && byHand.output.contains("  sudo rm /home/owner/\(unit)\n") && !byHand.output.contains("/home/me"), "\(byHand.output)")
+        #expect(byHand.output.contains("  systemctl --user disable --now corn-control-agent\n"))
+        for folder in ["corn-control-agent.service.d", "corn-control-.service.d", "corn-.service.d", "service.d"] {
+            let file = "home/owner/.config/systemd/user/\(folder)/x.conf"
+            let r = try check(store.merging([file: "[Service]\nExecStart=\nExecStart=/opt/other\n"]) { a, _ in a })
+            #expect(r.status == 1 && r.output.contains("  /\(file)\n"), "\(r.output)")
+        }
+        if getuid() != 0 {
+            let mine = try check(["etc/passwd": Self.passwd, "home/me/\(unit)": ""])
+            #expect(mine.status == 1 && mine.output.contains("/home/me/\(unit)"), "\(mine.output)")
+        }
+    }
+
+    @Test(arguments: ["etc/systemd/system/service.d/x.conf", "run/systemd/system/corn-.service.d/x.conf",
+                      "etc/systemd/system/corn-control-.service.d/x.conf", "etc/systemd/user/service.d/x.conf",
+                      "etc/systemd/system/corn-controld.service.d/override.conf", "run/systemd/system/corn-control-dns.service.d/50-x.conf",
                       "etc/systemd/system/corn-control-rescue.service.d/x.conf", "etc/systemd/user/corn-control-agent.service.d/override.conf",
                       "run/systemd/user/corn-control-agent.service.d/x.conf"])
     func aDropInThatStartsSomethingElseIsNamed(path: String) throws {

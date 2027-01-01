@@ -44,7 +44,9 @@ pacman orders them that way. `CORN_PKGREL=2` packs the same version again as a n
 **Installed by hand before?** Files in `/usr/local` and `/etc/systemd` win over the package's, so an old daemon would
 keep running unnoticed. `pacman -U` names the ones it finds with the command that removes them, `corn-control-setup`
 refuses to go on while they are there, and `corn-control-setup --check` looks again. The same goes for systemd
-drop-ins in `/etc/systemd` and `/run/systemd` that change which program a unit of corn-control starts (`ExecStart`).
+drop-ins that change which program a unit of corn-control starts (`ExecStart`), also those for every service
+(`service.d`) or a name's beginning (`corn-.service.d`): in `/etc/systemd`, `/run/systemd` and your own
+`~/.config/systemd/user`, where an agent's unit of your own counts too.
 The configuration and the locks stay.
 
 ### Update
