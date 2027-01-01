@@ -34,6 +34,18 @@ public enum ConfigurationFile {
         }
     }
 
+    /// The configuration in the file at `path`, for a file the user picked: only a regular file up to `maxSize` is read.
+    public static func read(_ path: String) throws(Problem) -> Configuration {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: URL(fileURLWithPath: path).resolvingSymlinksInPath().path)
+        guard let attributes else { throw Problem("it can't be read") }
+        guard attributes[.type] as? FileAttributeType == .typeRegular else { throw Problem("it isn't a file") }
+        if let size = (attributes[.size] as? NSNumber)?.intValue, size > maxSize {
+            throw Problem("it is too large (\(size >> 20) MB; a configuration has at most \(maxSize >> 20) MB)")
+        }
+        guard let data = FileManager.default.contents(atPath: path) else { throw Problem("it can't be read") }
+        do { return try decode(data) } catch { throw Problem("it isn't a corn-control configuration: \(error)") }
+    }
+
     /// What a daemon's state exports, or why there is nothing to export.
     public static func exported(_ state: DaemonState) throws(Problem) -> Configuration {
         if state.isTombstone { throw Problem("corn-control is uninstalled: there is no configuration to export") }

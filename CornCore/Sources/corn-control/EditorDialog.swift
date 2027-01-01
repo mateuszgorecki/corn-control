@@ -411,7 +411,10 @@ final class EditorDialog: OpenEditor {
             let title = Describe.app(app)
             let remove = button("Remove", name: "Remove app \(title)") { [weak self] in self?.edit(shape: true) { $0.apps.removeAll { $0 == app } } }
             syncers.append { [unowned self] in sensitive(remove, session.offersRemoving(app, state)) }
-            children.append(row(title, subtitle: EditorSession.appNote(app), [remove]))
+            let note = EditorSession.appNote(app)
+            // Adds the chosen app beside the rule, which stays for the other system (tighter, so a lock allows it).
+            let choose = note.map { _ in button("Choose App…", name: "Choose the app for \(title)") { [weak self] in self?.chooseApp(title: "Choose App") } }
+            children.append(row(title, subtitle: note, [choose, remove].compactMap { $0 }))
         }
         let addApp = keep("apps.addApp", button("Add App…", name: "Add App") { [weak self] in self?.chooseApp() })
         let addFile = keep("apps.addBinary", button("Add Executable…", name: "Add Executable") { [weak self] in self?.chooseFile(folder: false) })
@@ -432,8 +435,8 @@ final class EditorDialog: OpenEditor {
     }
 
     /// An app whose entry starts it through a script that can't be read adds nothing and says why.
-    private func chooseApp() {
-        AppChooser.present(over: widget) { [weak self] app in self?.added(app.rules, problem: app.problem) }
+    private func chooseApp(title: String = "Add App") {
+        AppChooser.present(over: widget, title: title) { [weak self] app in self?.added(app.rules, problem: app.problem) }
     }
 
     private func chooseRunning() {

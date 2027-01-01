@@ -65,12 +65,13 @@ final class NotBrowsersDialog {
         }
         on(field, "activate") { [weak self] in self?.addTyped() }
         on(add, "clicked") { [weak self] in self?.addTyped() }
-        on(choose, "clicked") { [weak self] in
-            guard let self else { return }
-            let offered = NotBrowsersSession.offered(apps, listed: NotBrowsersSession.entries(window.state))
-            AppChooser.present(over: widget, title: "Choose App", apps: offered) { [weak self] app in
-                self?.send(.addNotBrowser(NotBrowsersSession.entry(for: app)), typed: false)
-            }
+        on(choose, "clicked") { [weak self] in self?.chooseApp() }
+    }
+
+    private func chooseApp() {
+        let offered = NotBrowsersSession.offered(apps, listed: NotBrowsersSession.entries(window.state))
+        AppChooser.present(over: widget, title: "Choose App", apps: offered) { [weak self] app in
+            self?.send(.addNotBrowser(NotBrowsersSession.entry(for: app)), typed: false)
         }
     }
 
@@ -90,7 +91,13 @@ final class NotBrowsersDialog {
                 adw_preferences_row_set_use_markup(c(row), 0)
                 adw_preferences_row_set_title(c(row), entry)
                 adw_action_row_set_title_lines(c(row), 2)
-                if let name = NotBrowsersSession.appName(entry, apps: apps) { adw_action_row_set_subtitle(c(row), name) }
+                if let line = NotBrowsersSession.line(entry, apps: apps) { adw_action_row_set_subtitle(c(row), line.text) }
+                // The chosen app is added beside the entry, which stays for the other system.
+                if NotBrowsersSession.line(entry, apps: apps)?.needsApp == true {
+                    let pick = button("Choose App…", name: "Choose the app for \(entry)") { [weak self] in self?.chooseApp() }
+                    gtk_widget_set_valign(pick, GTK_ALIGN_CENTER)
+                    adw_action_row_add_suffix(c(row), pick)
+                }
                 let remove = button("Remove", name: "Remove \(entry)") { [weak self] in
                     self?.send(NotBrowsersSession.removeRequest(entry), typed: false)
                 }

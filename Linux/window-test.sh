@@ -15,6 +15,9 @@
 #     editor's changes unsaved asks as Cancel does, and closing it ends the process
 #   - Filters: create, edit, lock, be refused, unlock, switch off and delete a filter, each step checked with `cornctl`
 #   - the not-a-browser list: add a typed entry and an installed app (stored as its executable), remove both
+#   - the main menu's Import Configuration…: a file from a Mac is refused over a locked block, and into an empty daemon it
+#     is summed up, imported and its app rule given an app of this computer; Browsers…: the start switch of an unreadable
+#     browser goes into the user's file and out again; Uninstall…: refused, waiting, cancelled, done, set up again
 #   - a segment time field keeps the focus through a lock flip; Ctrl+1, Ctrl+2 and Ctrl+3 switch the sections
 #   - Statistics of synthetic numbers (a seeded `stats.json`) show the expected values, as text to AT-SPI too
 #   - screenshots at 1366×768, light and dark, each from a window opened anew: the lists, the editors, the unlock
@@ -68,6 +71,8 @@ fi
 # Inside the container, as root: an ordinary user runs everything (the session bus wants one in the password file).
 useradd -m -u "${HOST_UID:-1000}" -o tester
 chown tester /shots 2>/dev/null || true
+# Programs that only wait (a shell), where Arch's packages put Chromium's and Ardia's own.
+for browser in chromium ardia; do install -D "$(readlink -f /bin/sh)" "/usr/lib/$browser/$browser"; done
 exec setpriv --reuid=tester --regid=tester --init-groups -- env HOME=/home/tester BIN="$BIN" FLIPS="${FLIPS:-}" bash -c '
 set -euo pipefail
 cd /home/tester
