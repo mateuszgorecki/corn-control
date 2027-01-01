@@ -166,8 +166,98 @@ import Testing
         }
         #expect(throws: ConfigurationFile.Problem("blocks: missing")) { try ConfigurationFile.decode(Data(#"{"version": 1}"#.utf8)) }
         #expect(throws: ConfigurationFile.Problem.self) { try ConfigurationFile.decode(Data("not JSON".utf8)) }
+    }
+
+    @Test(arguments: ["https://user:word@lists.example/b.txt", "https://user@lists.example/b.txt", "https://:word@lists.example/b.txt",
+                      "https://lists.example/b.txt?token=word", "https://lists.example/b.txt?a=1&API_KEY=word", "https://lists.example/b?apiKey=word",
+                      "https://lists.example/b?access%5Ftoken=word", "https://lists.example/b?X-Amz-Signature=word", "https://lists.example/b?sig=word",
+                      "https://lists.example/b?auth=word", "https://lists.example/b?userPassword=word", "https://lists.example/b?client-secret=word",
+                      "https://lists.example/b?a=1;key=word", "https://lists.example/b#token=word", "https://lists.example/a b?token=word"])
+    func aSignInIsExportedOnlyWhenAskedFor(address: String) throws {
         var c = everything()
-        c.filters[0].sources.append(ListSource(url: "https://user:word@lists.example/b.txt", format: .domains))
-        #expect(ConfigurationFile.filtersWithSignIn(c) == ["Adult"])
+        #expect(ConfigurationFile.filtersWithSignIn(c) == [])
+        c.filters[0].sources.append(ListSource(url: address, format: .domains))
+        let state = DaemonState(configuration: c)
+        #expect { try ConfigurationFile.exported(state) } throws: { error in
+            let text = "\(error)"
+            return text.contains("a list address of \(c.filters[0].name) holds a sign-in") && text.contains("--with-sign-ins")
+                && !text.contains("word@") && !text.contains("=word") && !text.contains("lists.example")
+        }
+        // Asked for, it is whole: nothing is stripped, and the round trip keeps the filter as strict as it was.
+        let exported = try ConfigurationFile.exported(state, withSignIns: true)
+        #expect(try ConfigurationFile.decode(ConfigurationFile.encode(exported)) == c)
+    }
+
+    @Test(arguments: ["https://lists.example/b.txt", "https://lists.example/npm/pkg@1.2/b.txt?version=3&format=hosts", "https://lists.example/b?token=",
+                      "https://lists.example/b?author=a&keyword=b&design=c", "https://lists.example/key=1/b.txt", "https://lists.example/b?mail=a@b.example"])
+    func anAddressWithoutASignInIsExported(address: String) throws {
+        #expect(!ConfigurationFile.holdsSignIn(address))
+    }
+
+    // MARK: The file
+
+    private func mode(_ path: String) throws -> Int? {
+        (try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? NSNumber)?.intValue
+    }
+
+    @Test func theFileIsPrivateAndReplacedWhole() throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent("corn-export-\(UUID().uuidString)").path
+        try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: folder) }
+        let path = folder + "/export.json"
+        #expect(try NewFile.writePrivate(Data("one".utf8), to: path))
+        #expect(try mode(path) == 0o600)
+
+        // A file others may read: whoever has it open keeps the old one, the new one was never theirs.
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path)
+        let reader = try #require(FileHandle(forReadingAtPath: path))
+        defer { try? reader.close() }
+        #expect(try NewFile.writePrivate(Data("two".utf8), to: path))
+        #expect(try reader.readToEnd() == Data("one".utf8))
+        #expect(try mode(path) == 0o600 && fm.contents(atPath: path) == Data("two".utf8))
+
+        // Through a link the file it leads to is replaced, and the link stays; one that leads nowhere is refused.
+        try fm.createSymbolicLink(atPath: folder + "/link", withDestinationPath: "export.json")
+        #expect(try NewFile.writePrivate(Data("three".utf8), to: folder + "/link"))
+        #expect(try fm.destinationOfSymbolicLink(atPath: folder + "/link") == "export.json" && fm.contents(atPath: path) == Data("three".utf8))
+        try fm.createSymbolicLink(atPath: folder + "/nowhere", withDestinationPath: "none.json")
+        #expect(throws: AtomicFileError.self) { try NewFile.writePrivate(Data(), to: folder + "/nowhere") }
+        // A folder, and a folder that isn't there.
+        #expect(throws: AtomicFileError.self) { try NewFile.writePrivate(Data(), to: folder) }
+        #expect(throws: AtomicFileError.self) { try NewFile.writePrivate(Data(), to: folder + "/none/export.json") }
+        #expect(try fm.contentsOfDirectory(atPath: folder).sorted() == ["export.json", "link", "nowhere"])
+    }
+
+    @Test func whatIsNoFileIsWrittenToAndKeepsItsMode() throws {
+        let before = try mode("/dev/null")
+        #expect(try !NewFile.writePrivate(Data("x".utf8), to: "/dev/null"))
+        #expect(try mode("/dev/null") == before)
+        let pipe = FileManager.default.temporaryDirectory.appendingPathComponent("corn-pipe-\(UUID().uuidString)").path
+        #expect(mkfifo(pipe, 0o640) == 0)
+        defer { unlink(pipe) }
+        // Both ends, so neither waits for the other.
+        let fd = open(pipe, O_RDWR)
+        defer { close(fd) }
+        #expect(try !NewFile.writePrivate(Data("piped".utf8), to: pipe))
+        var buffer = [UInt8](repeating: 0, count: 16)
+        #expect(read(fd, &buffer, 16) == 5 && Array(buffer.prefix(5)) == Array("piped".utf8))
+        #expect(try mode(pipe) == 0o640)
+        #if os(Linux)
+        #expect(throws: AtomicFileError.self, "a full disk is reported") { try NewFile.writePrivate(Data("x".utf8), to: "/dev/full") }
+        #endif
+    }
+
+    @Test func aTakenTemporaryNameStays() throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent("corn-new-\(UUID().uuidString)").path
+        try fm.createDirectory(atPath: folder + "/taken", withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: folder) }
+        try Data("someone's".utf8).write(to: URL(fileURLWithPath: folder + "/file"))
+        for name in ["taken", "file"] {
+            #expect(throws: AtomicFileError.self) { try NewFile.replace(folder + "/x", with: Data("new".utf8), mode: 0o600, temporary: name) }
+        }
+        #expect(try fm.contentsOfDirectory(atPath: folder).sorted() == ["file", "taken"])
+        #expect(fm.contents(atPath: folder + "/file") == Data("someone's".utf8))
     }
 }

@@ -18,8 +18,11 @@ let usage = """
       unlock BLOCK [--text TEXT]   Start an unlock; answer a random-text challenge with --text. An unlock has
                                    no end: the block stays unlocked until it is locked again.
       lock BLOCK                   Lock a block again: end its unlock or cancel a pending one (always allowed).
-      export [--to FILE]           Write the configuration (blocks, filters, locks' settings, not-browsers) as
+      export [--to FILE] [--with-sign-ins]
+                                   Write the configuration (blocks, filters, locks' settings, not-browsers) as
                                    JSON for `import`, here or on another computer; to the terminal without --to.
+                                   Writes nothing when a filter's list address holds a sign-in (a user name,
+                                   password, token or key), unless --with-sign-ins says to export it too.
       import --from FILE [--check] Replace the configuration with FILE (JSON); locked blocks and filters can't
                                    get looser. A file without filters keeps the current ones. Says which apps
                                    need a choice here. --check says what would happen and changes nothing.
@@ -296,21 +299,23 @@ func notBrowsers(_ args: inout [String], _ client: DaemonClient) throws {
 
 /// Writes the configuration as JSON, to a file only its owner may read (it lists what the user blocks) or the terminal.
 func exportConfiguration(_ args: inout [String], _ client: DaemonClient) throws {
+    let withSignIns = args.contains("--with-sign-ins")
+    args.removeAll { $0 == "--with-sign-ins" }
     let path = try value(after: "--to", in: &args)
     try noMoreArguments(args)
-    let config = try ConfigurationFile.exported(snapshot(client))
+    let config = try ConfigurationFile.exported(snapshot(client), withSignIns: withSignIns)
     let data = try ConfigurationFile.encode(config)
     if let path {
-        let url = URL(fileURLWithPath: path)
-        try data.write(to: url)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        print("exported \(config.blocks.count) block\(config.blocks.count == 1 ? "" : "s") and \(config.filters.count) filter\(config.filters.count == 1 ? "" : "s") to \(path)")
+        // Nothing else goes into a pipe or terminal named by --to.
+        if try NewFile.writePrivate(data, to: path) {
+            print("exported \(config.blocks.count) block\(config.blocks.count == 1 ? "" : "s") and \(config.filters.count) filter\(config.filters.count == 1 ? "" : "s") to \(path)")
+        }
     } else {
-        FileHandle.standardOutput.write(data)
+        try FileHandle.standardOutput.write(contentsOf: data)
     }
     let names = ConfigurationFile.filtersWithSignIn(config)
     if !names.isEmpty {
-        FileHandle.standardError.write(Data("cornctl: a list address of \(names.joined(separator: ", ")) holds a sign-in, which is in the file too\n".utf8))
+        FileHandle.standardError.write(Data("cornctl: a list address of \(names.joined(separator: ", ")) holds a sign-in, which is exported too: keep it to yourself\n".utf8))
     }
 }
 
